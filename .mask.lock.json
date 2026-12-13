@@ -1,12 +1,12 @@
 {
   "packages": [
     {
-      "commit": "c85be25596b5c981107e8b09af27ee52119bd8bf",
+      "commit": "3c2811eecae956aa6cdcfe1f4d39cc4ccf48c49e",
       "git_object_format": "sha1",
       "id": "sprite-sheet-animation-updater",
       "metadata_digest": "sha256:74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
       "path": "skills/sprite-sheet-animation-updater",
-      "payload_digest": "sha256:0da117f2836a78c4375402269d046b294e8e6f2ad6348338419cb13481674e63",
+      "payload_digest": "sha256:22c1337010deb236deb18e931f4b1ff9f83507200eb3c1ef574acc05cbeffd9c",
       "repository": "https://github.com/MikeMarcin/AgentSkills.git",
       "selector": {
         "ref": "refs/heads/main"
