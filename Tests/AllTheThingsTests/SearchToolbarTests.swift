@@ -83,6 +83,17 @@ struct SearchToolbarTests {
         #expect(!recordedHistoryModeQuery)
     }
 
+    @Test("history loading keeps the newest spelling and timestamp before applying retention")
+    func historyDeduplicatesBeforeRetention() {
+        let history = SearchHistory(
+            entries: ["  Résumé ", "resume", "history:ignored", "Atlas", "files"],
+            timestamps: [50, 40, 30, 20, 10],
+            maximumEntryCount: 2
+        )
+        #expect(history.entries == ["Résumé", "Atlas"])
+        #expect(history.persistedTimestamps == [50, 20])
+    }
+
     @Test("history mode parses a filter and fuzzy matches recent queries")
     func historyModeParsesAndFuzzyMatchesRecentQueries() {
         #expect(SearchHistoryQuery.parse("history:") == SearchHistoryQuery(searchText: ""))

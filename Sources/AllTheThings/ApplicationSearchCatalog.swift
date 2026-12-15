@@ -57,6 +57,16 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
         let record: FileRecord
         let rootPath: String
         let aliases: [AppAlias]
+        let appName: String
+        let normalizedAppName: String
+
+        init(record: FileRecord, rootPath: String, aliases: [AppAlias]) {
+            self.record = record
+            self.rootPath = rootPath
+            self.aliases = aliases
+            appName = record.name.removingAppExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            normalizedAppName = FuzzyMatcher.normalize(appName)
+        }
     }
 
     private struct AppAlias {
@@ -68,6 +78,7 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedRootPaths: [String] = []
     private var cachedEntries: [AppEntry] = []
+    private var cacheGeneration: UInt64 = 0
 
     init(fileManager: FileManager = .default) {
         self.fileManager = fileManager
@@ -76,6 +87,7 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
     func invalidate() {
         lock.lock()
         defer { lock.unlock() }
+        cacheGeneration &+= 1
         cachedRootPaths = []
         cachedEntries = []
     }
@@ -92,6 +104,12 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
 
         let trimmedQuery = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
         let queryIsEmpty = trimmedQuery.isEmpty
+        let parsedQuery = FuzzyMatcher.parse(trimmedQuery)
+        // Only the parsed matcher evaluates exclusions. Raw name and compact
+        // alias matches could otherwise put an excluded app back in the list.
+        let matchAppNames = !queryIsEmpty && !parsedQuery.hasExclusions
+        let normalizedQuery = matchAppNames ? FuzzyMatcher.normalize(trimmedQuery) : ""
+        let aliasQuery = matchAppNames ? Self.compactAlias(trimmedQuery) : ""
         var results: [SearchResult] = []
         results.reserveCapacity(min(entries.count, max(maxResults, 0)))
 
@@ -100,15 +118,17 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
                 return nil
             }
 
-            let appNameMatch = queryIsEmpty ? nil : Self.appNameExplanation(
-                record: entry.record,
-                query: trimmedQuery
-            )
-            let recordMatch = queryIsEmpty ? nil : FuzzyMatcher.explain(record: entry.record, query: trimmedQuery)
-            let aliasMatch = queryIsEmpty ? nil : Self.aliasExplanation(
+            let appNameMatch = matchAppNames ? Self.appNameExplanation(
+                entry: entry,
+                query: trimmedQuery,
+                normalizedQuery: normalizedQuery
+            ) : nil
+            let recordMatch = queryIsEmpty ? nil : FuzzyMatcher.explain(record: entry.record, parsedQuery: parsedQuery)
+            let aliasMatch = matchAppNames ? Self.aliasExplanation(
                 aliases: entry.aliases,
-                query: trimmedQuery
-            )
+                query: trimmedQuery,
+                normalizedQuery: aliasQuery
+            ) : nil
             let match = Self.bestAppExplanation(
                 appNameMatch: appNameMatch,
                 recordMatch: recordMatch,
@@ -153,9 +173,10 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
         let standardizedRoots = roots.map(\.standardizedFileURL)
         let rootPaths = standardizedRoots.map(\.path)
 
-        if let cachedEntries = cachedEntries(for: rootPaths) {
-            return cachedEntries
+        let (cached, generation) = lock.withLock {
+            (rootPaths == cachedRootPaths ? cachedEntries : nil, cacheGeneration)
         }
+        if let cached { return cached }
 
         guard !shouldCancel() else { return nil }
 
@@ -197,26 +218,14 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
             return lhs.record.path < rhs.record.path
         }
         guard !shouldCancel() else { return nil }
-        return publish(entries, for: rootPaths)
-    }
-
-    private func cachedEntries(for rootPaths: [String]) -> [AppEntry]? {
-        lock.lock()
-        defer { lock.unlock() }
-        return rootPaths == cachedRootPaths ? cachedEntries : nil
-    }
-
-    private func publish(_ entries: [AppEntry], for rootPaths: [String]) -> [AppEntry] {
-        lock.lock()
-        defer { lock.unlock() }
-
-        if rootPaths == cachedRootPaths {
-            return cachedEntries
+        return lock.withLock {
+            // An event may have invalidated this scan while the lock was released.
+            guard generation == cacheGeneration else { return nil }
+            if rootPaths == cachedRootPaths { return cachedEntries }
+            cachedRootPaths = rootPaths
+            cachedEntries = entries
+            return entries
         }
-
-        cachedRootPaths = rootPaths
-        cachedEntries = entries
-        return entries
     }
 
     @discardableResult
@@ -359,10 +368,9 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
         return bestExplanation(bestExplanation(appNameMatch, recordMatch), aliasMatch)
     }
 
-    private static func appNameExplanation(record: FileRecord, query: String) -> MatchExplanation? {
-        let appName = record.name.removingAppExtension.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedAppName = FuzzyMatcher.normalize(appName)
-        let normalizedQuery = FuzzyMatcher.normalize(query.trimmingCharacters(in: .whitespacesAndNewlines))
+    private static func appNameExplanation(entry: AppEntry, query: String, normalizedQuery: String) -> MatchExplanation? {
+        let appName = entry.appName
+        let normalizedAppName = entry.normalizedAppName
         guard !normalizedAppName.isEmpty, !normalizedQuery.isEmpty else { return nil }
 
         if normalizedAppName == normalizedQuery {
@@ -402,8 +410,7 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
         return nil
     }
 
-    private static func aliasExplanation(aliases: [AppAlias], query: String) -> MatchExplanation? {
-        let normalizedQuery = compactAlias(query)
+    private static func aliasExplanation(aliases: [AppAlias], query: String, normalizedQuery: String) -> MatchExplanation? {
         guard !normalizedQuery.isEmpty else { return nil }
 
         var best: MatchExplanation?

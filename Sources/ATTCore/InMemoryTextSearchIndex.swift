@@ -92,12 +92,12 @@ enum SortedPostingLists {
     /// Posting lists contain unique, sorted row IDs. Counting each list once is
     /// equivalent to unioning every intersection of `requiredCount` lists, without
     /// the combinatorial rereads and intermediate allocations.
-    static func matchingAtLeast(
+    static func matchingAtLeast<Posting: Collection>(
         _ requiredCount: Int,
-        in postings: [[Int32]],
+        in postings: [Posting],
         rowCount: Int,
         shouldCancel: @Sendable () -> Bool = { false }
-    ) -> [Int32]? {
+    ) -> [Int32]? where Posting.Element == Int32 {
         guard !shouldCancel() else { return nil }
         guard requiredCount > 0, requiredCount <= postings.count else { return [] }
         precondition(requiredCount <= Int(UInt8.max))
@@ -108,6 +108,7 @@ enum SortedPostingLists {
             for (offset, rowID) in posting.enumerated() {
                 if offset & 511 == 0, shouldCancel() { return nil }
                 let row = Int(rowID)
+                guard counts.indices.contains(row) else { return nil }
                 if counts[row] < threshold {
                     counts[row] += 1
                 }
@@ -123,11 +124,20 @@ enum SortedPostingLists {
         return matches
     }
 
-    static func intersection(
-        _ postings: [[Int32]],
+    static func intersection<Posting: RandomAccessCollection>(
+        _ postings: [Posting],
         shouldCancel: @Sendable () -> Bool = { false }
-    ) -> [Int32]? {
-        guard var result = postings.first else { return [] }
+    ) -> [Int32]? where Posting.Element == Int32, Posting.Index == Int {
+        guard !shouldCancel() else { return nil }
+        guard let first = postings.first else { return [] }
+        // Only materialize the shortest list. The other postings can remain
+        // mapped, even when a common gram occurs in millions of rows.
+        var result = [Int32]()
+        result.reserveCapacity(first.count)
+        for (offset, row) in first.enumerated() {
+            if offset & 511 == 0, shouldCancel() { return nil }
+            result.append(row)
+        }
 
         for posting in postings.dropFirst() {
             guard !shouldCancel() else { return nil }
@@ -140,18 +150,18 @@ enum SortedPostingLists {
         return result
     }
 
-    static func intersection(
+    static func intersection<Posting: RandomAccessCollection>(
         _ lhs: [Int32],
-        _ rhs: [Int32],
+        _ rhs: Posting,
         shouldCancel: @Sendable () -> Bool = { false }
-    ) -> [Int32]? {
+    ) -> [Int32]? where Posting.Element == Int32, Posting.Index == Int {
         var result: [Int32] = []
         result.reserveCapacity(min(lhs.count, rhs.count))
 
         var leftIndex = 0
-        var rightIndex = 0
+        var rightIndex = rhs.startIndex
         var comparisonCount = 0
-        while leftIndex < lhs.count, rightIndex < rhs.count {
+        while leftIndex < lhs.count, rightIndex < rhs.endIndex {
             if comparisonCount & 255 == 0, shouldCancel() { return nil }
             comparisonCount += 1
 

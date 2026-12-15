@@ -427,15 +427,18 @@ struct SearchHistory: Equatable, Sendable {
         self.queryDescendingIndices = []
         self.timestampAscendingIndices = []
         self.timestampDescendingIndices = []
+        var seen = Set<String>()
         for (index, entry) in entries.enumerated() {
             if let maximumEntryCount, records.count >= max(maximumEntryCount, 0) {
                 break
             }
+            guard let query = Self.sanitized(entry), SearchHistoryQuery.parse(query) == nil,
+                  seen.insert(Self.canonicalKey(query)).inserted else { continue }
             let timestampValue = timestamps.indices.contains(index) ? timestamps[index] : 0
             let timestamp = timestampValue.isFinite && timestampValue > 0
                 ? Date(timeIntervalSince1970: timestampValue)
                 : nil
-            appendSanitized(entry, timestamp: timestamp)
+            records.append(Entry(query: query, timestamp: timestamp))
         }
         rebuildIndexes()
     }
@@ -539,14 +542,6 @@ struct SearchHistory: Equatable, Sendable {
         guard let query = Self.sanitized(query) else { return nil }
         let key = Self.canonicalKey(query)
         return records.firstIndex { Self.canonicalKey($0.query) == key }
-    }
-
-    private mutating func appendSanitized(_ rawEntry: String, timestamp: Date?) {
-        guard let entry = Self.sanitized(rawEntry) else { return }
-        guard SearchHistoryQuery.parse(entry) == nil else { return }
-        let key = Self.canonicalKey(entry)
-        guard !records.contains(where: { Self.canonicalKey($0.query) == key }) else { return }
-        records.append(Entry(query: entry, timestamp: timestamp))
     }
 
     private static func compare(
@@ -1392,7 +1387,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             let shouldTween = shouldTweenTransition(requested: animated)
 
             if visible && context.loadingOverlayVisible {
-                isTransitionInProgress = false
+                if isTransitionInProgress { finishScaleTransition() }
                 apply(target)
                 animationCoordinator.setDisplaySize(target.displaySize)
                 updatePlacement(context: context)
@@ -1408,7 +1403,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             }
 
             guard shouldTween else {
-                isTransitionInProgress = false
+                if isTransitionInProgress { finishScaleTransition() }
                 apply(target)
                 animationCoordinator.setDisplaySize(target.displaySize)
                 updatePlacement(context: context)
@@ -1429,17 +1424,18 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                 self.animationCoordinator.setDisplaySize(target.displaySize)
                 self.rootView.animator().layoutSubtreeIfNeeded()
             } completionHandler: {
-                guard self.transitionID == currentTransitionID else { return }
-                self.isTransitionInProgress = false
-                self.finishScaleTransition()
-                if !visible {
-                    let resetTarget = ExpandedMascotLayout.collapsedTarget(footerFrame: self.currentFooterFrame())
+                Task { @MainActor [weak self] in
+                    guard let self, self.transitionID == currentTransitionID else { return }
+                    self.finishScaleTransition()
+                    if !visible {
+                        let resetTarget = ExpandedMascotLayout.collapsedTarget(footerFrame: self.currentFooterFrame())
+                        self.updateHostPlacement()
+                        self.apply(resetTarget)
+                        self.animationCoordinator.setDisplaySize(resetTarget.displaySize)
+                        return
+                    }
                     self.updateHostPlacement()
-                    self.apply(resetTarget)
-                    self.animationCoordinator.setDisplaySize(resetTarget.displaySize)
-                    return
                 }
-                self.updateHostPlacement()
             }
         }
 
@@ -1477,6 +1473,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         }
 
         private func finishScaleTransition() {
+            isTransitionInProgress = false
             animationCoordinator.setScaleTransitionActive(false)
 
             if let deferredPersistentAnimation {

@@ -3174,26 +3174,30 @@ public final class FileIndex: @unchecked Sendable {
                 )
         }
 
-        func candidatePathIndices(containing tokenBytes: [UInt8]) -> [Int32]? {
+        func candidatePathIndices(
+            containing tokenBytes: [UInt8], shouldCancel: @Sendable () -> Bool
+        ) -> [Int32]? {
             let keys = SearchTextGrams.queryKeys(for: tokenBytes)
             guard !keys.isEmpty else { return nil }
             if let gramIndex {
-                return Self.candidates(in: gramIndex, keys: keys)
+                return Self.candidates(in: gramIndex, keys: keys, shouldCancel: shouldCancel)
             }
             guard !pathGramShards.isEmpty else { return nil }
 
             let token = String(decoding: tokenBytes, as: UTF8.self)
             return partialPathGramCandidates(
-                keys: keys,
+                keys: keys, shouldCancel: shouldCancel,
                 fallbackMatches: { rowID in
                     store.normalizedPath(at: rowID).contains(token)
                 }
             )
         }
 
-        func candidatePathIndices(containingAllBytes tokenBytes: [UInt8]) -> [Int32]? {
-            if let candidates = candidateIndices(in: gramIndex, containingAllBytes: tokenBytes) {
-                return candidates
+        func candidatePathIndices(
+            containingAllBytes tokenBytes: [UInt8], shouldCancel: @Sendable () -> Bool
+        ) -> [Int32]? {
+            if let gramIndex {
+                return candidateIndices(in: gramIndex, containingAllBytes: tokenBytes, shouldCancel: shouldCancel)
             }
             guard !pathGramShards.isEmpty, !tokenBytes.isEmpty else { return nil }
 
@@ -3204,9 +3208,9 @@ public final class FileIndex: @unchecked Sendable {
             }
 
             return partialPathGramCandidates(
-                keys: keys,
+                keys: keys, shouldCancel: shouldCancel,
                 fallbackMatches: { rowID in
-                    let pathBytes = Array(store.normalizedPath(at: rowID).utf8)
+                    let pathBytes = store.normalizedPath(at: rowID).utf8
                     return tokenBytes.allSatisfy { pathBytes.contains($0) }
                 }
             )
@@ -3214,6 +3218,7 @@ public final class FileIndex: @unchecked Sendable {
 
         private func partialPathGramCandidates(
             keys: [Int],
+            shouldCancel: @Sendable () -> Bool,
             fallbackMatches: (Int) -> Bool
         ) -> [Int32]? {
             let validShards = pathGramShards.filter {
@@ -3231,62 +3236,35 @@ public final class FileIndex: @unchecked Sendable {
             }
             guard !validShards.isEmpty else { return nil }
 
-            var included = Array(repeating: UInt8(0), count: store.count)
+            // Both shards and postings are ordered by row ID. Fill the gaps
+            // in place and skip overlaps, without a snapshot-wide mask or sort.
             var candidates: [Int32] = []
-
-            func append(_ rowID: Int) {
-                guard rowID >= 0, rowID < included.count, included[rowID] == 0 else { return }
-                included[rowID] = 1
-                candidates.append(Int32(rowID))
-            }
-
-            for shard in validShards {
-                guard let index = shard.index else { continue }
-                let shardCandidates = Self.candidates(in: index, keys: keys) ?? []
-                for candidate in shardCandidates {
-                    append(Int(candidate))
-                }
-            }
-
             var cursor = 0
-            for shard in validShards {
-                if cursor < shard.range.lowerBound {
-                    for rowID in cursor..<shard.range.lowerBound where fallbackMatches(rowID) {
-                        append(rowID)
+
+            func scanGap(until end: Int) -> Bool {
+                while cursor < end {
+                    if cursor & 255 == 0, shouldCancel() { return false }
+                    if fallbackMatches(cursor) { candidates.append(Int32(cursor)) }
+                    cursor += 1
+                }
+                return true
+            }
+
+            for shard in validShards where cursor < shard.range.upperBound {
+                guard !shouldCancel(), scanGap(until: shard.range.lowerBound),
+                      let index = shard.index,
+                      let rows = Self.candidates(in: index, keys: keys, shouldCancel: shouldCancel)
+                else { return nil }
+                for (offset, row) in rows.enumerated() {
+                    if offset & 511 == 0, shouldCancel() { return nil }
+                    if Int(row) >= cursor, Int(row) < shard.range.upperBound {
+                        candidates.append(row)
                     }
                 }
-                cursor = max(cursor, shard.range.upperBound)
+                cursor = shard.range.upperBound
             }
-
-            if cursor < store.count {
-                for rowID in cursor..<store.count where fallbackMatches(rowID) {
-                    append(rowID)
-                }
-            }
-
-            candidates.sort()
+            guard scanGap(until: store.count) else { return nil }
             return candidates
-        }
-
-        func candidateIndices(
-            containing tokenBytes: [UInt8],
-            field: FuzzyMatcher.QueryField,
-            shouldCancel: @Sendable () -> Bool = { false }
-        ) -> [Int32]? {
-            switch field {
-            case .name:
-                return candidateNameIndices(containing: tokenBytes, shouldCancel: shouldCancel)
-            case .path:
-                return candidatePathIndices(containing: tokenBytes)
-            case .any:
-                guard
-                    let nameCandidates = candidateNameIndices(containing: tokenBytes, shouldCancel: shouldCancel),
-                    let pathCandidates = candidatePathIndices(containing: tokenBytes)
-                else {
-                    return nil
-                }
-                return FileIndex.unionPostingLists(pathCandidates, nameCandidates, shouldCancel: shouldCancel)
-            }
         }
 
         private static func candidates(
@@ -3296,20 +3274,14 @@ public final class FileIndex: @unchecked Sendable {
         ) -> [Int32]? {
             guard !keys.isEmpty else { return nil }
 
-            var postings: [[Int32]] = []
+            var postings: [MappedIntPostingIndex.PostingValues] = []
             postings.reserveCapacity(keys.count)
-
             for key in keys {
-                guard let values = postingIndex.values(for: key) else {
-                    return []
-                }
+                guard !shouldCancel() else { return nil }
+                guard let values = postingIndex.posting(for: key) else { return [] }
                 postings.append(values)
             }
-
             postings.sort { $0.count < $1.count }
-            if postings.count == 1 {
-                return postings[0]
-            }
 
             return SortedPostingLists.intersection(postings, shouldCancel: shouldCancel)
         }
@@ -3332,26 +3304,9 @@ public final class FileIndex: @unchecked Sendable {
             shouldCancel: @Sendable () -> Bool = { false }
         ) -> [Int32]? {
             guard let nameGramIndex else { return nil }
-
-            let keys = SearchTextGrams.queryKeys(for: tokenBytes)
-            guard !keys.isEmpty else { return nil }
-
-            var postings: [[Int32]] = []
-            postings.reserveCapacity(keys.count)
-
-            for key in keys {
-                guard let values = nameGramIndex.values(for: key) else {
-                    return []
-                }
-                postings.append(values)
-            }
-
-            postings.sort { $0.count < $1.count }
-            if postings.count == 1 {
-                return postings[0]
-            }
-
-            return SortedPostingLists.intersection(postings, shouldCancel: shouldCancel)
+            return Self.candidates(
+                in: nameGramIndex, keys: SearchTextGrams.queryKeys(for: tokenBytes), shouldCancel: shouldCancel
+            )
         }
 
         func candidateNameIndices(
@@ -3359,13 +3314,24 @@ public final class FileIndex: @unchecked Sendable {
             ofDistinctBytes tokenBytes: [UInt8],
             shouldCancel: @Sendable () -> Bool = { false }
         ) -> [Int32]? {
-            guard let nameGramIndex, !tokenBytes.isEmpty else { return nil }
-            var postings: [[Int32]] = []
+            guard let nameGramIndex else { return nil }
+            return thresholdCandidates(
+                in: nameGramIndex, requiredCount: requiredCount, tokenBytes: tokenBytes, shouldCancel: shouldCancel
+            )
+        }
+
+        private func thresholdCandidates(
+            in index: MappedIntPostingIndex,
+            requiredCount: Int,
+            tokenBytes: [UInt8],
+            shouldCancel: @Sendable () -> Bool
+        ) -> [Int32]? {
+            var postings: [MappedIntPostingIndex.PostingValues] = []
             postings.reserveCapacity(tokenBytes.count)
             for byte in tokenBytes {
                 guard !shouldCancel() else { return nil }
                 let key = SearchTextGrams.key(bytes: [byte], start: 0, length: 1)
-                if let values = nameGramIndex.values(for: key) {
+                if let values = index.posting(for: key) {
                     postings.append(values)
                 }
             }
@@ -3526,10 +3492,13 @@ public final class FileIndex: @unchecked Sendable {
                 return nil
             }
 
-            let componentCandidates = candidateComponentIndices(containing: Array(token.utf8)) ?? []
+            guard let componentCandidates = candidateComponentIndices(
+                containing: Array(token.utf8), shouldCancel: shouldCancel
+            ) else { return nil }
             var directRows: [Int32] = []
             directRows.reserveCapacity(componentCandidates.count)
-            for candidate in componentCandidates {
+            for (offset, candidate) in componentCandidates.enumerated() {
+                if offset & 511 == 0, shouldCancel() { return nil }
                 let rowID = Int(candidate)
                 guard rowID >= 0, rowID < count else { continue }
                 if store.normalizedName(at: rowID, contains: token) {
@@ -3604,120 +3573,62 @@ public final class FileIndex: @unchecked Sendable {
 
         func candidatePathIndicesByShortFuzzyComponentExpansion(
             containing tokenBytes: [UInt8],
+            nameCandidates: [Int32]? = nil,
             shouldCancel: @Sendable () -> Bool
         ) -> [Int32]? {
-            guard
-                gramIndex == nil,
-                componentGramIndex != nil,
-                !tokenBytes.isEmpty,
-                tokenBytes.count <= 3
-            else {
-                return nil
-            }
+            guard let componentGramIndex, let childLinks,
+                  !tokenBytes.isEmpty, tokenBytes.count <= 3 else { return nil }
 
-            let distinctBytes = FileIndex.distinctBytes(in: tokenBytes)
-            guard let componentCandidates = candidateComponentIndices(containingAllBytes: distinctBytes) else {
-                return nil
+            // Three-character terms allow one edit, including a missing byte.
+            // Match directory components once before expanding their subtrees.
+            let distinct = FileIndex.distinctBytes(in: tokenBytes)
+            let candidates: [Int32]?
+            if case .shared = componentGramIndex, let nameCandidates {
+                candidates = nameCandidates
+            } else if tokenBytes.count == 3, distinct.count > 1 {
+                let index: MappedIntPostingIndex
+                switch componentGramIndex {
+                case .combined(let value), .shared(let value): index = value
+                }
+                candidates = thresholdCandidates(
+                    in: index, requiredCount: distinct.count - 1, tokenBytes: distinct, shouldCancel: shouldCancel
+                )
+            } else {
+                candidates = candidateComponentIndices(containingAllBytes: distinct, shouldCancel: shouldCancel)
             }
+            guard let candidates else { return nil }
 
+            let token = String(decoding: tokenBytes, as: UTF8.self)
             var directRows: [Int32] = []
-            directRows.reserveCapacity(componentCandidates.count)
-            var directMatches = Array(repeating: false, count: count)
-            for candidate in componentCandidates {
-                let rowID = Int(candidate)
-                guard rowID >= 0, rowID < count else { continue }
-                if FileIndex.shortFuzzyPathComponentMatches(
-                    store.normalizedName(at: rowID),
-                    sourceText: store.name(at: rowID),
-                    tokenBytes: tokenBytes
+            for (offset, candidate) in candidates.enumerated() {
+                if offset & 511 == 0, shouldCancel() { return nil }
+                let row = Int(candidate)
+                guard row >= 0, row < count, childLinks.firstChild[row] >= 0 else { continue }
+                if FuzzyMatcher.shortPathMatches(
+                    source: store.name(at: row), normalized: store.normalizedName(at: row), token: token
                 ) {
-                    directMatches[rowID] = true
                     directRows.append(candidate)
                 }
             }
 
-            if let candidates = expandedPathComponentCandidates(
+            // Heap snapshots and overlay segments can omit parent rows. Sibling
+            // roots commonly share the same missing parent, even for deep paths.
+            var lastDirectory: String?
+            var lastMatch = false
+            return expandedPathComponentCandidates(
                 directRows: directRows,
-                rootMatches: { rowID in
-                    FileIndex.shortFuzzyPathComponentMatches(store.normalizedPath(at: rowID), tokenBytes: tokenBytes)
+                rootMatches: { row in
+                    let directory = store.directoryPath(at: row)
+                    if directory != lastDirectory {
+                        lastDirectory = directory
+                        lastMatch = FuzzyMatcher.shortPathMatches(
+                            source: directory, normalized: FuzzyMatcher.normalize(directory), token: token
+                        )
+                    }
+                    return lastMatch
                 },
                 shouldCancel: shouldCancel
-            ) {
-                return candidates
-            }
-
-            guard store.schemaVersion < SnapshotLayout.schemaVersion else {
-                return nil
-            }
-
-            var memo = Array(repeating: Int8(-1), count: count)
-            var resolutionStack: [Int] = []
-            resolutionStack.reserveCapacity(64)
-
-            func pathMatches(at rowID: Int) -> Bool {
-                if directMatches[rowID] {
-                    memo[rowID] = 1
-                    return true
-                }
-
-                let existing = memo[rowID]
-                if existing != -1 {
-                    return existing == 1
-                }
-
-                resolutionStack.removeAll(keepingCapacity: true)
-                var current = rowID
-                var matches = false
-
-                while true {
-                    if directMatches[current] {
-                        matches = true
-                        memo[current] = 1
-                        break
-                    }
-
-                    let known = memo[current]
-                    if known != -1 {
-                        matches = known == 1
-                        break
-                    }
-
-                    guard let parent = store.parentRowID(at: current) else {
-                        matches = FileIndex.shortFuzzyPathComponentMatches(
-                            store.normalizedPath(at: current),
-                            tokenBytes: tokenBytes
-                        )
-                        memo[current] = matches ? 1 : 0
-                        break
-                    }
-
-                    guard parent >= 0, parent < count, parent != current else {
-                        matches = false
-                        memo[current] = 0
-                        break
-                    }
-
-                    resolutionStack.append(current)
-                    current = parent
-                }
-
-                let value: Int8 = matches ? 1 : 0
-                for row in resolutionStack {
-                    memo[row] = value
-                }
-                return matches
-            }
-
-            var candidates: [Int32] = []
-            for rowID in 0..<count {
-                if rowID & 511 == 0, shouldCancel() {
-                    return nil
-                }
-                if pathMatches(at: rowID) {
-                    candidates.append(Int32(rowID))
-                }
-            }
-            return candidates
+            )
         }
 
         func componentPathIntervalSet(
@@ -3737,9 +3648,11 @@ public final class FileIndex: @unchecked Sendable {
 
             let componentCandidates: [Int32]?
             if shortFuzzy {
-                componentCandidates = candidateComponentIndices(containingAllBytes: FileIndex.distinctBytes(in: tokenBytes))
+                componentCandidates = candidateComponentIndices(
+                    containingAllBytes: FileIndex.distinctBytes(in: tokenBytes), shouldCancel: shouldCancel
+                )
             } else {
-                componentCandidates = candidateComponentIndices(containing: tokenBytes)
+                componentCandidates = candidateComponentIndices(containing: tokenBytes, shouldCancel: shouldCancel)
             }
             guard let componentCandidates else { return nil }
 
@@ -3811,99 +3724,65 @@ public final class FileIndex: @unchecked Sendable {
             shouldCancel: @Sendable () -> Bool = { false }
         ) -> [Int32]? {
             guard let postingIndex, !tokenBytes.isEmpty else { return nil }
-
-            var postings: [[Int32]] = []
-            postings.reserveCapacity(tokenBytes.count)
-
-            for byte in tokenBytes {
-                let key = SearchTextGrams.key(bytes: [byte], start: 0, length: 1)
-                guard let values = postingIndex.values(for: key) else {
-                    return []
-                }
-                postings.append(values)
-            }
-
-            postings.sort { $0.count < $1.count }
-            if postings.count == 1 {
-                return postings[0]
-            }
-
-            return SortedPostingLists.intersection(postings, shouldCancel: shouldCancel)
+            let keys = tokenBytes.map { SearchTextGrams.key(bytes: [$0], start: 0, length: 1) }
+            return Self.candidates(in: postingIndex, keys: keys, shouldCancel: shouldCancel)
         }
 
-        func candidateIndices(
-            fileExtension token: String,
+        func extensionCandidates(
+            pattern: FuzzyMatcher.SearchPattern,
             mode: FuzzyMatcher.MatchMode,
-            shouldCancel: @Sendable () -> Bool = { false }
+            shouldCancel: @Sendable () -> Bool
         ) -> [Int32]? {
-            guard !extensionIndex.isEmpty, !token.isEmpty else { return nil }
+            guard !extensionIndex.isEmpty, !pattern.token.isEmpty, !shouldCancel() else { return nil }
 
-            switch mode {
-            case .exact:
-                return extensionIndex[token] ?? []
-            case .fuzzy:
-                var candidates: [Int32] = []
-                for (fileExtension, values) in extensionIndex where fileExtension == token || fileExtension.hasPrefix(token) {
-                    guard let merged = FileIndex.unionPostingLists(
-                        candidates,
-                        values,
-                        shouldCancel: shouldCancel
-                    ) else {
-                        return nil
-                    }
-                    candidates = merged
-                }
-                return candidates
-            case .wildcard:
-                if !token.contains("*"), !token.contains("?") {
-                    return extensionIndex[token] ?? []
+            if mode == .exact {
+                if pattern.token.contains(".") {
+                    // The matcher verifies the full compound suffix.
+                    guard let suffix = pattern.token.split(separator: ".").last else { return nil }
+                    return extensionIndex[String(suffix)] ?? []
                 }
 
-                var candidates: [Int32] = []
-                for (fileExtension, values) in extensionIndex where FuzzyMatcher.wildcardMatches(fileExtension, pattern: token) {
-                    guard let merged = FileIndex.unionPostingLists(
-                        candidates,
-                        values,
-                        shouldCancel: shouldCancel
-                    ) else {
-                        return nil
-                    }
-                    candidates = merged
+                // Exact extension queries also match dotfiles with no extension.
+                // Look up only equal names instead of scanning every ".swift" hit.
+                guard hasSortedOrder else { return nil }
+                let name = "." + pattern.token
+                let start = FileIndex.lowerBoundName(in: nameAscending, snapshot: self, key: name)
+                var dotfiles: [Int32] = []
+                for row in nameAscending[start...] {
+                    guard store.normalizedName(at: row) == name else { break }
+                    if dotfiles.count & 511 == 0, shouldCancel() { return nil }
+                    if store.fileExtension(at: row).isEmpty { dotfiles.append(Int32(row)) }
                 }
-                return candidates
+                dotfiles.sort()
+                return FileIndex.unionPostingLists(
+                    extensionIndex[pattern.token] ?? [], dotfiles, shouldCancel: shouldCancel
+                )
             }
-        }
 
-        func exactExtensionCandidatesForFastPath(
-            token: String,
-            mode: FuzzyMatcher.MatchMode,
-            shouldCancel: @Sendable () -> Bool = { false }
-        ) -> [Int32]? {
-            guard !extensionIndex.isEmpty, !token.isEmpty else { return nil }
+            // Empty extensions have no posting list. Let the other clauses
+            // (or a scan) supply candidates if the wildcard can match them.
+            guard mode != .wildcard || !pattern.matchesWildcard("") else { return nil }
 
-            switch mode {
-            case .exact:
-                return extensionIndex[token] ?? []
-            case .wildcard:
-                guard let alternatives = FuzzyMatcher.exactWildcardLiteralAlternatives(token) else { return nil }
-                var candidates: [Int32] = []
-                for alternative in alternatives {
-                    guard let merged = FileIndex.unionPostingLists(
-                        candidates,
-                        extensionIndex[alternative] ?? [],
-                        shouldCancel: shouldCancel
-                    ) else {
-                        return nil
-                    }
-                    candidates = merged
+            var lists: [[Int32]] = []
+            if mode == .wildcard, let alternatives = pattern.wildcardLiterals {
+                lists = alternatives.compactMap { extensionIndex[$0] }
+            } else {
+                for (offset, entry) in extensionIndex.enumerated() {
+                    if offset & 255 == 0, shouldCancel() { return nil }
+                    let matches = mode == .wildcard
+                        ? pattern.matchesWildcard(entry.key)
+                        : entry.key.hasPrefix(pattern.token)
+                    if matches { lists.append(entry.value) }
                 }
-                return candidates
-            case .fuzzy:
-                for fileExtension in extensionIndex.keys where fileExtension != token && fileExtension.hasPrefix(token) {
-                    return nil
-                }
-                return extensionIndex[token] ?? []
             }
+            guard lists.count > 1 else { return lists.first ?? [] }
+            if lists.count == 2 {
+                return FileIndex.unionPostingLists(lists[0], lists[1], shouldCancel: shouldCancel)
+            }
+
+            // Extension lists are disjoint. Repeatedly merging into a growing
+            // result copies the early rows once per matching extension.
+            return FileIndex.cancellableSorted(lists.flatMap { $0 }, by: <, shouldCancel: shouldCancel)
         }
 
         private static func mergeModifiedDescending(changed: [Int], unchanged: [Int], store: RecordStore) -> [Int] {
@@ -5895,7 +5774,8 @@ public final class FileIndex: @unchecked Sendable {
         request: SearchRequest,
         maxResults: Int
     ) {
-        results.sort { compare($0, $1, sort: request.sort, queryIsEmpty: false) }
+        let queryIsEmpty = request.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        results.sort { compare($0, $1, sort: request.sort, queryIsEmpty: queryIsEmpty) }
         if results.count > maxResults {
             results.removeSubrange(maxResults..<results.count)
         }
@@ -5945,6 +5825,33 @@ public final class FileIndex: @unchecked Sendable {
 
         let pendingPathSet = Set(pendingExactPaths)
         let volumeNameCache = ScanVolumeNameCache()
+        let (exclusions, evaluationMode) = lock.withLock { (exclusionRules, exclusionEvaluationMode) }
+        lazy var exclusionQuery = makeExclusionQuery(
+            exclusions: exclusions, rootPaths: rootPaths, evaluationMode: evaluationMode
+        )
+
+        func matchingResult(_ record: FileRecord, rootPath: String?) -> SearchResult? {
+            guard request.includeHidden || !record.isHidden else { return nil }
+            let match = FuzzyMatcher.explain(record: record, parsedQuery: parsedQuery)
+            guard parsedQuery.isEmpty || match != nil else { return nil }
+            return SearchResult(record: record, score: match?.score ?? 0, match: match, rootPath: rootPath)
+        }
+
+        func verifiedResult(_ candidate: FileSystemRecordCandidate, rootPath: String?) -> SearchResult? {
+            guard exclusionDecision(
+                for: candidate.url, exclusions: exclusions, rootPaths: rootPaths,
+                query: exclusionQuery, isDirectory: candidate.isDirectory
+            ).shouldIndex else { return nil }
+            return matchingResult(candidate.record, rootPath: rootPath)
+        }
+
+        let filtersByKind = (parsedQuery.positive + parsedQuery.negative).contains { clause in
+            clause.alternatives.contains {
+                if case .kind = $0 { return true }
+                return false
+            }
+        }
+
         var refreshedResults: [SearchResult] = []
         refreshedResults.reserveCapacity(response.results.count)
         var removedResultCount = 0
@@ -5965,42 +5872,35 @@ public final class FileIndex: @unchecked Sendable {
             case .retry:
                 refreshedResults.append(result)
             case .record(let materialized):
-                let record = materialized.record
-                guard request.includeHidden || !record.isHidden,
-                      let explanation = FuzzyMatcher.explain(record: record, parsedQuery: parsedQuery) else {
+                if let updated = verifiedResult(materialized, rootPath: result.rootPath) {
+                    refreshedResults.append(updated)
+                } else {
                     removedResultCount += 1
-                    continue
                 }
-                refreshedResults.append(SearchResult(
-                    record: record,
-                    score: explanation.score,
-                    match: explanation,
-                    rootPath: result.rootPath
-                ))
             }
         }
 
         var candidates: [SearchResult] = []
-        let candidateLimit = min(maxResults, Self.pendingRefreshSearchResultLimit)
+        let candidateLimit = Self.pendingRefreshSearchResultLimit
         for (offset, path) in pendingExactPaths.enumerated() {
             if offset.isMultiple(of: 64), shouldCancel() {
                 return nil
             }
             guard currentSnapshot.store.rowID(forPath: path) == nil else { continue }
 
-            let record = Self.pendingRefreshSearchCandidate(path: path)
-            guard let explanation = FuzzyMatcher.explain(record: record, parsedQuery: parsedQuery) else {
-                continue
-            }
             let rootPath = rootPaths.first {
                 RootAttributionMatcher.matches(path: path, rootPath: $0)
             }
-            candidates.append(SearchResult(
-                record: record,
-                score: explanation.score,
-                match: explanation,
-                rootPath: rootPath
-            ))
+            // The cheap path-only prefilter cannot know whether a newly
+            // created item is a directory. Verify its real kind after stat.
+            let file = Self.pendingRefreshSearchCandidate(path: path, isDirectory: false)
+            if let result = matchingResult(file, rootPath: rootPath) {
+                candidates.append(result)
+            } else if filtersByKind, let directory = matchingResult(
+                Self.pendingRefreshSearchCandidate(path: path, isDirectory: true), rootPath: rootPath
+            ) {
+                candidates.append(directory)
+            }
             if candidates.count > candidateLimit * 5 {
                 Self.sortAndLimit(&candidates, request: request, maxResults: candidateLimit)
             }
@@ -6032,19 +5932,9 @@ public final class FileIndex: @unchecked Sendable {
             ) else {
                 continue
             }
-            let record = materialized.record
-            guard
-                request.includeHidden || !record.isHidden,
-                let explanation = FuzzyMatcher.explain(record: record, parsedQuery: parsedQuery)
-            else {
-                continue
+            if let result = verifiedResult(materialized, rootPath: candidate.rootPath) {
+                pendingResults.append(result)
             }
-            pendingResults.append(SearchResult(
-                record: record,
-                score: explanation.score,
-                match: explanation,
-                rootPath: candidate.rootPath
-            ))
         }
 
         guard !pendingResults.isEmpty else {
@@ -6079,18 +5969,18 @@ public final class FileIndex: @unchecked Sendable {
         )
     }
 
-    private static func pendingRefreshSearchCandidate(path: String) -> FileRecord {
+    private static func pendingRefreshSearchCandidate(path: String, isDirectory: Bool) -> FileRecord {
         let name = (path as NSString).lastPathComponent
         return FileRecord(
             id: FileRecord.stableID(for: path),
             path: path,
             name: name,
             directoryPath: (path as NSString).deletingLastPathComponent,
-            fileExtension: (name as NSString).pathExtension.lowercased(),
+            fileExtension: FuzzyMatcher.normalize((name as NSString).pathExtension),
             sizeBytes: 0,
             modifiedTime: 0,
             createdTime: nil,
-            isDirectory: false,
+            isDirectory: isDirectory,
             isHidden: FileRecord.pathIsHidden(path),
             volumeName: "",
             normalizedName: FuzzyMatcher.normalize(name),
@@ -6119,7 +6009,7 @@ public final class FileIndex: @unchecked Sendable {
             }
         }
 
-        let boundedMaxResults = max(maxResults, 0)
+        let boundedMaxResults = min(max(maxResults, 0), state.liveResultCount + pendingExactPaths.count + 1)
         let parsedQuery = FuzzyMatcher.parse(
             request.query.trimmingCharacters(in: .whitespacesAndNewlines)
         )
@@ -6468,7 +6358,6 @@ public final class FileIndex: @unchecked Sendable {
 
         let trimmedQuery = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsedQuery = FuzzyMatcher.parse(trimmedQuery)
-        let boundedMaxResults = max(maxResults, 0)
 
         let snapshotData = lock.withLock {
             if let snapshotOverride {
@@ -6508,6 +6397,9 @@ public final class FileIndex: @unchecked Sendable {
         }
         var snapshot = snapshotData.snapshot
         var snapshotRevision = snapshotData.revision
+        // Keep allocations and preview budget multipliers bounded for Int.max
+        // callers. An extra row distinguishes an unfilled limit from a full page.
+        let boundedMaxResults = min(max(maxResults, 0), snapshot.count + snapshotData.pendingExactPaths.count + 1)
 
         func finish(_ response: SearchResponse) -> SearchResponse? {
             guard !shouldCancel() else { return nil }
@@ -8135,7 +8027,7 @@ public final class FileIndex: @unchecked Sendable {
             }
         }
 
-        let depthPenalty = min(snapshot.store.path(at: rowID).filter { $0 == "/" }.count * 4, 120)
+        let depthPenalty = FuzzyMatcher.pathDepthPenalty(snapshot.store.path(at: rowID))
         let hiddenPenalty = snapshot.store.isHidden(at: rowID) ? 35 : 0
         let finalScore = totalScore - depthPenalty - hiddenPenalty
         if parsedQuery.positive.isEmpty {
@@ -10032,7 +9924,9 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         let tokenBytes = Array(pattern.token.utf8)
-        let exactNameCandidates = snapshot.candidateNameIndices(
+        // Path-only searches never consume direct name hits. Marking those
+        // rows as already handled would also skip matching parent directories.
+        let exactNameCandidates = field == .path ? [] : snapshot.candidateNameIndices(
             containing: tokenBytes,
             shouldCancel: shouldCancel
         ) ?? []
@@ -10047,7 +9941,7 @@ public final class FileIndex: @unchecked Sendable {
             exactPathCandidates = exactNameCandidates
         case .any, .path:
             let pathCandidates: [Int32]?
-            if let gramCandidates = snapshot.candidatePathIndices(containing: tokenBytes) {
+            if let gramCandidates = snapshot.candidatePathIndices(containing: tokenBytes, shouldCancel: shouldCancel) {
                 pathCandidates = gramCandidates
                 indexesUsed.insert(.pathGrams)
             } else {
@@ -10307,68 +10201,22 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         var candidates: [Int32] = []
-        var sharedQuality: MatchQuality?
+        // All exact extensions have the same quality, as do all wildcard
+        // extensions. Mixed modes and compound suffixes need normal scoring.
+        var sharedMode: FuzzyMatcher.MatchMode?
         for alternative in clause.alternatives {
-            guard case .fileExtension(let pattern, let mode) = alternative else {
-                return nil
-            }
-            guard !pattern.token.contains(".") else { return nil }
-            guard
-                var extensionCandidates = snapshot.exactExtensionCandidatesForFastPath(
-                    token: pattern.token,
-                    mode: mode,
-                    shouldCancel: shouldCancel
-                ),
-                let representativeExtension = FuzzyMatcher.exactWildcardLiteralAlternatives(pattern.token)?.first,
-                let explanation = FuzzyMatcher.extensionExplanation(representativeExtension, pattern: pattern, mode: mode)
-            else {
-                return nil
-            }
-
-            if mode == .exact {
-                let dotfileName = "." + pattern.token
-                guard let dotfileCandidates = snapshot.candidateNameIndices(
-                    containing: Array(dotfileName.utf8),
-                    shouldCancel: shouldCancel
-                ) else {
-                    return nil
-                }
-                let exactDotfiles = dotfileCandidates.filter { candidate in
-                    let rowID = Int(candidate)
-                    return rowID >= 0
-                        && rowID < snapshot.count
-                        && snapshot.store.isResultRow(at: rowID)
-                        && snapshot.store.fileExtension(at: rowID).isEmpty
-                        && snapshot.store.normalizedName(at: rowID) == dotfileName
-                }
-                guard let merged = unionPostingLists(
-                    extensionCandidates,
-                    exactDotfiles,
-                    shouldCancel: shouldCancel
-                ) else {
-                    return nil
-                }
-                extensionCandidates = merged
-            }
-
-            if let quality = sharedQuality {
-                guard quality == explanation.quality else {
-                    return nil
-                }
-            } else {
-                sharedQuality = explanation.quality
-            }
-            guard let merged = unionPostingLists(
-                candidates,
-                extensionCandidates,
-                shouldCancel: shouldCancel
-            ) else {
-                return nil
-            }
+            guard case .fileExtension(let pattern, let mode) = alternative,
+                  mode != .fuzzy, !pattern.token.contains("."),
+                  sharedMode == nil || sharedMode == mode,
+                  let rows = snapshot.extensionCandidates(
+                      pattern: pattern, mode: mode, shouldCancel: shouldCancel
+                  ),
+                  let merged = unionPostingLists(candidates, rows, shouldCancel: shouldCancel)
+            else { return nil }
             candidates = merged
+            sharedMode = mode
         }
-
-        return sharedQuality == nil ? nil : candidates
+        return candidates
     }
 
     private struct NameSortedSelection {
@@ -11428,15 +11276,14 @@ public final class FileIndex: @unchecked Sendable {
         case .kind(let token):
             return candidateIndices(snapshot: snapshot, kind: token, shouldCancel: shouldCancel)
         case .fileExtension(let pattern, let mode):
-            let terminalExtension = pattern.token.split(separator: ".").last.map(String.init) ?? pattern.token
-            return snapshot.candidateIndices(
-                fileExtension: terminalExtension,
+            return snapshot.extensionCandidates(
+                pattern: pattern,
                 mode: mode,
                 shouldCancel: shouldCancel
             )
                 ?? candidateIndices(
                     snapshot: snapshot,
-                    token: terminalExtension,
+                    token: pattern.token,
                     mode: mode,
                     allowsFuzzyPrefix: true,
                     shouldCancel: shouldCancel
@@ -11741,7 +11588,7 @@ public final class FileIndex: @unchecked Sendable {
         shouldCancel: @Sendable () -> Bool
     ) -> [Int32]? {
         let tokenBytes = Array(token.utf8)
-        if let candidates = snapshot.candidatePathIndices(containing: tokenBytes) {
+        if let candidates = snapshot.candidatePathIndices(containing: tokenBytes, shouldCancel: shouldCancel) {
             return candidates
         }
 
@@ -11777,6 +11624,11 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         let tokenBytes = Array(token.utf8)
+        if field == .path {
+            return fuzzyPathCandidateIndices(
+                snapshot: snapshot, token: token, tokenBytes: tokenBytes, shouldCancel: shouldCancel
+            )
+        }
         let nameCandidates = fuzzyNameCandidateIndices(
             snapshot: snapshot,
             tokenBytes: tokenBytes,
@@ -11789,6 +11641,7 @@ public final class FileIndex: @unchecked Sendable {
             var viable: [Int32] = []
             for (offset, rowID) in candidates.enumerated() {
                 if offset & 511 == 0, shouldCancel() { return nil }
+                guard rowID >= 0, Int(rowID) < snapshot.count else { return nil }
                 if snapshot.store.normalizedName(at: Int(rowID)).utf8.count >= minimumLength {
                     viable.append(rowID)
                 }
@@ -11796,30 +11649,12 @@ public final class FileIndex: @unchecked Sendable {
             return viable
         }
 
-        switch field {
-        case .name:
-            return nameCandidates
-        case .path:
-            return fuzzyPathCandidateIndices(
-                snapshot: snapshot,
-                token: token,
-                tokenBytes: tokenBytes,
-                shouldCancel: shouldCancel
-            )
-        case .any:
-            guard
-                let nameCandidates,
-                let pathCandidates = fuzzyPathCandidateIndices(
-                    snapshot: snapshot,
-                    token: token,
-                    tokenBytes: tokenBytes,
-                    shouldCancel: shouldCancel
-                )
-            else {
-                return nil
-            }
-            return unionPostingLists(pathCandidates, nameCandidates, shouldCancel: shouldCancel)
-        }
+        guard field == .any else { return nameCandidates }
+        guard let nameCandidates, let pathCandidates = fuzzyPathCandidateIndices(
+            snapshot: snapshot, token: token, tokenBytes: tokenBytes,
+            nameCandidates: nameCandidates, shouldCancel: shouldCancel
+        ) else { return nil }
+        return unionPostingLists(pathCandidates, nameCandidates, shouldCancel: shouldCancel)
     }
 
     private static func fuzzyNameCandidateIndices(
@@ -11840,15 +11675,10 @@ public final class FileIndex: @unchecked Sendable {
             return nil
         }
 
-        let allowedMissing = tokenBytes.count <= 5 ? 1 : 2
+        // Typo tolerance starts at three characters. Even when a token
+        // contains just two distinct bytes, a substitution can remove one.
+        let allowedMissing = tokenBytes.count < 3 ? 0 : (tokenBytes.count <= 5 ? 1 : 2)
         let requiredCount = max(1, distinctBytes.count - allowedMissing)
-        guard requiredCount >= 2 else {
-            return snapshot.candidateNameIndices(
-                containingAllBytes: distinctBytes,
-                shouldCancel: shouldCancel
-            )
-        }
-
         guard requiredCount < distinctBytes.count else {
             return snapshot.candidateNameIndices(
                 containingAllBytes: distinctBytes,
@@ -11913,6 +11743,7 @@ public final class FileIndex: @unchecked Sendable {
         snapshot: SearchSnapshot,
         token: String,
         tokenBytes: [UInt8],
+        nameCandidates: [Int32]? = nil,
         shouldCancel: @Sendable () -> Bool
     ) -> [Int32]? {
         guard !tokenBytes.isEmpty else {
@@ -11924,12 +11755,12 @@ public final class FileIndex: @unchecked Sendable {
             guard !distinctBytes.isEmpty else {
                 return nil
             }
-            if let candidates = snapshot.candidatePathIndices(containingAllBytes: distinctBytes) {
+            if tokenBytes.count < 3,
+               let candidates = snapshot.candidatePathIndices(containingAllBytes: distinctBytes, shouldCancel: shouldCancel) {
                 return candidates
             }
             return snapshot.candidatePathIndicesByShortFuzzyComponentExpansion(
-                containing: tokenBytes,
-                shouldCancel: shouldCancel
+                containing: tokenBytes, nameCandidates: nameCandidates, shouldCancel: shouldCancel
             )
         }
 
@@ -12013,7 +11844,7 @@ public final class FileIndex: @unchecked Sendable {
         component.reserveCapacity(min(text.utf8.count, 32))
 
         func componentHasTypoMatch() -> Bool {
-            guard abs(component.count - tokenBytes.count) <= 1 else {
+            guard tokenBytes.count >= 3, abs(component.count - tokenBytes.count) <= 1 else {
                 return false
             }
             return boundedByteLevenshtein(component, tokenBytes, limit: 1) != nil
@@ -12132,17 +11963,6 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         return result
-    }
-
-    private static func pathDepthPenalty(_ path: String) -> Int {
-        var slashCount = 0
-        for byte in path.utf8 where byte == 47 {
-            slashCount += 1
-            if slashCount >= 30 {
-                return 120
-            }
-        }
-        return min(slashCount * 4, 120)
     }
 
     private static func isBoundaryByte(_ byte: UInt8) -> Bool {
@@ -20269,7 +20089,7 @@ private extension FileRecord {
             path: path,
             name: name,
             directoryPath: directoryPath,
-            fileExtension: (name as NSString).pathExtension.lowercased(),
+            fileExtension: FuzzyMatcher.normalize((name as NSString).pathExtension),
             sizeBytes: isDirectory ? 0 : size,
             modifiedTime: modifiedTime,
             createdTime: createdTime,

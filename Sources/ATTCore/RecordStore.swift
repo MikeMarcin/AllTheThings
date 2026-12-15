@@ -2039,7 +2039,8 @@ final class MappedRecordStore: RecordStore {
         self.pathLookupCount = lookupCount
 
         let interns = try Self.loadInterns(from: internsURL)
-        self.extensions = interns.extensions
+        // Older scans stored lowercase extensions without folding accents.
+        self.extensions = interns.extensions.map(FuzzyMatcher.normalize)
         self.volumes = interns.volumes
         guard Self.packageRowsAreValid(
             recordsData: recordsData,
@@ -2803,7 +2804,7 @@ final class MappedRecordStore: RecordStore {
             path: path,
             name: name,
             directoryPath: parent == path ? "/" : parent,
-            fileExtension: url.pathExtension.lowercased(),
+            fileExtension: FuzzyMatcher.normalize(url.pathExtension),
             sizeBytes: 0,
             modifiedTime: 0,
             createdTime: nil,

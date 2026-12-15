@@ -48,6 +48,11 @@ struct FuzzyMatcherTests {
         #expect(FuzzyMatcher.score(record: archive, query: ".tar.gz") != nil)
         #expect(FuzzyMatcher.score(record: archive, query: "ext:tar.gz") != nil)
         #expect(FuzzyMatcher.score(record: plainGzip, query: "ext:tar.gz") == nil)
+        for query in ["*.tar.gz", "ext:tar.g?", "*.t[ae]r.gz"] {
+            #expect(FuzzyMatcher.score(record: archive, query: query) != nil)
+            #expect(FuzzyMatcher.score(record: plainGzip, query: query) == nil)
+        }
+        #expect(FuzzyMatcher.score(record: archive, query: "\"*.gz\"") == nil)
     }
 
     @Test("negative terms are literal and pure-negative queries include nonmatches")
@@ -168,6 +173,27 @@ struct FuzzyMatcherTests {
 
         #expect(FuzzyMatcher.score(record: match, query: "name:Search*.swift") != nil)
         #expect(FuzzyMatcher.score(record: miss, query: "name:Search*.swift") == nil)
+    }
+
+    @Test("wildcards retry stars, match whole characters, and support large scalar ranges")
+    func wildcardRetriesAndRanges() throws {
+        let record = try #require(makeRecord(name: "ababa-👩🏽‍💻-β.md"))
+        for query in ["name:*aba-?-?.md", "name:a**b*a-?-?[.]md", "name:*[a-😀].md",
+                      "name:a*a*a*md*", "name:ababa-?-β.[!c]d"] {
+            #expect(FuzzyMatcher.score(record: record, query: query) != nil, "\(query)")
+        }
+        for query in ["name:*aba-??-?.md", "name:a*a*a*a*md", "name:*[!a-😀].md", "name:*md?"] {
+            #expect(FuzzyMatcher.score(record: record, query: query) == nil, "\(query)")
+        }
+    }
+
+    @Test("typo matching handles boundary windows, transpositions and edit limits")
+    func boundedTypos() throws {
+        let record = try #require(makeRecord(name: "abcDefgh"))
+        for query in ["name:dfe", "name:abcedfgh", "name:bcefgh", "name:xabcdefgy"] {
+            #expect(FuzzyMatcher.explain(record: record, query: query)?.matchClass == .near, "\(query)")
+        }
+        #expect(FuzzyMatcher.score(record: record, query: "name:abcxxxgh") == nil)
     }
 
     @Test("supports Ant-style path wildcards")

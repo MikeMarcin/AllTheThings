@@ -37,6 +37,8 @@ public enum FuzzyMatcher {
         let positive: [QueryClause]
         let negative: [QueryClause]
 
+        public var hasExclusions: Bool { !negative.isEmpty }
+
         var isEmpty: Bool {
             positive.isEmpty && negative.isEmpty
         }
@@ -48,6 +50,15 @@ public enum FuzzyMatcher {
 
     struct SearchPattern: Sendable {
         let token: String
+        fileprivate let wildcardTokens: [WildcardToken]
+
+        func matchesWildcard(_ text: String) -> Bool {
+            FuzzyMatcher.wildcardMatches(text, tokens: wildcardTokens)
+        }
+
+        var wildcardLiterals: [String]? {
+            FuzzyMatcher.exactWildcardLiteralAlternatives(wildcardTokens)
+        }
     }
 
     enum QueryPart: Sendable {
@@ -69,7 +80,8 @@ public enum FuzzyMatcher {
     }
 
     public static func normalize(_ value: String) -> String {
-        value
+        if value.utf8.allSatisfy({ $0 < 128 }) { return value.lowercased() }
+        return value
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
             .lowercased()
             .precomposedStringWithCanonicalMapping
@@ -154,7 +166,7 @@ public enum FuzzyMatcher {
             return nil
         }
 
-        let depthPenalty = min(record.path.filter { $0 == "/" }.count * 4, 120)
+        let depthPenalty = pathDepthPenalty(record.path)
         let hiddenPenalty = record.isHidden ? 35 : 0
         let finalScore = total - depthPenalty - hiddenPenalty
         if parsedQuery.positive.isEmpty {
@@ -176,6 +188,15 @@ public enum FuzzyMatcher {
             reason: reason,
             spans: spans
         )
+    }
+
+    static func pathDepthPenalty(_ path: String) -> Int {
+        var penalty = 0
+        for byte in path.utf8 where byte == UInt8(ascii: "/") {
+            penalty += 4
+            if penalty == 120 { break }
+        }
+        return penalty
     }
 
     public static func primaryHighlightToken(for query: String) -> String? {
@@ -203,14 +224,13 @@ public enum FuzzyMatcher {
     }
 
     private static func explain<Record: SearchRecordReadable>(clause: QueryClause, record: Record) -> MatchExplanation? {
-        clause.alternatives
-            .compactMap { explain(part: $0, record: record) }
-            .max { lhs, rhs in
-                if lhs.quality != rhs.quality {
-                    return lhs.quality < rhs.quality
-                }
-                return lhs.score < rhs.score
+        var best: MatchExplanation?
+        for part in clause.alternatives {
+            if let candidate = explain(part: part, record: record), bestMatch(candidate, beats: best) {
+                best = candidate
             }
+        }
+        return best
     }
 
     private static func explain<Record: SearchRecordReadable>(part: QueryPart, record: Record) -> MatchExplanation? {
@@ -235,7 +255,7 @@ public enum FuzzyMatcher {
                 case .exact:
                     return exactExplanation(record: record, field: field, token: pattern.token) != nil
                 case .wildcard:
-                    return wildcardExplanation(record: record, field: field, pattern: pattern.token) != nil
+                    return wildcardExplanation(record: record, field: field, pattern: pattern) != nil
                 case .fuzzy:
                     switch field {
                     case .any:
@@ -272,7 +292,7 @@ public enum FuzzyMatcher {
         case .exact:
             return exactExplanation(record: record, field: field, token: token)
         case .wildcard:
-            return wildcardExplanation(record: record, field: field, pattern: token)
+            return wildcardExplanation(record: record, field: field, pattern: pattern)
         case .fuzzy:
             if tokenContainsPathSeparator(token) {
                 return structuredPathExplanation(record: record, field: field, token: token)
@@ -349,20 +369,24 @@ public enum FuzzyMatcher {
             return adjustedExplanation(exactPathMatch, preferredClass: .weakPath, preferredField: .ancestorPath)
         }
 
-        guard pattern.token.count <= 3 else {
-            return nil
-        }
+        guard pattern.token.count <= 3 else { return nil }
+        return shortPathExplanation(
+            source: record.directoryPath, normalized: record.normalizedDirectoryPath, token: pattern.token
+        )
+    }
 
+    static func shortPathMatches(source: String, normalized: String, token: String) -> Bool {
+        normalized.contains(token) || shortPathExplanation(source: source, normalized: normalized, token: token) != nil
+    }
+
+    private static func shortPathExplanation(source: String, normalized: String, token: String) -> MatchExplanation? {
         var best: MatchExplanation?
-        for component in pathComponentsWithRanges(
-            record.directoryPath,
-            normalizedPath: record.normalizedDirectoryPath
-        ) {
+        for component in pathComponentsWithRanges(source, normalizedPath: normalized) {
             if let match = stringExplanation(
                 text: component.normalized,
                 sourceText: component.source,
                 field: .ancestorPath,
-                token: pattern.token,
+                token: token,
                 basenameBias: false,
                 baseUTF16Offset: component.utf16Offset
             ) {
@@ -394,7 +418,7 @@ public enum FuzzyMatcher {
                 spans: [MatchSpan(field: .fileExtension, location: 0, length: extensionValue.utf16.count, style: .contiguous)]
             )
         case .wildcard:
-            guard wildcardMatches(extensionValue, pattern: token) else { return nil }
+            guard pattern.matchesWildcard(extensionValue) else { return nil }
             return MatchExplanation(
                 matchClass: .substring,
                 score: 4_700,
@@ -497,13 +521,6 @@ public enum FuzzyMatcher {
         field: QueryField,
         token: String
     ) -> MatchExplanation? {
-        func scoreCandidate(_ text: String, base: Int) -> Int? {
-            guard let range = text.range(of: token) else { return nil }
-            let offset = text.distance(from: text.startIndex, to: range.lowerBound)
-            let boundaryBonus = isBoundary(in: text, at: range.lowerBound) ? 500 : 0
-            return base + boundaryBonus - min(offset * 10, 900)
-        }
-
         func explanation(
             normalizedText: String,
             sourceText: String,
@@ -514,7 +531,8 @@ public enum FuzzyMatcher {
             guard let range = normalizedText.range(of: token) else { return nil }
             let start = normalizedText.distance(from: normalizedText.startIndex, to: range.lowerBound)
             let end = normalizedText.distance(from: normalizedText.startIndex, to: range.upperBound)
-            let score = scoreCandidate(normalizedText, base: base) ?? base
+            let boundaryBonus = isBoundary(in: normalizedText, at: range.lowerBound) ? 500 : 0
+            let score = base + boundaryBonus - min(start * 10, 900)
             let matchClass: MatchClass = normalizedText == token ? .exact : (start == 0 ? .prefix : .substring)
             return MatchExplanation(
                 matchClass: matchClass,
@@ -537,47 +555,35 @@ public enum FuzzyMatcher {
         }
     }
 
-    private static func wildcardScore<Record: SearchRecordReadable>(record: Record, field: QueryField, pattern: String) -> Int? {
-        wildcardExplanation(record: record, field: field, pattern: pattern)?.score
-    }
-
     private static func wildcardExplanation<Record: SearchRecordReadable>(
         record: Record,
         field: QueryField,
-        pattern: String
+        pattern: SearchPattern
     ) -> MatchExplanation? {
-        func scoreCandidate(_ text: String, base: Int) -> Int? {
-            wildcardMatches(text, pattern: pattern) ? base - min(text.count, 300) : nil
-        }
-
-        func explanation(text: String, field: MatchField, base: Int) -> MatchExplanation? {
-            guard let score = scoreCandidate(text, base: base) else { return nil }
+        func nameExplanation() -> MatchExplanation? {
+            guard !tokenContainsPathSeparator(pattern.token) else { return nil }
+            let text = record.normalizedName
+            guard pattern.matchesWildcard(text) else { return nil }
             return MatchExplanation(
                 matchClass: .substring,
-                score: score,
-                field: field,
-                reason: reason(for: field, token: pattern, kind: .substring)
+                score: 5_100 - min(text.count, 300),
+                field: .name,
+                reason: reason(for: .name, token: pattern.token, kind: .substring)
             )
         }
 
         switch field {
         case .any:
-            let nameMatch = tokenContainsPathSeparator(pattern) ? nil : explanation(text: record.normalizedName, field: .name, base: 5_100)
-            let pathMatch = pathWildcardExplanation(record.normalizedPath, pattern: pattern, base: 3_900)
-            return bestExplanation([nameMatch, pathMatch].compactMap { $0 })
+            return nameExplanation() ?? pathWildcardExplanation(record.normalizedPath, pattern: pattern, base: 3_900)
         case .name:
-            guard !tokenContainsPathSeparator(pattern) else { return nil }
-            return explanation(text: record.normalizedName, field: .name, base: 5_100)
+            return nameExplanation()
         case .path:
             return pathWildcardExplanation(record.normalizedDirectoryPath, pattern: pattern, base: 4_100)
         }
     }
 
-    private static func pathWildcardScore(_ path: String, pattern: String, base: Int) -> Int? {
-        pathWildcardExplanation(path, pattern: pattern, base: base)?.score
-    }
-
-    private static func pathWildcardExplanation(_ path: String, pattern: String, base: Int) -> MatchExplanation? {
+    private static func pathWildcardExplanation(_ path: String, pattern searchPattern: SearchPattern, base: Int) -> MatchExplanation? {
+        let pattern = searchPattern.token
         if tokenContainsPathSeparator(pattern) || pattern.contains("**") {
             guard let match = structuredPathMatches(path: path, pattern: pattern) else {
                 return nil
@@ -605,7 +611,7 @@ public enum FuzzyMatcher {
             )
         }
 
-        guard wildcardMatches(path, pattern: pattern) else { return nil }
+        guard searchPattern.matchesWildcard(path) else { return nil }
         return MatchExplanation(
             matchClass: .weakPath,
             score: base - min(path.count, 300),
@@ -640,7 +646,12 @@ public enum FuzzyMatcher {
         let parsed = parsePattern(rawValue, allowsBareCharacterClasses: false)
         guard !parsed.pattern.token.isEmpty else { return [] }
 
-        if parsed.pattern.token.hasPrefix("*.") && parsed.pattern.token.count > 2 {
+        if parsed.mode == .wildcard, parsed.pattern.token.hasPrefix("*."), parsed.pattern.token.count > 2 {
+            // A compound suffix needs the basename. The extension field only
+            // stores the portion after the final period.
+            if parsed.pattern.token.dropFirst(2).contains(".") {
+                return [.text(field: .name, pattern: parsed.pattern, mode: .wildcard)]
+            }
             return [.fileExtension(
                 makeSearchPattern(normalizedExtensionToken(parsed.pattern.token), mode: parsed.mode),
                 mode: parsed.mode
@@ -672,6 +683,9 @@ public enum FuzzyMatcher {
             let extensionToken = normalizedExtensionToken(parsed.pattern.token)
             guard !extensionToken.isEmpty else { return nil }
             let mode: MatchMode = parsed.mode == .fuzzy ? .exact : parsed.mode
+            if mode == .wildcard, extensionToken.contains(".") {
+                return .text(field: .name, pattern: makeSearchPattern("*." + extensionToken, mode: .wildcard), mode: .wildcard)
+            }
             return .fileExtension(makeSearchPattern(extensionToken, mode: mode), mode: mode)
         case .kind:
             return .kind(parsed.pattern.token)
@@ -763,7 +777,7 @@ public enum FuzzyMatcher {
     }
 
     private static func makeSearchPattern(_ token: String, mode: MatchMode) -> SearchPattern {
-        SearchPattern(token: token)
+        SearchPattern(token: token, wildcardTokens: mode == .wildcard ? wildcardTokens(from: token) : [])
     }
 
     private static func splitAlternatives(_ value: String) -> [String] {
@@ -950,16 +964,13 @@ public enum FuzzyMatcher {
         let textChars = Array(text)
         let sourceChars = Array(sourceText)
         let tokenChars = Array(token)
-        let boundaryOffsets = textChars.indices.filter {
-            isBoundary(in: textChars, sourceChars: sourceChars, atCharacterOffset: $0)
-        }
-        guard !boundaryOffsets.isEmpty else { return nil }
-
+        guard tokenChars.count <= textChars.count else { return nil }
         var tokenIndex = 0
         var positions: [Int] = []
-        for offset in boundaryOffsets {
+        for offset in textChars.indices {
             guard tokenIndex < tokenChars.count else { break }
-            if textChars[offset] == tokenChars[tokenIndex] {
+            if textChars[offset] == tokenChars[tokenIndex],
+               isBoundary(in: textChars, sourceChars: sourceChars, atCharacterOffset: offset) {
                 positions.append(offset)
                 tokenIndex += 1
             }
@@ -1047,20 +1058,23 @@ public enum FuzzyMatcher {
         token: String,
         baseUTF16Offset: Int
     ) -> MatchExplanation? {
-        guard token.count >= 3 else { return nil }
-        let maxDistance = token.count <= 5 ? 1 : 2
+        let tokenChars = Array(token)
+        let length = tokenChars.count
+        guard length >= 3 else { return nil }
+        let maxDistance = length <= 5 ? 1 : 2
         var best: MatchExplanation?
 
         for component in componentsWithRanges(sourceText, normalizedText: text) {
-            if token.count <= 3, component.normalized.count >= token.count {
+            let componentLength = component.normalized.count
+            if length == 3, componentLength >= length {
                 let componentChars = Array(component.normalized)
-                for start in 0...(componentChars.count - token.count) {
-                    let end = start + token.count
-                    let window = String(componentChars[start..<end])
-                    guard boundedDamerauLevenshtein(window, token, limit: 1) != nil else { continue }
-                    guard isBoundary(in: component.normalized, sourceText: component.source, atCharacterOffset: start) else {
+                let sourceChars = Array(component.source)
+                for start in 0...(componentLength - length) {
+                    guard isBoundary(in: componentChars, sourceChars: sourceChars, atCharacterOffset: start) else {
                         continue
                     }
+                    let end = start + length
+                    guard boundedDamerauLevenshtein(componentChars[start..<end], tokenChars, limit: 1) != nil else { continue }
                     let score = 4_300 - min(start * 12, 500)
                     let candidate = MatchExplanation(
                         matchClass: .near,
@@ -1084,9 +1098,9 @@ public enum FuzzyMatcher {
                 }
             }
 
-            guard abs(component.normalized.count - token.count) <= maxDistance else { continue }
-            guard let distance = boundedDamerauLevenshtein(component.normalized, token, limit: maxDistance) else { continue }
-            let score = 4_500 - (distance * 500) - min(component.normalized.count, 100)
+            guard abs(componentLength - length) <= maxDistance else { continue }
+            guard let distance = boundedDamerauLevenshtein(Array(component.normalized)[...], tokenChars, limit: maxDistance) else { continue }
+            let score = 4_500 - (distance * 500) - min(componentLength, 100)
             let candidate = MatchExplanation(
                 matchClass: .near,
                 score: score,
@@ -1103,22 +1117,6 @@ public enum FuzzyMatcher {
             )
             if bestMatch(candidate, beats: best) {
                 best = candidate
-            }
-        }
-
-        return best
-    }
-
-    private static func typoScore<Record: SearchRecordReadable>(record: Record, token: String) -> Int? {
-        guard token.count >= 3 else { return nil }
-        let maxDistance = token.count <= 5 ? 1 : 2
-        var best: Int?
-
-        for component in components(from: record.normalizedName) {
-            guard abs(component.count - token.count) <= maxDistance else { continue }
-            if let distance = boundedLevenshtein(component, token, limit: maxDistance) {
-                let score = 4_500 - (distance * 500) - min(component.count, 100)
-                best = max(best ?? Int.min, score)
             }
         }
 
@@ -1182,39 +1180,29 @@ public enum FuzzyMatcher {
         normalizedText: String,
         separators: (Character) -> Bool
     ) -> [ComponentWithRange] {
-        let sourceChars = Array(sourceText)
-        guard !sourceChars.isEmpty else { return [] }
-
         var components: [ComponentWithRange] = []
-        var componentStart: Int?
+        var start = sourceText.startIndex
 
-        func appendComponent(end: Int) {
-            guard let start = componentStart, start < end else { return }
-            let sourceStart = sourceText.index(sourceText.startIndex, offsetBy: min(start, sourceText.count))
-            let sourceEnd = sourceText.index(sourceText.startIndex, offsetBy: min(end, sourceText.count))
-            let source = String(sourceText[sourceStart..<sourceEnd])
-            let normalized = FuzzyMatcher.normalize(source)
+        func appendComponent(endingAt end: String.Index) {
+            guard start < end else { return }
+            let source = String(sourceText[start..<end])
+            let entireText = start == sourceText.startIndex && end == sourceText.endIndex
             components.append(ComponentWithRange(
                 source: source,
-                normalized: normalized,
-                utf16Offset: utf16Offset(in: sourceText, characterOffset: start)
+                normalized: entireText ? normalizedText : normalize(source),
+                utf16Offset: start.utf16Offset(in: sourceText)
             ))
         }
 
-        for (offset, char) in sourceChars.enumerated() {
-            if separators(char) {
-                appendComponent(end: offset)
-                componentStart = nil
-            } else if componentStart == nil {
-                componentStart = offset
-            }
+        for index in sourceText.indices where separators(sourceText[index]) {
+            appendComponent(endingAt: index)
+            start = sourceText.index(after: index)
         }
-        appendComponent(end: sourceChars.count)
+        appendComponent(endingAt: sourceText.endIndex)
 
         if components.isEmpty, !normalizedText.isEmpty {
             components.append(ComponentWithRange(source: sourceText, normalized: normalizedText, utf16Offset: 0))
         }
-
         return components
     }
 
@@ -1226,17 +1214,15 @@ public enum FuzzyMatcher {
         style: MatchSpanStyle,
         baseUTF16Offset: Int = 0
     ) -> MatchSpan {
-        let lower = max(0, min(start, sourceText.count))
-        let upper = max(lower, min(end, sourceText.count))
-        let location = baseUTF16Offset + utf16Offset(in: sourceText, characterOffset: lower)
-        let length = utf16Offset(in: sourceText, characterOffset: upper) - utf16Offset(in: sourceText, characterOffset: lower)
-        return MatchSpan(field: field, location: location, length: length, style: style)
-    }
-
-    private static func utf16Offset(in text: String, characterOffset: Int) -> Int {
-        let clamped = max(0, min(characterOffset, text.count))
-        let index = text.index(text.startIndex, offsetBy: clamped)
-        return text.utf16.distance(from: text.utf16.startIndex, to: index.samePosition(in: text.utf16) ?? text.utf16.endIndex)
+        let lower = sourceText.index(sourceText.startIndex, offsetBy: max(start, 0), limitedBy: sourceText.endIndex)
+            ?? sourceText.endIndex
+        let upper = sourceText.index(lower, offsetBy: max(end - max(start, 0), 0), limitedBy: sourceText.endIndex)
+            ?? sourceText.endIndex
+        let location = lower.utf16Offset(in: sourceText)
+        return MatchSpan(
+            field: field, location: baseUTF16Offset + location,
+            length: upper.utf16Offset(in: sourceText) - location, style: style
+        )
     }
 
     private static func reason(for field: MatchField, token: String, kind: MatchClass) -> String {
@@ -1265,13 +1251,6 @@ public enum FuzzyMatcher {
         }
     }
 
-    private static func components(from text: String) -> [String] {
-        text.split { char in
-            isComponentSeparator(char)
-        }
-        .map(String.init)
-    }
-
     private static func isComponentSeparator(_ char: Character) -> Bool {
         char == "/" || char == "\\" || char == "-" || char == "_" || char == "." || char == " "
     }
@@ -1282,18 +1261,6 @@ public enum FuzzyMatcher {
         }
         let previous = text[text.index(before: index)]
         return isComponentSeparator(previous)
-    }
-
-    private static func isBoundary(in text: String, atCharacterOffset offset: Int) -> Bool {
-        guard offset > 0 else { return true }
-        guard offset < text.count else { return false }
-
-        let index = text.index(text.startIndex, offsetBy: offset)
-        return isBoundary(in: text, at: index)
-    }
-
-    private static func isBoundary(in text: String, sourceText: String, atCharacterOffset offset: Int) -> Bool {
-        isBoundary(in: Array(text), sourceChars: Array(sourceText), atCharacterOffset: offset)
     }
 
     private static func isBoundary(
@@ -1312,9 +1279,9 @@ public enum FuzzyMatcher {
         if isComponentSeparator(previous) {
             return true
         }
-        let previousScalar = String(previous).unicodeScalars.first
-        let currentScalar = String(current).unicodeScalars.first
-        let nextScalar = offset + 1 < sourceChars.count ? String(sourceChars[offset + 1]).unicodeScalars.first : nil
+        let previousScalar = previous.unicodeScalars.first
+        let currentScalar = current.unicodeScalars.first
+        let nextScalar = offset + 1 < sourceChars.count ? sourceChars[offset + 1].unicodeScalars.first : nil
         let previousIsLowerOrDigit = previousScalar.map {
             CharacterSet.lowercaseLetters.contains($0) || CharacterSet.decimalDigits.contains($0)
         } ?? false
@@ -1324,11 +1291,11 @@ public enum FuzzyMatcher {
         return (previousIsLowerOrDigit && currentIsUpper) || (previousIsUpper && currentIsUpper && nextIsLower)
     }
 
-    private enum WildcardToken {
+    fileprivate enum WildcardToken: Sendable {
         case star
         case single
         case literal(Character)
-        case characterClass(Set<Character>, inverted: Bool)
+        case characterClass(Set<Character>, ranges: [ClosedRange<UInt32>], inverted: Bool)
 
         func matches(_ character: Character) -> Bool {
             switch self {
@@ -1338,8 +1305,12 @@ public enum FuzzyMatcher {
                 return true
             case .literal(let expected):
                 return character == expected
-            case .characterClass(let members, let inverted):
-                let contains = members.contains(character)
+            case .characterClass(let members, let ranges, let inverted):
+                var contains = members.contains(character)
+                if !contains, !ranges.isEmpty, character.unicodeScalars.count == 1,
+                   let scalar = character.unicodeScalars.first {
+                    contains = ranges.contains { $0.contains(scalar.value) }
+                }
                 return inverted ? !contains : contains
             }
         }
@@ -1349,7 +1320,7 @@ public enum FuzzyMatcher {
         _ value: String,
         allowsBareCharacterClasses: Bool = true
     ) -> Bool {
-        value.contains("*") || value.contains("?") || (allowsBareCharacterClasses && wildcardTokens(from: value).contains {
+        value.contains("*") || value.contains("?") || (allowsBareCharacterClasses && value.contains("[") && wildcardTokens(from: value).contains {
             if case .characterClass = $0 {
                 return true
             }
@@ -1357,10 +1328,10 @@ public enum FuzzyMatcher {
         })
     }
 
-    static func exactWildcardLiteralAlternatives(_ pattern: String, maxAlternatives: Int = 128) -> [String]? {
+    private static func exactWildcardLiteralAlternatives(_ tokens: [WildcardToken], maxAlternatives: Int = 128) -> [String]? {
         var alternatives = [""]
 
-        for token in wildcardTokens(from: pattern) {
+        for token in tokens {
             switch token {
             case .star, .single:
                 return nil
@@ -1368,8 +1339,17 @@ public enum FuzzyMatcher {
                 for index in alternatives.indices {
                     alternatives[index].append(character)
                 }
-            case .characterClass(let members, let inverted):
+            case .characterClass(var members, let ranges, let inverted):
                 guard !inverted else { return nil }
+                let limit = maxAlternatives / alternatives.count
+                guard members.count <= limit else { return nil }
+                for range in ranges {
+                    guard range.count <= limit else { return nil }
+                    for value in range {
+                        if let scalar = UnicodeScalar(value) { members.insert(Character(scalar)) }
+                    }
+                    guard members.count <= limit else { return nil }
+                }
                 let sortedMembers = members.sorted { String($0) < String($1) }
                 guard !sortedMembers.isEmpty, alternatives.count * sortedMembers.count <= maxAlternatives else {
                     return nil
@@ -1390,36 +1370,33 @@ public enum FuzzyMatcher {
         return alternatives.filter { seen.insert($0).inserted }
     }
 
-    static func wildcardMatches(_ text: String, pattern: String) -> Bool {
-        let textChars = Array(text)
-        let patternTokens = wildcardTokens(from: pattern)
-        guard !patternTokens.isEmpty else { return false }
-
-        var previous = Array(repeating: false, count: textChars.count + 1)
-        previous[0] = true
-
-        for patternToken in patternTokens {
-            var current = Array(repeating: false, count: textChars.count + 1)
-
-            if case .star = patternToken {
-                current[0] = previous[0]
-                if !textChars.isEmpty {
-                    for index in 1...textChars.count {
-                        current[index] = previous[index] || current[index - 1]
-                    }
-                }
+    private static func wildcardMatches(_ text: String, tokens: [WildcardToken]) -> Bool {
+        guard !tokens.isEmpty else { return false }
+        // Only the latest star needs to grow on a mismatch. It can absorb
+        // anything an earlier star could have consumed after reaching it.
+        var cursor = text.startIndex
+        var token = 0
+        var afterStar: Int?
+        var starEnd = cursor
+        while cursor < text.endIndex {
+            if token < tokens.count, case .star = tokens[token] {
+                token += 1
+                if token == tokens.count { return true }
+                afterStar = token
+                starEnd = cursor
+            } else if token < tokens.count, tokens[token].matches(text[cursor]) {
+                token += 1
+                text.formIndex(after: &cursor)
+            } else if let afterStar {
+                text.formIndex(after: &starEnd)
+                cursor = starEnd
+                token = afterStar
             } else {
-                if !textChars.isEmpty {
-                    for index in 1...textChars.count {
-                        current[index] = previous[index - 1] && patternToken.matches(textChars[index - 1])
-                    }
-                }
+                return false
             }
-
-            previous = current
         }
-
-        return previous[textChars.count]
+        while token < tokens.count, case .star = tokens[token] { token += 1 }
+        return token == tokens.count
     }
 
     private static func wildcardTokens(from pattern: String) -> [WildcardToken] {
@@ -1467,13 +1444,14 @@ public enum FuzzyMatcher {
         }
 
         var members = Set<Character>()
+        var ranges: [ClosedRange<UInt32>] = []
         var previous: Character?
         var hasMember = false
 
         while index < characters.count {
             let character = characters[index]
             if character == "]", hasMember {
-                return (.characterClass(members, inverted: inverted), index + 1)
+                return (.characterClass(members, ranges: ranges, inverted: inverted), index + 1)
             }
 
             if
@@ -1481,8 +1459,13 @@ public enum FuzzyMatcher {
                 let previousMember = previous,
                 index + 1 < characters.count,
                 characters[index + 1] != "]",
-                addWildcardRange(from: previousMember, through: characters[index + 1], into: &members)
+                previousMember.unicodeScalars.count == 1,
+                characters[index + 1].unicodeScalars.count == 1,
+                let start = previousMember.unicodeScalars.first,
+                let end = characters[index + 1].unicodeScalars.first,
+                start.value <= end.value
             {
+                ranges.append(start.value...end.value)
                 previous = characters[index + 1]
                 hasMember = true
                 index += 2
@@ -1496,26 +1479,6 @@ public enum FuzzyMatcher {
         }
 
         return nil
-    }
-
-    private static func addWildcardRange(from start: Character, through end: Character, into members: inout Set<Character>) -> Bool {
-        let startScalars = Array(start.unicodeScalars)
-        let endScalars = Array(end.unicodeScalars)
-        guard startScalars.count == 1, endScalars.count == 1 else {
-            return false
-        }
-
-        let startScalar = startScalars[0]
-        let endScalar = endScalars[0]
-        guard startScalar.value <= endScalar.value else {
-            return false
-        }
-
-        for value in startScalar.value...endScalar.value {
-            guard let scalar = UnicodeScalar(value) else { return false }
-            members.insert(Character(scalar))
-        }
-        return true
     }
 
     private struct StructuredPathMatch {
@@ -1668,7 +1631,7 @@ public enum FuzzyMatcher {
 
     private static func structuredSegmentMatch(_ segment: String, pattern: String) -> StructuredSegmentMatch? {
         if containsWildcardSyntax(pattern) {
-            return wildcardMatches(segment, pattern: pattern) ? .wildcard : nil
+            return wildcardMatches(segment, tokens: wildcardTokens(from: pattern)) ? .wildcard : nil
         }
         if segment == pattern {
             return .exactLiteral
@@ -1728,42 +1691,7 @@ public enum FuzzyMatcher {
         return combined
     }
 
-    private static func boundedLevenshtein(_ lhs: String, _ rhs: String, limit: Int) -> Int? {
-        let a = Array(lhs)
-        let b = Array(rhs)
-        guard abs(a.count - b.count) <= limit else { return nil }
-
-        var previous = Array(0...b.count)
-        var current = Array(repeating: 0, count: b.count + 1)
-
-        for i in 1...a.count {
-            current[0] = i
-            var rowMinimum = current[0]
-
-            for j in 1...b.count {
-                let cost = a[i - 1] == b[j - 1] ? 0 : 1
-                current[j] = min(
-                    previous[j] + 1,
-                    current[j - 1] + 1,
-                    previous[j - 1] + cost
-                )
-                rowMinimum = min(rowMinimum, current[j])
-            }
-
-            if rowMinimum > limit {
-                return nil
-            }
-
-            swap(&previous, &current)
-        }
-
-        let distance = previous[b.count]
-        return distance <= limit ? distance : nil
-    }
-
-    private static func boundedDamerauLevenshtein(_ lhs: String, _ rhs: String, limit: Int) -> Int? {
-        let a = Array(lhs)
-        let b = Array(rhs)
+    private static func boundedDamerauLevenshtein(_ a: ArraySlice<Character>, _ b: [Character], limit: Int) -> Int? {
         guard abs(a.count - b.count) <= limit else { return nil }
         guard !a.isEmpty else { return b.count <= limit ? b.count : nil }
         guard !b.isEmpty else { return a.count <= limit ? a.count : nil }
@@ -1775,14 +1703,20 @@ public enum FuzzyMatcher {
         for i in 1...a.count {
             current[0] = i
             var rowMinimum = current[0]
-            for j in 1...b.count {
-                let cost = a[i - 1] == b[j - 1] ? 0 : 1
+            // An edit path within the limit cannot leave this diagonal band.
+            let lower = max(1, i - limit)
+            let upper = min(b.count, i + limit)
+            if lower > 1 { current[lower - 1] = limit + 1 }
+            if upper < b.count { current[upper + 1] = limit + 1 }
+            let index = a.startIndex + i - 1
+            for j in lower...upper {
+                let cost = a[index] == b[j - 1] ? 0 : 1
                 var value = min(
                     previous[j] + 1,
                     current[j - 1] + 1,
                     previous[j - 1] + cost
                 )
-                if i > 1, j > 1, a[i - 1] == b[j - 2], a[i - 2] == b[j - 1] {
+                if i > 1, j > 1, a[index] == b[j - 2], a[index - 1] == b[j - 1] {
                     value = min(value, previousPrevious[j - 2] + 1)
                 }
                 current[j] = value

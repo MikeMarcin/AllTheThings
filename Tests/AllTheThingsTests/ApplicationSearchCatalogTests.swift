@@ -251,6 +251,39 @@ struct ApplicationSearchCatalogTests {
         #expect(response.results.map(\.record.name) == ["Later.app"])
     }
 
+    @Test("negated app names cannot match through a compact alias")
+    func appAliasesRespectExclusions() throws {
+        let fixture = try AppCatalogFixture()
+        defer { fixture.remove() }
+        _ = try fixture.makeApp("Terminal.app")
+        _ = try fixture.makeApp("!Terminal.app")
+        _ = try fixture.makeApp("-Terminal.app")
+        _ = try fixture.makeApp("Calculator.app")
+        let catalog = ApplicationSearchCatalog()
+        for query in ["!terminal", "-terminal"] {
+            let response = try #require(catalog.search(
+                queryText: query, roots: [fixture.root], sort: SortSpec(column: .name, ascending: true)
+            ))
+            #expect(response.results.map(\.record.name) == ["Calculator.app"])
+        }
+    }
+
+    @Test("an invalidation during an app scan prevents publishing stale entries")
+    func invalidationDuringScan() throws {
+        let fixture = try AppCatalogFixture()
+        defer { fixture.remove() }
+        let manager = InvalidatingFileManager()
+        let catalog = ApplicationSearchCatalog(fileManager: manager)
+        let sort = SortSpec(column: .name, ascending: true)
+        manager.afterListing = { catalog.invalidate() }
+        _ = catalog.search(queryText: "", roots: [fixture.root], sort: sort)
+        manager.afterListing = nil
+
+        _ = try fixture.makeApp("Installed.app")
+        let next = try #require(catalog.search(queryText: "", roots: [fixture.root], sort: sort))
+        #expect(next.results.map(\.record.name) == ["Installed.app"])
+    }
+
     @Test("application root events invalidate a cached catalog")
     func applicationRootEventsInvalidateCachedCatalog() throws {
         let fixture = try AppCatalogFixture()
@@ -280,6 +313,18 @@ struct ApplicationSearchCatalogTests {
 
         let unrelated = [FileSystemEvent(path: "/tmp/Elsewhere/App.app", flags: 0, eventID: 2)]
         #expect(!ApplicationSearchEventFilter.shouldInvalidate(events: unrelated, roots: [fixture.root]))
+    }
+}
+
+private final class InvalidatingFileManager: FileManager, @unchecked Sendable {
+    var afterListing: (() -> Void)?
+
+    override func contentsOfDirectory(
+        at url: URL, includingPropertiesForKeys keys: [URLResourceKey]?, options mask: DirectoryEnumerationOptions
+    ) throws -> [URL] {
+        let children = try super.contentsOfDirectory(at: url, includingPropertiesForKeys: keys, options: mask)
+        afterListing?()
+        return children
     }
 }
 

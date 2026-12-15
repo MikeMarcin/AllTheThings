@@ -1759,6 +1759,57 @@ struct FileIndexTests {
         ).path))
     }
 
+    @Test("pending refreshes preserve recent files, exclusions, kinds and normalized extensions")
+    func pendingExactRefreshMatches() async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        let index = FileIndex(applicationName: "AllTheThingsTests-\(UUID().uuidString)", loadsSnapshotImmediately: false)
+        defer { try? manager.removeItem(at: index.dataDirectoryURL) }
+        let existing = root.appendingPathComponent("Alpha.txt")
+        let created = root.appendingPathComponent("Zulu.RÉSUMÉ")
+        let ignored = root.appendingPathComponent("Ignored.o")
+        let folder = root.appendingPathComponent("Bravo", isDirectory: true)
+        try "old".write(to: existing, atomically: true, encoding: .utf8)
+        index.replaceRecordsForTesting([try #require(FileRecord(url: existing))], roots: [root])
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
+        for (offset, file) in [existing, created, ignored].enumerated() {
+            try "changed".write(to: file, atomically: true, encoding: .utf8)
+            try manager.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(100 + offset))], ofItemAtPath: file.path)
+        }
+        let completion = CompletionFlag()
+        index.withIndexQueueHeldForTesting {
+            index.update(exactPaths: [existing.path, created.path, ignored.path, folder.path], recursivePaths: []) {
+                completion.mark()
+            }
+            let recent = index.search(SearchRequest(query: "", sort: SortSpec(column: .relevance, ascending: false)))
+            #expect(recent.results.map(\.record.path) == [folder.path, created.path, existing.path])
+            #expect(recent.totalMatches == 3)
+            #expect(recent.results.allSatisfy { $0.match == nil && $0.score == 0 })
+            #expect(searchPaths(in: index, query: "kind:folder") == [folder.path])
+            #expect(searchPaths(in: index, query: "ext:o").isEmpty)
+            #expect(searchPaths(in: index, query: "ext:resume") == [created.path])
+        }
+        try await waitUntil { completion.isMarked }
+        #expect(searchPaths(in: index, query: "ext:resume") == [created.path])
+    }
+
+    @Test("unlimited result requests stay bounded by the available rows")
+    func unlimitedResultRequests() {
+        let index = FileIndex(applicationName: "AllTheThingsTests-\(UUID().uuidString)", loadsSnapshotImmediately: false)
+        defer { try? FileManager.default.removeItem(at: index.dataDirectoryURL) }
+        let record = makeRecord(path: "/tmp/att-limit/Report.swift")
+        index.replaceRecordsForTesting([record])
+        for mode in [SearchMode.complete, .rankedResults, .interactivePreview] {
+            for query in ["", "report", "ext:swift"] {
+                let request = SearchRequest(query: query, sort: SortSpec(column: .name, ascending: true), mode: mode)
+                #expect(index.search(request, maxResults: .max).results.map(\.record.path) == [record.path])
+                #expect(index.search(request, maxResults: -1).results.isEmpty)
+            }
+        }
+    }
+
     @Test("complete search hides an exact-path deletion while its refresh is pending")
     func completeSearchHidesPendingExactDeletion() async throws {
         let fileManager = FileManager.default
@@ -7460,6 +7511,79 @@ struct FileIndexTests {
         #expect(searchPaths(in: index, query: "kind:app", includeHidden: true) == [safari.path])
         #expect(searchPaths(in: index, query: "ext:tar.gz", includeHidden: true) == [archive.path])
         #expect(searchPaths(in: index, query: ".gitignore", includeHidden: true) == [gitignore.path])
+    }
+
+    @Test("path-only relevance previews retain rows whose filenames also match")
+    func previewPathAndFilenameOverlap() {
+        let index = FileIndex(applicationName: "AllTheThingsTests-\(UUID().uuidString)", loadsSnapshotImmediately: false)
+        defer { try? FileManager.default.removeItem(at: index.dataDirectoryURL) }
+        let match = makeRecord(path: "/tmp/reports/reports.md")
+        index.replaceRecordsForTesting([match, makeRecord(path: "/tmp/unrelated/reports.md")])
+        let response = index.search(SearchRequest(
+            query: "path:reports", sort: SortSpec(column: .relevance, ascending: false), mode: .interactivePreview
+        ), maxResults: 1)
+        #expect(response.results.map(\.record.path) == [match.path])
+        #expect(!response.executionProfile.indexesUsed.contains(.nameGrams))
+    }
+
+    @Test("combined extension filters preserve wildcard classes, dotfiles and exclusions")
+    func combinedExtensionFilters() {
+        let records = ["Module.cpp", "Module.hpp", "Module.ipp", "Module.mpp", "Other.swift",
+                       ".gitignore", "copy.gitignore", "backup.tar.gz", "backup.gz", "README"]
+            .map { makeRecord(path: "/tmp/att-project/\($0)") }
+        let index = FileIndex(applicationName: "AllTheThingsTests-\(UUID().uuidString)", loadsSnapshotImmediately: false)
+        defer { try? FileManager.default.removeItem(at: index.dataDirectoryURL) }
+        index.replaceRecordsForTesting(records)
+
+        for query in ["kind:file *.[hic]pp", "ext:[h-i]pp !name:Other", "ext:[!c]pp",
+                      "path:project .gitignore", "ext:gitignore !name:copy", "ext:gitignore|[ci]pp",
+                      "ext:tar.gz kind:file", "ext:m*|[ci]pp", "ext:*", "*.tar.gz", "ext:tar.g?"] {
+            let expected = Set(records.filter { FuzzyMatcher.score(record: $0, query: query) != nil }.map(\.path))
+            #expect(!expected.isEmpty)
+            for mode in [SearchMode.complete, .rankedResults, .interactivePreview] {
+                let response = index.search(SearchRequest(
+                    query: query, sort: SortSpec(column: .name, ascending: true), includeHidden: true, mode: mode
+                ), maxResults: records.count)
+                #expect(Set(response.results.map(\.record.path)) == expected, "\(mode) \(query)")
+                #expect(response.totalMatches == expected.count, "\(mode) \(query)")
+            }
+        }
+    }
+
+    @Test("indexed typo searches retain repeated-letter and ancestor matches")
+    func indexedTypoCandidates() {
+        let records = [
+            makeRecord(path: "/tmp/zz/aa.md"),
+            makeRecord(path: "/tmp/zz/aaaaa.md"),
+            makeRecord(path: "/tmp/zz/acac.md"),
+            makeRecord(path: "/tmp/zz/src", isDirectory: true),
+            makeRecord(path: "/tmp/zz/src/file.md"),
+            makeRecord(path: "/tmp/zz/srcmissing/second.md"),
+            makeRecord(path: "/tmp/zz/other.txt")
+        ]
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        defer { try? FileManager.default.removeItem(at: index.dataDirectoryURL) }
+        index.replaceRecordsForTesting(records)
+        func verify(_ index: FileIndex) {
+            for query in ["name:aab", "name:aaaaab", "name:abacac", "path:sxc", "sxc", "path:srx ext:md"] {
+                let expected = Set(records.filter { FuzzyMatcher.score(record: $0, query: query) != nil }.map(\.path))
+                #expect(!expected.isEmpty)
+                let response = index.search(SearchRequest(
+                    query: query, sort: SortSpec(column: .relevance, ascending: false)
+                ), maxResults: records.count)
+                #expect(Set(response.results.map(\.record.path)) == expected, "\(query)")
+                #expect(response.totalMatches == expected.count)
+            }
+        }
+        verify(index)
+        index.removePathGramAccelerationForTesting()
+        verify(index)
+        index.addPathGramShardForTesting(range: 1..<4)
+        verify(index)
+        index.persistSnapshotForTesting()
+        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        verify(reloaded)
     }
 
     @Test("degraded previews isolate path caches by query token")

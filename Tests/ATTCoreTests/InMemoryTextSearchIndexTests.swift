@@ -16,10 +16,19 @@ struct InMemoryTextSearchIndexTests {
             ) == expected)
         }
         #expect(SortedPostingLists.matchingAtLeast(7, in: postings, rowCount: 64) == [])
-        #expect(SortedPostingLists.matchingAtLeast(1, in: [], rowCount: 64) == [])
+        #expect(SortedPostingLists.matchingAtLeast(1, in: [[Int32]](), rowCount: 64) == [])
+        #expect(SortedPostingLists.matchingAtLeast(1, in: [[Int32(-1)]], rowCount: 64) == nil)
+        #expect(SortedPostingLists.matchingAtLeast(1, in: [[Int32(64)]], rowCount: 64) == nil)
         #expect(SortedPostingLists.matchingAtLeast(
             2, in: postings, rowCount: 64, shouldCancel: { true }
         ) == nil)
+    }
+
+    @Test("intersection handles nonzero slice offsets and cancellation of one posting")
+    func slicedPostings() {
+        let rows: [Int32] = [1, 2, 3, 4, 5]
+        #expect(SortedPostingLists.intersection([rows[1...3], rows[2...4]]) == [3, 4])
+        #expect(SortedPostingLists.intersection([rows], shouldCancel: { true }) == nil)
     }
 
     @Test("indexed candidates preserve normalized fuzzy subsequence matches")
