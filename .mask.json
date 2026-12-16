@@ -1,7 +1,5 @@
 {
-  "default_agents": [
-    "codex"
-  ],
+  "default_agents": "all",
   "schema_version": 2,
   "skills": [
     {
