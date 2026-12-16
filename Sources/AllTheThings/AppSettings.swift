@@ -189,6 +189,7 @@ enum AppSettings {
     }
 
     static func registerDefaults(_ defaults: UserDefaults = .standard) {
+        let hasPersistedExclusionPatterns = defaults.object(forKey: exclusionPatternsKey) != nil
         defaults.register(defaults: [
             allowMultipleInstancesKey: false,
             globalSearchHotKeyEnabledKey: true,
@@ -213,11 +214,10 @@ enum AppSettings {
             darkMatchColorsKey: defaultMatchColorHexes(isDark: true),
             searchHistoryRetentionKey: AppSearchHistoryRetention.defaultEntryCount,
             searchRefinementTimeLimitKey: defaultSearchRefinementTimeLimit,
-            exclusionPatternsKey: FileExclusionRules.defaultPatterns,
             optimizedSortColumnsKey: SortColumn.optimizedIndexColumns.map(\.rawValue)
         ])
         migrateIndexedRootDefaults(defaults)
-        migrateExclusionDefaults(defaults)
+        migrateExclusionDefaults(defaults, hasPersistedPatterns: hasPersistedExclusionPatterns)
     }
 
     static func themePreference(defaults: UserDefaults = .standard) -> AppThemePreference {
@@ -379,6 +379,7 @@ enum AppSettings {
 
     static func saveSearchRefinementTimeLimit(_ seconds: TimeInterval, defaults: UserDefaults = .standard) {
         guard seconds.isFinite, seconds >= 0 else { return }
+        guard searchRefinementTimeLimit(defaults: defaults) != seconds else { return }
         defaults.set(seconds, forKey: searchRefinementTimeLimitKey)
     }
 
@@ -709,9 +710,18 @@ enum AppSettings {
         defaults.set(defaultIndexedPaths, forKey: indexedRootsKey)
     }
 
-    private static func migrateExclusionDefaults(_ defaults: UserDefaults) {
+    private static func migrateExclusionDefaults(
+        _ defaults: UserDefaults,
+        hasPersistedPatterns: Bool
+    ) {
         let currentVersion = defaults.integer(forKey: exclusionDefaultsVersionKey)
         guard currentVersion < currentExclusionDefaultsVersion else { return }
+
+        guard hasPersistedPatterns else {
+            defaults.set(currentExclusionDefaultsVersion, forKey: exclusionDefaultsVersionKey)
+            defaults.synchronize()
+            return
+        }
 
         var patterns = exclusionPatterns(defaults: defaults)
         var didChangePatterns = false
@@ -719,6 +729,13 @@ enum AppSettings {
         if currentVersion < 3 {
             let retiredPatterns = Set(retiredVersionTwoDefaultExclusionPatterns)
             let filteredPatterns = patterns.filter { !retiredPatterns.contains($0) }
+            if filteredPatterns.count != patterns.count {
+                patterns = filteredPatterns
+                didChangePatterns = true
+            }
+        }
+        if currentVersion < 9 {
+            let filteredPatterns = patterns.filter { $0 != ".git/objects/" }
             if filteredPatterns.count != patterns.count {
                 patterns = filteredPatterns
                 didChangePatterns = true

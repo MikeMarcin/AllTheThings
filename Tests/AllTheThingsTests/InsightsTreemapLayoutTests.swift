@@ -1007,6 +1007,55 @@ struct InsightsTreemapLayoutTests {
         #expect(lightChart > darkChart + 0.3)
     }
 
+    @Test("activity chart lays out three distinct side-by-side series bars per bucket")
+    func activityChartSeriesBarRectsAreDistinct() {
+        let bucket = NSRect(x: 10, y: 0, width: 18, height: 80)
+        let bars = InsightsActivityChartLayout.seriesBarRects(in: bucket)
+
+        #expect(bars.searches.width > 0)
+        #expect(bars.actions.width > 0)
+        #expect(bars.updates.width > 0)
+        #expect(bars.searches.maxX <= bars.actions.minX)
+        #expect(bars.actions.maxX <= bars.updates.minX)
+        #expect(bars.updates.maxX <= bucket.maxX)
+    }
+
+    @Test("index files chart preserves positive span for trailing tiny slices")
+    func indexFilesChartPreservesTrailingSliceSpan() {
+        let items = [
+            InsightsIndexFileDisplayItem(name: "huge.bin", bytes: 1_000_000_000, packageBytes: 1_000_000_003, isPackageOverhead: false),
+            InsightsIndexFileDisplayItem(name: "a.bin", bytes: 1, packageBytes: 1_000_000_003, isPackageOverhead: false),
+            InsightsIndexFileDisplayItem(name: "b.bin", bytes: 1, packageBytes: 1_000_000_003, isPackageOverhead: false),
+            InsightsIndexFileDisplayItem(name: "c.bin", bytes: 1, packageBytes: 1_000_000_003, isPackageOverhead: false)
+        ]
+
+        let spans = InsightsIndexFilesChartLayout.spans(from: items)
+        #expect(spans.count == 4)
+        #expect(spans.allSatisfy { $0.endAngle > $0.startAngle })
+        #expect(spans.last?.endAngle == 360)
+    }
+
+    @Test("energy calendar tolerates duplicate day keys without trapping")
+    func energyCalendarToleratesDuplicateDayKeys() throws {
+        let referenceDate = try #require(Calendar(identifier: .gregorian).date(from: DateComponents(
+            year: 2026,
+            month: 7,
+            day: 4
+        )))
+        let buckets = [
+            DailyUsageBucket(day: "2026-07-01"),
+            DailyUsageBucket(day: "2026-07-01")
+        ]
+
+        let grid = InsightsEnergyCalendarLayout.layout(
+            buckets: buckets,
+            in: NSRect(x: 0, y: 0, width: 350, height: 140),
+            referenceDate: referenceDate
+        )
+        let matched = grid.items.first { $0.day == "2026-07-01" }
+        #expect(matched?.bucketIndex == 1)
+    }
+
     private func center(of rect: NSRect) -> NSPoint {
         NSPoint(x: rect.midX, y: rect.midY)
     }

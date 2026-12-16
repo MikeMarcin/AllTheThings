@@ -44,8 +44,19 @@ enum InsightsEnergyCPUDisplay {
 final class InsightsEnergyChartView: NSView {
     var usage = IndexUsageMetrics() {
         didSet {
+            invalidateLayoutCaches()
             refreshHoverAfterContentUpdate()
             needsDisplay = true
+        }
+    }
+
+    var referenceDate: Date = Date() {
+        didSet {
+            if cachedCalendarGridReferenceDate != referenceDate {
+                cachedCalendarGrid = nil
+                cachedCalendarGridBounds = .zero
+                cachedCalendarGridReferenceDate = nil
+            }
         }
     }
 
@@ -63,6 +74,26 @@ final class InsightsEnergyChartView: NSView {
     private var trackingArea: NSTrackingArea?
     private var hoveredTarget: InsightsEnergyHoverTarget?
     private var hoverPoint: NSPoint?
+    private var cachedRecentSamples: [EnergyUsageIntervalSample]?
+    private var cachedRecentRollups: [EnergyUsageRollup]?
+    private var cachedCalendarGrid: InsightsEnergyCalendarGrid?
+    private var cachedCalendarGridBounds: NSRect = .zero
+    private var cachedCalendarGridReferenceDate: Date?
+
+    private static let dateTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    private func invalidateLayoutCaches() {
+        cachedRecentSamples = nil
+        cachedRecentRollups = nil
+        cachedCalendarGrid = nil
+        cachedCalendarGridBounds = .zero
+        cachedCalendarGridReferenceDate = nil
+    }
 
     override func updateTrackingAreas() {
         if let trackingArea {
@@ -70,7 +101,7 @@ final class InsightsEnergyChartView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
+            options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
             owner: self,
             userInfo: nil
         )
@@ -86,16 +117,22 @@ final class InsightsEnergyChartView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        let previousTarget = hoveredTarget
         updateHover(at: point)
         updateHoverCard()
-        needsDisplay = true
+        if hoveredTarget != previousTarget {
+            needsDisplay = true
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
+        let hadHover = hoveredTarget != nil
         hoveredTarget = nil
         hoverPoint = nil
         InsightsHoverCard.hide(from: self)
-        needsDisplay = true
+        if hadHover {
+            needsDisplay = true
+        }
     }
 
     private func refreshHoverAfterContentUpdate() {
@@ -119,6 +156,10 @@ final class InsightsEnergyChartView: NSView {
         switch range {
         case .hour:
             let samples = recentSamples()
+            guard samples.contains(where: { $0.cpuTime > 0 || $0.wakeups > 0 }) else {
+                hoveredTarget = nil
+                return
+            }
             let currentIndex: Int?
             if case let .sample(index) = hoveredTarget {
                 currentIndex = index
@@ -134,11 +175,14 @@ final class InsightsEnergyChartView: NSView {
                 .map(InsightsEnergyHoverTarget.sample)
         case .day:
             let rollups = recentRollups()
+            guard rollups.contains(where: { $0.energy.total.cpuTime > 0 || $0.energy.total.wakeups > 0 }) else {
+                hoveredTarget = nil
+                return
+            }
             hoveredTarget = InsightsEnergyTimelineLayout.rollupIndex(at: point, rollups: rollups, in: bounds)
                 .map(InsightsEnergyHoverTarget.rollup)
         case .calendar:
-            let buckets = usage.dailyBuckets
-            let grid = InsightsEnergyCalendarLayout.layout(buckets: buckets, in: bounds)
+            let grid = calendarGrid()
             hoveredTarget = InsightsEnergyCalendarLayout.itemIndex(at: point, in: grid.items)
                 .map(InsightsEnergyHoverTarget.day)
         }
@@ -292,7 +336,7 @@ final class InsightsEnergyChartView: NSView {
 
     private func drawCalendar() {
         let buckets = usage.dailyBuckets
-        let grid = InsightsEnergyCalendarLayout.layout(buckets: buckets, in: bounds)
+        let grid = calendarGrid()
         drawCalendarGrid(grid)
         let visibleBuckets = grid.items.compactMap { item -> DailyUsageBucket? in
             guard let bucketIndex = item.bucketIndex, bucketIndex < buckets.count else { return nil }
@@ -408,7 +452,7 @@ final class InsightsEnergyChartView: NSView {
         maxLoad: Double,
         plot: NSRect
     ) {
-        guard loads.count == samples.count, samples.count == slots.count else { return }
+        guard loads.count == samples.count, samples.count == slots.count, !samples.isEmpty else { return }
         let points = InsightsEnergyTimelineLayout.cpuLoadPoints(
             loads: loads,
             maxLoad: maxLoad,
@@ -416,20 +460,51 @@ final class InsightsEnergyChartView: NSView {
             plot: plot
         )
         guard !points.isEmpty else { return }
-        let baseline = points.map { NSPoint(x: $0.x, y: plot.maxY) }
 
-        for (sample, slot) in zip(samples, slots) {
-            let clipRect = slot.intersection(plot)
-            guard !clipRect.isEmpty else { continue }
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: clipRect).addClip()
-            drawArea(
-                upperPoints: points,
-                lowerPoints: baseline,
-                color: Self.fillColor(for: sample.mode)
-            )
-            drawLine(points: points, color: Self.color(for: sample.mode), lineWidth: 1.5)
-            NSGraphicsContext.restoreGraphicsState()
+        var runStart = 0
+        var paintedRightEdge = plot.minX
+        while runStart < samples.count {
+            let mode = samples[runStart].mode
+            var runEnd = runStart
+            while runEnd + 1 < samples.count, samples[runEnd + 1].mode == mode {
+                runEnd += 1
+            }
+
+            let runMinX = max(paintedRightEdge, slots[runStart].minX)
+            var runMaxX = slots[runStart].maxX
+            if runEnd > runStart {
+                for index in (runStart + 1)...runEnd {
+                    runMaxX = max(runMaxX, slots[index].maxX)
+                }
+            }
+            let clipRect = NSRect(
+                x: runMinX,
+                y: plot.minY,
+                width: max(0, runMaxX - runMinX),
+                height: plot.height
+            ).intersection(plot)
+
+            if !clipRect.isEmpty {
+                paintedRightEdge = max(paintedRightEdge, clipRect.maxX)
+                // points = [leadingEdge, mid(0), ..., mid(N-1), trailingEdge], so
+                // indices runStart...(runEnd + 2) bracket all line segments crossing this run.
+                let sliceStart = max(0, runStart)
+                let sliceEnd = min(points.count - 1, runEnd + 2)
+                let runPoints = Array(points[sliceStart...sliceEnd])
+                let runBaseline = runPoints.map { NSPoint(x: $0.x, y: plot.maxY) }
+
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(rect: clipRect).addClip()
+                drawArea(
+                    upperPoints: runPoints,
+                    lowerPoints: runBaseline,
+                    color: Self.fillColor(for: mode)
+                )
+                drawLine(points: runPoints, color: Self.color(for: mode), lineWidth: 1.5)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+
+            runStart = runEnd + 1
         }
     }
 
@@ -632,15 +707,42 @@ final class InsightsEnergyChartView: NSView {
     }
 
     private func recentSamples() -> [EnergyUsageIntervalSample] {
-        let referenceDate = usage.recentEnergySamples.last?.completedAt ?? Date()
-        let cutoff = referenceDate.addingTimeInterval(-60 * 60)
-        return usage.recentEnergySamples.filter { $0.completedAt >= cutoff }
+        if let cachedRecentSamples {
+            return cachedRecentSamples
+        }
+        let sampleReferenceDate = usage.recentEnergySamples.last?.completedAt ?? referenceDate
+        let cutoff = sampleReferenceDate.addingTimeInterval(-60 * 60)
+        let filtered = usage.recentEnergySamples.filter { $0.completedAt >= cutoff }
+        cachedRecentSamples = filtered
+        return filtered
     }
 
     private func recentRollups() -> [EnergyUsageRollup] {
-        let referenceDate = usage.energyRollups.last?.bucketStart.addingTimeInterval(IndexUsageMetrics.energyRollupInterval) ?? Date()
-        let cutoff = referenceDate.addingTimeInterval(-24 * 60 * 60)
-        return usage.energyRollups.filter { $0.bucketStart >= cutoff }
+        if let cachedRecentRollups {
+            return cachedRecentRollups
+        }
+        let rollupReferenceDate = usage.energyRollups.last?.bucketStart.addingTimeInterval(IndexUsageMetrics.energyRollupInterval) ?? referenceDate
+        let cutoff = rollupReferenceDate.addingTimeInterval(-24 * 60 * 60)
+        let filtered = usage.energyRollups.filter { $0.bucketStart >= cutoff }
+        cachedRecentRollups = filtered
+        return filtered
+    }
+
+    private func calendarGrid() -> InsightsEnergyCalendarGrid {
+        if let cachedCalendarGrid,
+           cachedCalendarGridBounds == bounds,
+           cachedCalendarGridReferenceDate == referenceDate {
+            return cachedCalendarGrid
+        }
+        let grid = InsightsEnergyCalendarLayout.layout(
+            buckets: usage.dailyBuckets,
+            in: bounds,
+            referenceDate: referenceDate
+        )
+        cachedCalendarGrid = grid
+        cachedCalendarGridBounds = bounds
+        cachedCalendarGridReferenceDate = referenceDate
+        return grid
     }
 
     private func maxWakeupsPerMinute(samples: [EnergyUsageIntervalSample]) -> Double {
@@ -805,10 +907,7 @@ final class InsightsEnergyChartView: NSView {
     }
 
     private func dateTimeString(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .short
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
+        Self.dateTimeFormatter.string(from: date)
     }
 }
 
@@ -979,11 +1078,13 @@ enum InsightsEnergyTimelineLayout {
             let value = values(index)
             let endOffset = value.completedAt.timeIntervalSince(start)
             let width = max(minimumSlotWidth, CGFloat(value.duration / duration) * plot.width)
-            let x = plot.minX + CGFloat(endOffset / duration) * plot.width - width
+            let rawX = plot.minX + CGFloat(endOffset / duration) * plot.width - width
+            let clampedX = min(max(rawX, plot.minX), plot.maxX - minimumSlotWidth)
+            let clampedWidth = min(max(width, minimumSlotWidth), max(minimumSlotWidth, plot.maxX - clampedX))
             return NSRect(
-                x: min(max(x, plot.minX), plot.maxX - minimumSlotWidth),
+                x: clampedX,
                 y: plot.minY,
-                width: min(max(width, minimumSlotWidth), plot.width),
+                width: clampedWidth,
                 height: plot.height
             )
         }
@@ -1040,7 +1141,10 @@ enum InsightsEnergyCalendarLayout {
         let cellHeight = plot.height / CGFloat(rows)
         let gap = max(1, min(4, min(cellWidth, cellHeight) * 0.14))
         let radius = max(1.5, min(cellWidth - gap, cellHeight - gap) * 0.34)
-        let bucketIndexesByDay = Dictionary(uniqueKeysWithValues: datedBuckets.map { ($0.bucket.day, $0.index) })
+        let bucketIndexesByDay = Dictionary(
+            datedBuckets.map { ($0.bucket.day, $0.index) },
+            uniquingKeysWith: { _, latest in latest }
+        )
 
         let weekdayLabels = weekdayTitles.enumerated().map { row, title in
             InsightsEnergyCalendarLabel(
@@ -1116,14 +1220,15 @@ enum InsightsEnergyCalendarLayout {
         cellWidth: CGFloat,
         calendar: Calendar
     ) -> [InsightsEnergyCalendarLabel] {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MMM"
+        let symbols = calendar.shortMonthSymbols
 
         return (0..<displayedMonthCount).compactMap { offset in
             guard let date = calendar.date(byAdding: .month, value: offset, to: firstMonthStart) else { return nil }
+            let monthIndex = calendar.component(.month, from: date) - 1
+            let title = symbols.indices.contains(monthIndex) ? symbols[monthIndex] : ""
             let column = weekIndex(for: date, from: firstWeekStart, calendar: calendar)
             return InsightsEnergyCalendarLabel(
-                title: formatter.string(from: date),
+                title: title,
                 rect: NSRect(
                     x: plot.minX + CGFloat(column) * cellWidth,
                     y: plot.minY - monthLabelHeight + 2,
@@ -1157,6 +1262,8 @@ enum InsightsEnergyCalendarLayout {
 
     private static func gregorianCalendar() -> Calendar {
         var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = .current
+        calendar.timeZone = .current
         calendar.firstWeekday = 2
         return calendar
     }

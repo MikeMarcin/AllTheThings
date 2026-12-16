@@ -52,7 +52,9 @@ enum DiagnosticsReportBuilder {
 
         lines.append("## Index Status")
         lines.append("- Phase: \(snapshot.health.phase.rawValue)")
-        lines.append("- Status: \(snapshot.health.status)")
+        let configuredRootPaths = AppSettings.indexedRoots(defaults: defaults).map(\.path)
+        let knownRootPaths = Array(Set(snapshot.roots.map(\.path) + configuredRootPaths))
+        lines.append("- Status: \(sanitizedStatus(snapshot.health.status, rootPaths: knownRootPaths, includeRootPaths: includeRootPaths))")
         lines.append("- Indexed Rows: \(snapshot.stats.indexedCount)")
         lines.append("- Searchable Rows: \(snapshot.stats.searchableCount)")
         lines.append("- Optimized Rows: \(snapshot.stats.optimizedCount)")
@@ -270,9 +272,58 @@ enum DiagnosticsReportBuilder {
         #endif
     }
 
+    private static let formatterLock = NSLock()
+    private nonisolated(unsafe) static let sharedISO8601Formatter = ISO8601DateFormatter()
+    private nonisolated(unsafe) static let sharedShortDurationFormatter: MeasurementFormatter = {
+        let formatter = MeasurementFormatter()
+        formatter.unitOptions = .providedUnit
+        formatter.numberFormatter.maximumFractionDigits = 1
+        return formatter
+    }()
+    private nonisolated(unsafe) static let sharedLongDurationFormatter: MeasurementFormatter = {
+        let formatter = MeasurementFormatter()
+        formatter.unitOptions = .providedUnit
+        formatter.numberFormatter.maximumFractionDigits = 2
+        return formatter
+    }()
+    private nonisolated(unsafe) static let sharedByteCountFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowsNonnumericFormatting = false
+        return formatter
+    }()
+    private static let pathRedactionRegex = try? NSRegularExpression(
+        pattern: #"(?:(?<=^)|(?<=[\s(\["'=]))(?:/|~/)(?:[^\s'"<>()\[\]{},;]|\\ )+"#,
+        options: []
+    )
+
+    private static func sanitizedStatus(
+        _ status: String,
+        rootPaths: [String],
+        includeRootPaths: Bool
+    ) -> String {
+        guard !includeRootPaths else { return status }
+        var redacted = status
+        for rootPath in rootPaths.filter({ $0.count > 1 }).sorted(by: { $0.count > $1.count }) {
+            redacted = redacted.replacingOccurrences(of: rootPath, with: "<redacted-path>")
+        }
+        if let regex = pathRedactionRegex {
+            let fullRange = NSRange(redacted.startIndex..<redacted.endIndex, in: redacted)
+            redacted = regex.stringByReplacingMatches(
+                in: redacted,
+                options: [],
+                range: fullRange,
+                withTemplate: "<redacted-path>"
+            )
+        }
+        return redacted
+    }
+
     private static func dateString(_ date: Date?) -> String {
         guard let date else { return "unknown" }
-        return ISO8601DateFormatter().string(from: date)
+        return formatterLock.withLock {
+            sharedISO8601Formatter.string(from: date)
+        }
     }
 
     private static func durationString(_ duration: TimeInterval?) -> String {
@@ -281,17 +332,18 @@ enum DiagnosticsReportBuilder {
     }
 
     private static func durationString(_ duration: TimeInterval) -> String {
-        let formatter = MeasurementFormatter()
-        formatter.unitOptions = .providedUnit
-        formatter.numberFormatter.maximumFractionDigits = duration < 1 ? 1 : 2
-        return formatter.string(from: Measurement(value: max(duration, 0), unit: UnitDuration.seconds))
+        let clamped = max(duration, 0)
+        return formatterLock.withLock {
+            let formatter = clamped < 1 ? sharedShortDurationFormatter : sharedLongDurationFormatter
+            return formatter.string(from: Measurement(value: clamped, unit: UnitDuration.seconds))
+        }
     }
 
     private static func byteString(_ bytes: UInt64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        formatter.allowsNonnumericFormatting = false
-        return formatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
+        let count = Int64(min(bytes, UInt64(Int64.max)))
+        return formatterLock.withLock {
+            sharedByteCountFormatter.string(fromByteCount: count)
+        }
     }
 
     private static func storageMeasurementString(_ storage: IndexStorageInsights) -> String {

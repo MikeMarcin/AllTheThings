@@ -14,7 +14,7 @@ public struct InMemoryTextSearchIndex: Equatable, Sendable {
         for (index, text) in normalizedTexts.enumerated() {
             guard let storedIndex = Int32(exactly: index) else { break }
             for byte in Set(text.utf8) {
-                let key = SearchTextGrams.key(bytes: [byte], start: 0, length: 1)
+                let key = SearchTextGrams.key(byte: byte)
                 postings[key, default: []].append(storedIndex)
             }
         }
@@ -27,9 +27,7 @@ public struct InMemoryTextSearchIndex: Equatable, Sendable {
         )
         guard !normalizedQuery.isEmpty else { return Array(normalizedTexts.indices) }
 
-        let keys = Set(normalizedQuery.utf8).map {
-            SearchTextGrams.key(bytes: [$0], start: 0, length: 1)
-        }
+        let keys = Set(normalizedQuery.utf8).map(SearchTextGrams.key(byte:))
         var postings = keys.compactMap { bytePostings[$0] }
         guard postings.count == keys.count,
               !postings.isEmpty else {
@@ -55,15 +53,38 @@ public struct InMemoryTextSearchIndex: Equatable, Sendable {
 enum SearchTextGrams {
     static func collectKeys(from text: String, into keys: inout Set<Int>) {
         guard !text.isEmpty else { return }
-        let bytes = Array(text.utf8)
-        guard !bytes.isEmpty else { return }
-
-        for length in 1...min(3, bytes.count) {
-            let lastStart = bytes.count - length
-            for start in 0...lastStart {
-                keys.insert(key(bytes: bytes, start: start, length: length))
+        let collected = text.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            collectKeys(from: bytes, into: &keys)
+            return true
+        }
+        if collected != true {
+            let bytes = Array(text.utf8)
+            bytes.withUnsafeBufferPointer { buffer in
+                collectKeys(from: buffer, into: &keys)
             }
         }
+    }
+
+    private static func collectKeys(from bytes: UnsafeBufferPointer<UInt8>, into keys: inout Set<Int>) {
+        let count = bytes.count
+        guard count > 0 else { return }
+
+        for start in 0..<count {
+            let b0 = Int(bytes[start])
+            keys.insert((1 << 24) | (b0 << 16))
+            if start + 1 < count {
+                let b1 = Int(bytes[start + 1])
+                keys.insert((2 << 24) | (b0 << 16) | (b1 << 8))
+                if start + 2 < count {
+                    let b2 = Int(bytes[start + 2])
+                    keys.insert((3 << 24) | (b0 << 16) | (b1 << 8) | b2)
+                }
+            }
+        }
+    }
+
+    static func key(byte: UInt8) -> Int {
+        (1 << 24) | (Int(byte) << 16)
     }
 
     static func queryKeys(for tokenBytes: [UInt8]) -> [Int] {
@@ -92,11 +113,56 @@ enum SortedPostingLists {
     /// Posting lists contain unique, sorted row IDs. Counting each list once is
     /// equivalent to unioning every intersection of `requiredCount` lists, without
     /// the combinatorial rereads and intermediate allocations.
+    static func matchingAtLeast<Posting: RandomAccessCollection>(
+        _ requiredCount: Int,
+        in postings: [Posting],
+        rowCount: Int,
+        shouldCancel: @Sendable () -> Bool = { false }
+    ) -> [Int32]? where Posting.Element == Int32, Posting.Index == Int {
+        guard !shouldCancel() else { return nil }
+        guard requiredCount > 0, requiredCount <= postings.count else { return [] }
+        if requiredCount == postings.count {
+            for posting in postings {
+                if let firstRow = posting.first, firstRow < 0 { return nil }
+                if let lastRow = posting.last, Int(lastRow) >= rowCount { return nil }
+            }
+            var sortedPostings = postings
+            sortedPostings.sort { $0.count < $1.count }
+            guard let intersected = intersection(sortedPostings, shouldCancel: shouldCancel) else {
+                return nil
+            }
+            for rowID in intersected {
+                guard rowID >= 0, Int(rowID) < rowCount else { return nil }
+            }
+            return intersected
+        }
+        return matchingAtLeastCounting(
+            requiredCount,
+            in: postings,
+            rowCount: rowCount,
+            shouldCancel: shouldCancel
+        )
+    }
+
     static func matchingAtLeast<Posting: Collection>(
         _ requiredCount: Int,
         in postings: [Posting],
         rowCount: Int,
         shouldCancel: @Sendable () -> Bool = { false }
+    ) -> [Int32]? where Posting.Element == Int32 {
+        matchingAtLeastCounting(
+            requiredCount,
+            in: postings,
+            rowCount: rowCount,
+            shouldCancel: shouldCancel
+        )
+    }
+
+    private static func matchingAtLeastCounting<Posting: Collection>(
+        _ requiredCount: Int,
+        in postings: [Posting],
+        rowCount: Int,
+        shouldCancel: @Sendable () -> Bool
     ) -> [Int32]? where Posting.Element == Int32 {
         guard !shouldCancel() else { return nil }
         guard requiredCount > 0, requiredCount <= postings.count else { return [] }
@@ -155,8 +221,17 @@ enum SortedPostingLists {
         _ rhs: Posting,
         shouldCancel: @Sendable () -> Bool = { false }
     ) -> [Int32]? where Posting.Element == Int32, Posting.Index == Int {
+        guard !lhs.isEmpty, !rhs.isEmpty else { return [] }
+        let rhsCount = rhs.count
+        if rhsCount > lhs.count * 16 {
+            return gallopingIntersection(smaller: lhs, larger: rhs, shouldCancel: shouldCancel)
+        }
+        if lhs.count > rhsCount * 16 {
+            return gallopingIntersection(smaller: rhs, larger: lhs, shouldCancel: shouldCancel)
+        }
+
         var result: [Int32] = []
-        result.reserveCapacity(min(lhs.count, rhs.count))
+        result.reserveCapacity(min(lhs.count, rhsCount))
 
         var leftIndex = 0
         var rightIndex = rhs.startIndex
@@ -177,6 +252,69 @@ enum SortedPostingLists {
                 rightIndex += 1
             }
         }
+        return result
+    }
+
+    private static func gallopingIntersection<
+        Small: RandomAccessCollection,
+        Large: RandomAccessCollection
+    >(
+        smaller: Small,
+        larger: Large,
+        shouldCancel: @Sendable () -> Bool
+    ) -> [Int32]?
+    where Small.Element == Int32, Small.Index == Int,
+          Large.Element == Int32, Large.Index == Int {
+        var result: [Int32] = []
+        result.reserveCapacity(smaller.count)
+
+        var largeIndex = larger.startIndex
+        let largeEnd = larger.endIndex
+        var probeCount = 0
+
+        for target in smaller {
+            if probeCount & 63 == 0, shouldCancel() { return nil }
+            probeCount += 1
+            guard largeIndex < largeEnd else { break }
+
+            if larger[largeIndex] >= target {
+                if larger[largeIndex] == target {
+                    result.append(target)
+                    largeIndex += 1
+                }
+                continue
+            }
+
+            // Exponential search from largeIndex to bound the binary search window.
+            var step = 1
+            var low = largeIndex + 1
+            var high = low
+            while high < largeEnd, larger[high] < target {
+                low = high + 1
+                step &*= 2
+                let next = largeIndex + step
+                high = next < largeEnd ? next : largeEnd
+            }
+            if high > largeEnd {
+                high = largeEnd
+            }
+
+            while low < high {
+                let mid = low + (high - low) / 2
+                if larger[mid] < target {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+
+            largeIndex = low
+            if largeIndex < largeEnd, larger[largeIndex] == target {
+                result.append(target)
+                largeIndex += 1
+            }
+        }
+
         return result
     }
 }

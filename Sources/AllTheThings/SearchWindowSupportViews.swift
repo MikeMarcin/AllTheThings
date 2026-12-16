@@ -33,11 +33,17 @@ final class MatchIconCellView: NSTableCellView {
 
         let trackingArea = NSTrackingArea(
             rect: .zero,
-            options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited],
+            options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited],
             owner: self
         )
         addTrackingArea(trackingArea)
         self.trackingArea = trackingArea
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        hidePlacard()
+        placard = nil
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -62,7 +68,8 @@ final class MatchIconCellView: NSTableCellView {
         iconView.removeAllToolTips()
         toolTip = nil
         iconView.toolTip = nil
-        iconView.image = Self.tintedImage(icon, color: color)
+        iconView.image = icon
+        iconView.contentTintColor = color
         iconView.isHidden = icon == nil
         setAccessibilityLabel(placard?.title)
         iconView.setAccessibilityLabel(placard?.title)
@@ -135,22 +142,6 @@ final class MatchIconCellView: NSTableCellView {
             view = current.superview
         }
         return nil
-    }
-
-    private static func tintedImage(_ image: NSImage?, color: NSColor) -> NSImage? {
-        guard let image else { return nil }
-
-        let size = NSSize(width: 18, height: 18)
-        let tinted = NSImage(size: size)
-        tinted.lockFocus()
-        NSGraphicsContext.current?.imageInterpolation = .high
-        let rect = NSRect(origin: .zero, size: size)
-        image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
-        color.set()
-        rect.fill(using: .sourceAtop)
-        tinted.unlockFocus()
-        tinted.isTemplate = false
-        return tinted
     }
 }
 
@@ -733,6 +724,14 @@ class ContextTargetingTableView: NSTableView {
         super.rightMouseDown(with: event)
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let location = convert(event.locationInWindow, from: nil)
+        let clickedRow = row(at: location)
+        setContextMenuTargetRow(clickedRow >= 0 ? clickedRow : nil)
+
+        return super.menu(for: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let isTab = event.keyCode == UInt16(kVK_Tab)
@@ -791,6 +790,14 @@ final class FileTableView: ContextTargetingTableView {
 
     @objc func copy(_ sender: Any?) {
         copyAction?()
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(copy(_:)) {
+            return !selectedRowIndexes.isEmpty
+                || contextMenuTargetRow.map { $0 >= 0 && $0 < numberOfRows } == true
+        }
+        return super.validateUserInterfaceItem(item)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -908,6 +915,14 @@ final class SearchHistoryTableView: ContextTargetingTableView {
 
     @objc func copy(_ sender: Any?) {
         copyAction?()
+    }
+
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(copy(_:)) {
+            return !selectedRowIndexes.isEmpty
+                || contextMenuTargetRow.map { $0 >= 0 && $0 < numberOfRows } == true
+        }
+        return super.validateUserInterfaceItem(item)
     }
 
     override func keyDown(with event: NSEvent) {

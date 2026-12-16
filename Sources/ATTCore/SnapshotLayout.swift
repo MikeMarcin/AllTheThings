@@ -7,6 +7,8 @@ enum SnapshotLayout {
     static let temporaryPackageSuffix = ".attindex.tmp"
     static let checkpointPackageName = "filename-index-v\(schemaVersion)-checkpoint.attindex"
     static let temporaryCheckpointPackagePrefix = "filename-index-v\(schemaVersion)-checkpoint-"
+    static let temporaryPathPostingsPrefix = "path-postings-"
+    static let temporaryPathPostingsSuffix = ".tmp"
 
     static let obsoletePackageNames = [
         "filename-index-v7.attindex",
@@ -77,9 +79,17 @@ enum SnapshotLayout {
         )
     }
 
+    static func temporaryPathPostingsURL(in supportDirectory: URL, id: UUID = UUID()) -> URL {
+        supportDirectory.appendingPathComponent(
+            "\(temporaryPathPostingsPrefix)\(id.uuidString)\(temporaryPathPostingsSuffix)",
+            isDirectory: false
+        )
+    }
+
     static func isCurrentTemporaryPackageName(_ name: String) -> Bool {
-        (name.hasPrefix(temporaryPackagePrefix) || name.hasPrefix(temporaryCheckpointPackagePrefix))
-            && name.hasSuffix(temporaryPackageSuffix)
+        ((name.hasPrefix(temporaryPackagePrefix) || name.hasPrefix(temporaryCheckpointPackagePrefix))
+            && name.hasSuffix(temporaryPackageSuffix))
+            || (name.hasPrefix(temporaryPathPostingsPrefix) && name.hasSuffix(temporaryPathPostingsSuffix))
     }
 
     static func isCheckpointPackageName(_ name: String) -> Bool {

@@ -90,11 +90,9 @@ enum ProcessResourceSampler {
     private static func currentRusageInfo(sampledAt: Date) -> ProcessResourceUsage? {
         var info = rusage_info_v4()
         let result = withUnsafeMutablePointer(to: &info) { pointer in
-            proc_pid_rusage(
-                getpid(),
-                RUSAGE_INFO_V4,
-                UnsafeMutableRawPointer(pointer).assumingMemoryBound(to: rusage_info_t?.self)
-            )
+            pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { rusagePointer in
+                proc_pid_rusage(getpid(), RUSAGE_INFO_V4, rusagePointer)
+            }
         }
 
         guard result == 0 else { return nil }
@@ -106,7 +104,9 @@ enum ProcessResourceSampler {
                 numerator: machTimebase.numerator,
                 denominator: machTimebase.denominator
             ),
-            wakeups: info.ri_pkg_idle_wkups + info.ri_interrupt_wkups
+            // ri_pkg_idle_wkups is a subset of ri_interrupt_wkups; adding both
+            // double-counts every package idle wakeup.
+            wakeups: info.ri_interrupt_wkups
         )
     }
 
@@ -147,10 +147,18 @@ enum ProcessMemoryFormatter {
         "Memory \(byteString(forBytes: bytes))"
     }
 
-    private static func byteString(forBytes bytes: UInt64) -> String {
+    private static let formatterLock = NSLock()
+    private nonisolated(unsafe) static let sharedByteCountFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         formatter.allowsNonnumericFormatting = false
-        return formatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
+        return formatter
+    }()
+
+    private static func byteString(forBytes bytes: UInt64) -> String {
+        let count = Int64(min(bytes, UInt64(Int64.max)))
+        return formatterLock.withLock {
+            sharedByteCountFormatter.string(fromByteCount: count)
+        }
     }
 }

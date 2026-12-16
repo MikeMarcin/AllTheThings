@@ -68,6 +68,7 @@ public struct FileExclusionRules: @unchecked Sendable {
 
     public let patterns: [String]
     private let rules: [Rule]
+    private let fastPrunableDirectoryComponents: Set<String>
     // FileIndex copies this value into concurrent scan workers; the reference lock keeps
     // those copies coordinated while they share Rule instances and regex matchers.
     private let decisionLock = NSLock()
@@ -88,25 +89,13 @@ public struct FileExclusionRules: @unchecked Sendable {
 
     public init(patterns: [String] = Self.defaultPatterns) {
         self.patterns = patterns
-        self.rules = patterns.compactMap(Rule.init(rawPattern:))
+        let compiledRules = patterns.compactMap(Rule.init(rawPattern:))
+        self.rules = compiledRules
+        self.fastPrunableDirectoryComponents = Self.computeFastPrunableDirectoryComponents(from: compiledRules)
     }
 
     public func canPruneDirectoryComponentBeforeStat(_ component: String) -> Bool {
-        let lowercasedComponent = component.lowercased()
-        guard Self.fastPruneDirectoryComponents.contains(lowercasedComponent) else {
-            return false
-        }
-
-        let negatedPatterns = patterns.lazy
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .filter { $0.hasPrefix("!") }
-        guard !negatedPatterns.contains(where: { $0.contains(lowercasedComponent) }) else {
-            return false
-        }
-
-        return patterns.contains { pattern in
-            Self.pattern(pattern, prunesDirectoryComponent: lowercasedComponent)
-        }
+        fastPrunableDirectoryComponents.contains(component.lowercased())
     }
 
     public func excludes(url: URL, roots: [String], isDirectory: Bool? = nil) -> Bool {
@@ -159,17 +148,29 @@ public struct FileExclusionRules: @unchecked Sendable {
     }
 
     private static func relativePaths(for path: String, roots: [String]) -> [String] {
+        let normalizedPath = normalizedPathValue(path)
         var relativePaths: [String] = []
 
-        for root in roots.sorted(by: { $0.count > $1.count }) {
-            if path == root {
+        for root in roots.map(normalizedPathValue).sorted(by: { $0.count > $1.count }) {
+            if normalizedPath == root {
                 relativePaths.append("")
-            } else if path.hasPrefix(root + "/") {
-                relativePaths.append(String(path.dropFirst(root.count + 1)))
+            } else if root == "/", normalizedPath.hasPrefix("/") {
+                relativePaths.append(String(normalizedPath.dropFirst()))
+            } else if normalizedPath.hasPrefix(root + "/") {
+                relativePaths.append(String(normalizedPath.dropFirst(root.count + 1)))
             }
         }
 
-        return relativePaths.isEmpty ? [path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))] : relativePaths
+        return relativePaths.isEmpty ? [normalizedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))] : relativePaths
+    }
+
+    private static func normalizedPathValue(_ path: String) -> String {
+        guard path.count > 1 else { return path }
+        var normalized = path
+        while normalized.count > 1, normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
     }
 
     private static let fastPruneDirectoryComponents: Set<String> = [
@@ -191,26 +192,34 @@ public struct FileExclusionRules: @unchecked Sendable {
         ".trash"
     ]
 
-    private static func pattern(_ pattern: String, prunesDirectoryComponent lowercasedComponent: String) -> Bool {
-        var normalized = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !normalized.isEmpty, !normalized.hasPrefix("!") else { return false }
-        while normalized.hasSuffix("/") {
-            normalized.removeLast()
+    private static func computeFastPrunableDirectoryComponents(from rules: [Rule]) -> Set<String> {
+        var prunable = Set<String>()
+        for (index, rule) in rules.enumerated() {
+            guard let component = rule.fastPrunableComponent,
+                  Self.fastPruneDirectoryComponents.contains(component) else {
+                continue
+            }
+            let laterRules = rules.dropFirst(index + 1)
+            let canBeReincluded = laterRules.contains { laterRule in
+                laterRule.isNegated && laterRule.mayReincludeComponentOrDescendant(component)
+            }
+            if !canBeReincluded {
+                prunable.insert(component)
+            }
         }
-        guard !normalized.contains("*"), !normalized.contains("?"), !normalized.contains("[") else {
-            return false
-        }
-
-        return normalized.split(separator: "/").last == Substring(lowercasedComponent)
+        return prunable
     }
 
     private final class Rule: @unchecked Sendable {
         let isNegated: Bool
         let isTraversalOnlyDirectoryReinclude: Bool
+        let fastPrunableComponent: String?
+        private let isDirectoryOnlyWildcard: Bool
         private let isDirectoryPattern: Bool
         private let isAnchored: Bool
         private let containsSlash: Bool
         private let literalPrefix: String
+        private let hasPartialComponentLiteralPrefix: Bool
         private let regex: NSRegularExpression
 
         init?(rawPattern: String) {
@@ -257,9 +266,20 @@ public struct FileExclusionRules: @unchecked Sendable {
 
             isAnchored = anchored
             containsSlash = pattern.contains("/")
-            isTraversalOnlyDirectoryReinclude = isNegated
-                && ((isDirectoryPattern && !containsSlash && pattern == "*") || pattern.hasSuffix("/**"))
-            literalPrefix = Self.literalPrefix(for: pattern)
+            isDirectoryOnlyWildcard = isNegated && isDirectoryPattern && !containsSlash && pattern == "*"
+            isTraversalOnlyDirectoryReinclude = isDirectoryOnlyWildcard
+                || (isNegated && pattern.hasSuffix("/**"))
+            let prefix = Self.literalPrefix(for: pattern)
+            literalPrefix = prefix
+            hasPartialComponentLiteralPrefix = !prefix.isEmpty
+                && !prefix.hasSuffix("/")
+                && prefix.count < pattern.count
+            if !isNegated, !isAnchored, !containsSlash,
+               !pattern.contains("*"), !pattern.contains("?"), !pattern.contains("["), !pattern.contains("\\") {
+                fastPrunableComponent = pattern.lowercased()
+            } else {
+                fastPrunableComponent = nil
+            }
 
             do {
                 regex = try NSRegularExpression(pattern: Self.regexPattern(for: pattern), options: [.caseInsensitive])
@@ -280,20 +300,45 @@ public struct FileExclusionRules: @unchecked Sendable {
         }
 
         func mayReincludeDescendant(of relativePaths: [String]) -> Bool {
-            guard isNegated, !isTraversalOnlyDirectoryReinclude, containsSlash, !literalPrefix.isEmpty else {
+            guard isNegated, !isDirectoryOnlyWildcard else {
                 return false
             }
 
-            let prefix = literalPrefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard !prefix.isEmpty else { return false }
+            if !containsSlash {
+                if isAnchored {
+                    return relativePaths.contains(where: \.isEmpty)
+                }
+                return true
+            }
+
+            let prefix = literalPrefix.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            guard !prefix.isEmpty else { return true }
 
             return relativePaths.contains { relativePath in
                 Self.pathsMayOverlapForDescendant(
                     rulePrefix: prefix,
-                    directoryPath: relativePath,
-                    isAnchored: isAnchored
+                    directoryPath: relativePath.lowercased(),
+                    isAnchored: isAnchored,
+                    hasPartialComponentPrefix: hasPartialComponentLiteralPrefix
                 )
             }
+        }
+
+        func mayReincludeComponentOrDescendant(_ lowercasedComponent: String) -> Bool {
+            guard isNegated, !isDirectoryOnlyWildcard else {
+                return false
+            }
+            if !containsSlash {
+                return true
+            }
+            let prefix = literalPrefix.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+            guard !prefix.isEmpty else { return true }
+            return Self.pathsMayOverlapForDescendant(
+                rulePrefix: prefix,
+                directoryPath: lowercasedComponent,
+                isAnchored: false,
+                hasPartialComponentPrefix: hasPartialComponentLiteralPrefix
+            )
         }
 
         func matchesIgnoredAncestor(of relativePaths: [String]) -> Bool {
@@ -344,13 +389,16 @@ public struct FileExclusionRules: @unchecked Sendable {
 
         private func matchesComponentPattern(relativePath: String, isDirectory: Bool) -> Bool {
             let components = Self.components(for: relativePath)
-            guard !components.isEmpty else { return false }
+            guard let targetComponent = components.last else { return false }
 
-            if isDirectoryPattern {
-                if isNegated, !isDirectory {
+            if isNegated {
+                if isDirectoryPattern, !isDirectory {
                     return false
                 }
+                return matchesWholeString(targetComponent)
+            }
 
+            if isDirectoryPattern {
                 let directoryComponents = isDirectory ? components : components.dropLast()
                 return directoryComponents.contains { matchesWholeString($0) }
             }
@@ -361,8 +409,11 @@ public struct FileExclusionRules: @unchecked Sendable {
         private func matchesPath(_ relativePath: String, isDirectory: Bool) -> Bool {
             guard !relativePath.isEmpty else { return false }
 
-            if isNegated, isDirectoryPattern, !isDirectory {
-                return false
+            if isNegated {
+                if isDirectoryPattern, !isDirectory {
+                    return false
+                }
+                return matchesPathCandidate(relativePath)
             }
 
             if isDirectoryPattern {
@@ -413,7 +464,10 @@ public struct FileExclusionRules: @unchecked Sendable {
                 let character = pattern[index]
                 let nextIndex = pattern.index(after: index)
 
-                if character == "/",
+                if character == "\\", nextIndex < pattern.endIndex {
+                    output += NSRegularExpression.escapedPattern(for: String(pattern[nextIndex]))
+                    index = pattern.index(after: nextIndex)
+                } else if character == "/",
                    nextIndex < pattern.endIndex,
                    pattern[nextIndex] == "*" {
                     let secondStar = pattern.index(after: nextIndex)
@@ -461,6 +515,16 @@ public struct FileExclusionRules: @unchecked Sendable {
 
             while index < pattern.endIndex {
                 let character = pattern[index]
+                if character == "\\" {
+                    let nextIndex = pattern.index(after: index)
+                    guard nextIndex < pattern.endIndex else {
+                        output.append(character)
+                        break
+                    }
+                    output.append(pattern[nextIndex])
+                    index = pattern.index(after: nextIndex)
+                    continue
+                }
                 if character == "*" || character == "?" || character == "[" {
                     break
                 }
@@ -481,7 +545,7 @@ public struct FileExclusionRules: @unchecked Sendable {
             var output = "["
             var hasContent = false
             if pattern[index] == "!" || pattern[index] == "^" {
-                output += "^"
+                output += "^/"
                 index = pattern.index(after: index)
             }
 
@@ -507,6 +571,8 @@ public struct FileExclusionRules: @unchecked Sendable {
             switch character {
             case "\\":
                 return "\\\\"
+            case "[":
+                return "\\["
             case "]":
                 return "\\]"
             default:
@@ -517,12 +583,23 @@ public struct FileExclusionRules: @unchecked Sendable {
         private static func pathsMayOverlapForDescendant(
             rulePrefix: String,
             directoryPath: String,
-            isAnchored: Bool
+            isAnchored: Bool,
+            hasPartialComponentPrefix: Bool
         ) -> Bool {
             guard !directoryPath.isEmpty else { return true }
-            if rulePrefix == directoryPath
-                || rulePrefix.hasPrefix(directoryPath + "/")
-                || directoryPath.hasPrefix(rulePrefix + "/") {
+            func overlaps(_ candidateDirectory: String) -> Bool {
+                if rulePrefix == candidateDirectory
+                    || rulePrefix.hasPrefix(candidateDirectory + "/")
+                    || candidateDirectory.hasPrefix(rulePrefix + "/") {
+                    return true
+                }
+                if hasPartialComponentPrefix, candidateDirectory.hasPrefix(rulePrefix) {
+                    return true
+                }
+                return false
+            }
+
+            if overlaps(directoryPath) {
                 return true
             }
             guard !isAnchored else { return false }
@@ -530,9 +607,7 @@ public struct FileExclusionRules: @unchecked Sendable {
             let components = directoryPath.split(separator: "/")
             return components.indices.contains { start in
                 let suffix = components[start...].joined(separator: "/")
-                return rulePrefix == suffix
-                    || rulePrefix.hasPrefix(suffix + "/")
-                    || suffix.hasPrefix(rulePrefix + "/")
+                return overlaps(suffix)
             }
         }
 

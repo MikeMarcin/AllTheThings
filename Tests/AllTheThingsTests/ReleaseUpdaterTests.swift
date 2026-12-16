@@ -326,4 +326,22 @@ struct ReleaseUpdaterTests {
         )
         return String(decoding: data, as: UTF8.self)
     }
+
+    @Test("version comparison orders SemVer prereleases and fails closed on non-numeric tags")
+    func versionComparisonOrdersPrereleasesAndFailsClosed() {
+        #expect(ReleaseUpdater.releaseIsNewer("v1.2.3", than: "1.2.3-beta.1"))
+        #expect(!ReleaseUpdater.releaseIsNewer("v1.2.3-beta.1", than: "1.2.3"))
+        #expect(ReleaseUpdater.releaseIsNewer("1.2.3-beta.10", than: "1.2.3-beta.2"))
+        #expect(!ReleaseUpdater.releaseIsNewer("1.2.3-beta.2", than: "1.2.3-beta.10"))
+        #expect(!ReleaseUpdater.releaseIsNewer("nightly", than: "1.2.3"))
+        #expect(!ReleaseUpdater.releaseIsNewer("1.2.3", than: "dev"))
+    }
+
+    @Test("update URL validation requires HTTPS with a host")
+    func updateURLValidationRequiresHTTPSWithHost() throws {
+        #expect(ReleaseUpdater.isValidHTTPSURL(try #require(URL(string: "https://github.com/example/release.dmg"))))
+        #expect(!ReleaseUpdater.isValidHTTPSURL(try #require(URL(string: "http://github.com/example/release.dmg"))))
+        #expect(!ReleaseUpdater.isValidHTTPSURL(try #require(URL(string: "file:///tmp/release.dmg"))))
+        #expect(!ReleaseUpdater.isValidHTTPSURL(try #require(URL(string: "https:///missing-host"))))
+    }
 }

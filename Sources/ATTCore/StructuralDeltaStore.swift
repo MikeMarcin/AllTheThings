@@ -258,6 +258,10 @@ final class StructuralDeltaStore: @unchecked Sendable {
     private let lock = NSLock()
     private var cachedDelta: StructuralDelta?
 
+    var onDiskURLs: [URL] {
+        [url, journalURL]
+    }
+
     private var journalURL: URL {
         URL(fileURLWithPath: url.path + Self.journalSuffix, isDirectory: false)
     }
@@ -321,7 +325,12 @@ final class StructuralDeltaStore: @unchecked Sendable {
                 fseventMetadata: fseventMetadata,
                 savedAt: savedAt
             )
-            try appendJournalFrameUnlocked(frame)
+            do {
+                try appendJournalFrameUnlocked(frame)
+            } catch {
+                cachedDelta = nil
+                throw error
+            }
             try delta.apply(
                 changes,
                 fseventMetadata: fseventMetadata,
@@ -332,7 +341,9 @@ final class StructuralDeltaStore: @unchecked Sendable {
             let journalAttributes = try? fileManager.attributesOfItem(atPath: journalURL.path)
             let journalByteCount = (journalAttributes?[.size] as? NSNumber)?.intValue ?? 0
             if journalByteCount > Self.maximumJournalByteCount {
-                try saveUnlocked(delta)
+                // The journal frame is already durable; opportunistic compaction failure
+                // must not fail the already-committed append.
+                try? saveUnlocked(delta)
             }
             return delta
         }
@@ -341,7 +352,7 @@ final class StructuralDeltaStore: @unchecked Sendable {
     func clear() throws {
         try lock.withLock {
             cachedDelta = nil
-            for candidateURL in [url, journalURL] where fileManager.fileExists(atPath: candidateURL.path) {
+            for candidateURL in [journalURL, url] where fileManager.fileExists(atPath: candidateURL.path) {
                 try fileManager.removeItem(at: candidateURL)
             }
         }
@@ -372,12 +383,12 @@ final class StructuralDeltaStore: @unchecked Sendable {
             guard baseDelta.baseIdentity.matches(expectedBaseIdentity) else {
                 return .rejected(.baseIdentityMismatch(found: baseDelta.baseIdentity))
             }
-            do {
-                let delta = try applyingJournalUnlocked(to: baseDelta)
+            switch try applyingJournalUnlocked(to: baseDelta) {
+            case let .success(delta):
                 cachedDelta = delta
                 return .loaded(delta)
-            } catch {
-                return .rejected(.corrupt)
+            case let .failure(rejection):
+                return .rejected(rejection)
             }
         case let .failure(rejection):
             return .rejected(rejection)
@@ -386,15 +397,47 @@ final class StructuralDeltaStore: @unchecked Sendable {
 
     private func saveUnlocked(_ delta: StructuralDelta) throws {
         let data = try StructuralDeltaBinaryCodec.encode(delta)
+        let directory = url.deletingLastPathComponent()
         try fileManager.createDirectory(
-            at: url.deletingLastPathComponent(),
+            at: directory,
             withIntermediateDirectories: true
         )
-        try data.write(to: url, options: .atomic)
+        let tempURL = directory.appendingPathComponent(
+            ".\(url.lastPathComponent).\(UUID().uuidString).tmp",
+            isDirectory: false
+        )
+        var installed = false
+        defer {
+            if !installed {
+                try? fileManager.removeItem(at: tempURL)
+            }
+        }
+        guard fileManager.createFile(atPath: tempURL.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: tempURL)
+            defer { try? handle.close() }
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+        }
+        _ = try fileManager.replaceItemAt(url, withItemAt: tempURL)
+        installed = true
         if fileManager.fileExists(atPath: journalURL.path) {
             try fileManager.removeItem(at: journalURL)
         }
+        Self.synchronizeDirectory(directory)
         cachedDelta = delta
+    }
+
+    private static func synchronizeDirectory(_ directory: URL) {
+        let fd = directory.withUnsafeFileSystemRepresentation { pointer -> Int32 in
+            guard let pointer else { return -1 }
+            return open(pointer, O_RDONLY | O_DIRECTORY)
+        }
+        guard fd >= 0 else { return }
+        _ = fsync(fd)
+        close(fd)
     }
 
     private func appendJournalFrameUnlocked(_ frame: StructuralDelta) throws {
@@ -419,18 +462,32 @@ final class StructuralDeltaStore: @unchecked Sendable {
         }
         let handle = try FileHandle(forWritingTo: journalURL)
         defer { try? handle.close() }
-        try handle.seekToEnd()
-        try handle.write(contentsOf: framedData)
-        try handle.synchronize()
+        let originalOffset = try handle.seekToEnd()
+        do {
+            try handle.write(contentsOf: framedData)
+            try handle.synchronize()
+        } catch {
+            try? handle.truncate(atOffset: originalOffset)
+            throw error
+        }
     }
 
-    private func applyingJournalUnlocked(to baseDelta: StructuralDelta) throws -> StructuralDelta {
-        guard fileManager.fileExists(atPath: journalURL.path) else { return baseDelta }
-        let data = try Data(contentsOf: journalURL, options: [.mappedIfSafe])
+    private func applyingJournalUnlocked(
+        to baseDelta: StructuralDelta
+    ) throws -> Result<StructuralDelta, StructuralDeltaLoadRejection> {
+        guard fileManager.fileExists(atPath: journalURL.path) else {
+            return .success(baseDelta)
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: journalURL, options: [.mappedIfSafe])
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return .success(baseDelta)
+        }
         var offset = 0
         var delta = baseDelta
         while offset < data.count {
-            guard offset + 8 <= data.count else { throw CocoaError(.fileReadCorruptFile) }
+            guard offset + 8 <= data.count else { return .failure(.corrupt) }
             var rawLength: UInt64 = 0
             for byteIndex in 0..<8 {
                 rawLength |= UInt64(data[offset + byteIndex]) << UInt64(byteIndex * 8)
@@ -439,23 +496,33 @@ final class StructuralDeltaStore: @unchecked Sendable {
             guard let length = Int(exactly: rawLength),
                   length >= 0,
                   length <= data.count - offset else {
-                throw CocoaError(.fileReadCorruptFile)
+                return .failure(.corrupt)
             }
             let payload = Data(data[offset..<(offset + length)])
             offset += length
-            guard case let .success(frame) = StructuralDeltaBinaryCodec.decode(payload),
-                  frame.baseIdentity.matches(delta.baseIdentity) else {
-                throw CocoaError(.fileReadCorruptFile)
+            let frame: StructuralDelta
+            switch StructuralDeltaBinaryCodec.decode(payload) {
+            case let .success(decoded):
+                frame = decoded
+            case let .failure(rejection):
+                return .failure(rejection)
+            }
+            guard frame.baseIdentity.matches(delta.baseIdentity) else {
+                return .failure(.baseIdentityMismatch(found: frame.baseIdentity))
             }
             var changes = frame.tombstones.map { StructuralDeltaChange.tombstone(path: $0) }
             changes.append(contentsOf: frame.upserts.map { StructuralDeltaChange.upsert($0) })
-            try delta.apply(
-                changes,
-                fseventMetadata: frame.fseventMetadata,
-                savedAt: frame.savedAt
-            )
+            do {
+                try delta.apply(
+                    changes,
+                    fseventMetadata: frame.fseventMetadata,
+                    savedAt: max(delta.savedAt, frame.savedAt)
+                )
+            } catch {
+                return .failure(.corrupt)
+            }
         }
-        return delta
+        return .success(delta)
     }
 }
 

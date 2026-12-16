@@ -407,14 +407,18 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
     private let healthTilesContainer = NSView()
     private let readinessFactsStack = NSStackView()
 
-    private var refreshTimer: Timer?
+    private nonisolated(unsafe) var refreshTimer: Timer?
     private var latestSnapshot: IndexInsightsSnapshot?
     private var displayedRoots: [IndexRootInsight] = []
+    private var canonicalTreemapRoots: [IndexRootInsight] = []
     private var displayedIndexFiles: [InsightsIndexFileDisplayItem] = []
     private var unrepresentedRootPaths = Set<String>()
     private var rootAccessStatuses: [String: InsightsRootAccessStatus] = [:]
     private var isRefreshingInsights = false
+    private var needsFollowUpRefresh = false
     private var isViewVisible = false
+    private var dirtyTabs = Set<InsightsTab>(InsightsTab.allCases)
+    private var observedWindow: NSWindow?
     private var overviewTileConstraints: [NSLayoutConstraint] = []
     private var healthTileConstraints: [NSLayoutConstraint] = []
     private var energyTileConstraints: [NSLayoutConstraint] = []
@@ -424,6 +428,39 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
     private var activeTabPageConstraints: [NSLayoutConstraint] = []
     private var titlebarTabsInstalled = false
     private var lockedContentSizeConstraints: [NSLayoutConstraint] = []
+
+    private static let byteCountFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowsNonnumericFormatting = false
+        return formatter
+    }()
+    private static let dateOnlyFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .none
+        return formatter
+    }()
+    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .short
+        return formatter
+    }()
+    private static let calendarSameYearStartFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d"
+        return formatter
+    }()
+    private static let calendarFullDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d, yyyy"
+        return formatter
+    }()
+    private static let gregorianCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar
+    }()
 
     init(
         index: FileIndex,
@@ -443,6 +480,7 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
     }
 
     deinit {
+        refreshTimer?.invalidate()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -471,13 +509,67 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
     override func viewWillAppear() {
         super.viewWillAppear()
         isViewVisible = true
-        startPolling()
+        installWindowObserversIfNeeded()
+        updatePollingForVisibility()
+        refreshInsights()
     }
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
         isViewVisible = false
+        InsightsHoverCard.hideAll(in: view.window?.contentView)
         stopPolling()
+    }
+
+    private func installWindowObserversIfNeeded() {
+        guard let window = view.window, observedWindow !== window else { return }
+        if let previous = observedWindow {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: previous)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didMiniaturizeNotification, object: previous)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: previous)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: previous)
+        }
+        observedWindow = window
+        for name in [
+            NSWindow.willCloseNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didChangeOcclusionStateNotification
+        ] {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(windowVisibilityDidChange(_:)),
+                name: name,
+                object: window
+            )
+        }
+    }
+
+    private var shouldPollInsights: Bool {
+        guard isViewVisible else { return false }
+        guard let window = view.window else { return true }
+        return !window.isMiniaturized && window.occlusionState.contains(.visible)
+    }
+
+    @objc private func windowVisibilityDidChange(_ notification: Notification) {
+        if notification.name == NSWindow.willCloseNotification {
+            isViewVisible = false
+            InsightsHoverCard.hideAll(in: view.window?.contentView)
+            stopPolling()
+            return
+        }
+        updatePollingForVisibility()
+        if shouldPollInsights {
+            refreshInsights()
+        }
+    }
+
+    private func updatePollingForVisibility() {
+        if shouldPollInsights {
+            startPolling()
+        } else {
+            stopPolling()
+        }
     }
 
     func lockContentSize(_ size: NSSize) {
@@ -516,6 +608,8 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
         configureIconButton(clearCachedIndexButton, title: "Clear Cached Index...", symbol: "trash", action: #selector(clearCachedIndex(_:)))
         configureIconButton(copyReportButton, title: "Copy Diagnostics Report", symbol: "doc.on.doc", action: #selector(copyDiagnosticsReport(_:)))
         configureIconButton(saveReportButton, title: "Save Diagnostics Report...", symbol: "square.and.arrow.down", action: #selector(saveDiagnosticsReport(_:)))
+        copyReportButton.isEnabled = false
+        saveReportButton.isEnabled = false
 
         titlebarActionStack.translatesAutoresizingMaskIntoConstraints = false
         titlebarActionStack.orientation = .horizontal
@@ -919,6 +1013,7 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
 
     @objc private func energyRangeDidChange(_ sender: NSSegmentedControl) {
         guard let range = InsightsEnergyRange(rawValue: sender.selectedSegment) else { return }
+        InsightsHoverCard.hideAll(in: view.window?.contentView)
         energyChartView.range = range
         if let latestSnapshot {
             rebuildEnergyInsights(latestSnapshot)
@@ -927,6 +1022,7 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
 
     @objc private func activityDetailModeDidChange(_ sender: NSSegmentedControl) {
         guard let mode = InsightsActivityDetailMode(rawValue: sender.selectedSegment) else { return }
+        InsightsHoverCard.hideAll(in: view.window?.contentView)
         activityChartView.isHidden = mode != .activity
         maintenanceCostChartView.isHidden = mode != .maintenance
         if let latestSnapshot {
@@ -938,29 +1034,34 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
         guard let page = tabPages[tab] else { return }
         selectedTab = tab
         tabControl.selectedSegment = tab.rawValue
-        guard activeTabPage !== page else { return }
+        if activeTabPage !== page {
+            InsightsHoverCard.hideAll(in: view.window?.contentView)
+            NSLayoutConstraint.deactivate(activeTabPageConstraints)
+            activeTabPageConstraints.removeAll()
+            activeTabPage?.removeFromSuperview()
 
-        NSLayoutConstraint.deactivate(activeTabPageConstraints)
-        activeTabPageConstraints.removeAll()
-        activeTabPage?.removeFromSuperview()
+            page.translatesAutoresizingMaskIntoConstraints = false
+            tabContentView.addSubview(page)
+            activeTabPageConstraints = [
+                page.topAnchor.constraint(equalTo: tabContentView.topAnchor),
+                page.leadingAnchor.constraint(equalTo: tabContentView.leadingAnchor),
+                page.trailingAnchor.constraint(equalTo: tabContentView.trailingAnchor),
+                page.bottomAnchor.constraint(equalTo: tabContentView.bottomAnchor)
+            ]
+            NSLayoutConstraint.activate(activeTabPageConstraints)
+            activeTabPage = page
+        }
 
-        page.translatesAutoresizingMaskIntoConstraints = false
-        tabContentView.addSubview(page)
-        activeTabPageConstraints = [
-            page.topAnchor.constraint(equalTo: tabContentView.topAnchor),
-            page.leadingAnchor.constraint(equalTo: tabContentView.leadingAnchor),
-            page.trailingAnchor.constraint(equalTo: tabContentView.trailingAnchor),
-            page.bottomAnchor.constraint(equalTo: tabContentView.bottomAnchor)
-        ]
-        NSLayoutConstraint.activate(activeTabPageConstraints)
-        activeTabPage = page
+        if dirtyTabs.contains(tab), let latestSnapshot {
+            apply(snapshot: latestSnapshot, to: tab)
+        }
     }
 
     private func startPolling() {
-        guard refreshTimer == nil else { return }
+        guard refreshTimer == nil, shouldPollInsights else { return }
         let interval = refreshInterval
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.refreshInsights()
             }
         }
@@ -979,67 +1080,112 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
 
     private func restartPolling() {
         stopPolling()
-        guard isViewVisible else { return }
+        guard shouldPollInsights else { return }
         startPolling()
     }
 
     @objc private func applicationActivityDidChange(_ notification: Notification) {
+        guard isViewVisible else { return }
         restartPolling()
-        if NSApp.isActive {
+        if NSApp.isActive, shouldPollInsights {
             refreshInsights()
         }
     }
 
     private func refreshInsights() {
-        guard !isRefreshingInsights else { return }
+        guard !isRefreshingInsights else {
+            needsFollowUpRefresh = true
+            return
+        }
         isRefreshingInsights = true
+        needsFollowUpRefresh = false
         let index = self.index
+        let configuredRootPaths = configuredIndexedRootPaths()
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let snapshot = index.currentInsightsSnapshot()
+            let displayedRoots = InsightsRootDisplay.roots(
+                snapshotRoots: snapshot.roots,
+                configuredRootPaths: configuredRootPaths
+            )
+            let displayedIndexFiles = InsightsIndexFileDisplay.items(
+                sidecars: snapshot.storage.sidecars,
+                packageBytes: snapshot.storage.indexPackageBytes
+            )
+            let rootAccessStatuses = InsightsRootAccessStatus.statuses(for: displayedRoots)
             DispatchQueue.main.async {
-                self?.isRefreshingInsights = false
-                self?.apply(snapshot: snapshot)
+                guard let self else { return }
+                self.isRefreshingInsights = false
+                self.apply(
+                    snapshot: snapshot,
+                    displayedRoots: displayedRoots,
+                    displayedIndexFiles: displayedIndexFiles,
+                    rootAccessStatuses: rootAccessStatuses
+                )
+                if self.needsFollowUpRefresh {
+                    self.needsFollowUpRefresh = false
+                    self.refreshInsights()
+                }
             }
         }
     }
 
-    private func apply(snapshot: IndexInsightsSnapshot) {
+    private func apply(
+        snapshot: IndexInsightsSnapshot,
+        displayedRoots: [IndexRootInsight],
+        displayedIndexFiles: [InsightsIndexFileDisplayItem],
+        rootAccessStatuses: [String: InsightsRootAccessStatus]
+    ) {
         latestSnapshot = snapshot
-        displayedRoots = InsightsRootDisplay.roots(
-            snapshotRoots: snapshot.roots,
-            configuredRootPaths: configuredIndexedRootPaths()
-        )
-        displayedIndexFiles = InsightsIndexFileDisplay.items(
-            sidecars: snapshot.storage.sidecars,
-            packageBytes: snapshot.storage.indexPackageBytes
-        )
-        rootAccessStatuses = InsightsRootAccessStatus.statuses(for: displayedRoots)
+        self.displayedRoots = displayedRoots
+        canonicalTreemapRoots = displayedRoots.sorted {
+            if $0.estimatedIndexBytes != $1.estimatedIndexBytes {
+                return $0.estimatedIndexBytes > $1.estimatedIndexBytes
+            }
+            return $0.path < $1.path
+        }
+        self.displayedIndexFiles = displayedIndexFiles
+        self.rootAccessStatuses = rootAccessStatuses
         unrepresentedRootPaths = Set(displayedRoots.filter(InsightsRootDisplay.isUnrepresented).map(\.path))
         sortDisplayedRoots()
 
         statusLabel.stringValue = "\(snapshot.stats.status) - updated \(relativeDateString(snapshot.stats.lastUpdated))"
         clearCachedIndexButton.isEnabled = snapshot.health.canClearCachedIndex
+        copyReportButton.isEnabled = true
+        saveReportButton.isEnabled = true
 
-        rebuildOverviewGrid(snapshot, displayedRootCount: displayedRoots.count)
-        rebuildQueryPathPanel(snapshot)
-        treemapView.roots = displayedRoots
-        indexFilesChartView.items = displayedIndexFiles
-        activityChartView.buckets = Array(snapshot.usage.dailyBuckets.suffix(30))
-        maintenanceCostChartView.buckets = Array(snapshot.usage.dailyBuckets.suffix(30))
-        energyChartView.usage = snapshot.usage
-        rootsTableView.reloadData()
+        dirtyTabs = Set(InsightsTab.allCases)
+        apply(snapshot: snapshot, to: selectedTab)
+    }
 
-        storageTitleLabel.stringValue = storageTitleText(roots: displayedRoots)
-        rebuildStorageFacts(
-            snapshot,
-            displayedRoots: displayedRoots,
-            accessStatuses: rootAccessStatuses,
-            activePlaceholder: InsightsRootDisplay.activePlaceholderLabel(for: snapshot.stats)
-        )
-        rebuildActivityFacts(snapshot)
-        rebuildEnergyInsights(snapshot)
-        rebuildHealthGrid(snapshot)
-        rebuildReadinessFacts(snapshot)
+    private func apply(snapshot: IndexInsightsSnapshot, to tab: InsightsTab) {
+        dirtyTabs.remove(tab)
+        switch tab {
+        case .summary:
+            rebuildOverviewGrid(snapshot, displayedRootCount: displayedRoots.count)
+            rebuildHealthGrid(snapshot)
+            rebuildReadinessFacts(snapshot)
+        case .index:
+            treemapView.roots = canonicalTreemapRoots
+            indexFilesChartView.items = displayedIndexFiles
+            rootsTableView.reloadData()
+            storageTitleLabel.stringValue = storageTitleText(roots: displayedRoots)
+            rebuildStorageFacts(
+                snapshot,
+                displayedRoots: displayedRoots,
+                accessStatuses: rootAccessStatuses,
+                activePlaceholder: InsightsRootDisplay.activePlaceholderLabel(for: snapshot.stats)
+            )
+        case .activity:
+            rebuildQueryPathPanel(snapshot)
+            let recentBuckets = Array(snapshot.usage.dailyBuckets.suffix(30))
+            activityChartView.buckets = recentBuckets
+            maintenanceCostChartView.buckets = recentBuckets
+            rebuildActivityFacts(snapshot)
+        case .energy:
+            energyChartView.referenceDate = snapshot.generatedAt
+            energyChartView.usage = snapshot.usage
+            rebuildEnergyInsights(snapshot)
+        }
     }
 
     private func rebuildOverviewGrid(_ snapshot: IndexInsightsSnapshot, displayedRootCount: Int) {
@@ -1651,7 +1797,16 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
         let activePlaceholder = hasNoIndexedRows && !hasAccessProblem
             ? latestSnapshot.flatMap { InsightsRootDisplay.activePlaceholderLabel(for: $0.stats) }
             : nil
-        let cell = NSTextField(labelWithString: "")
+        let cellIdentifier = NSUserInterfaceItemIdentifier("InsightsRootCell.\(identifier)")
+        let cell: NSTextField
+        if let reusable = tableView.makeView(withIdentifier: cellIdentifier, owner: self) as? NSTextField {
+            cell = reusable
+        } else {
+            cell = NSTextField(labelWithString: "")
+            cell.identifier = cellIdentifier
+            cell.lineBreakMode = .byTruncatingMiddle
+        }
+        cell.toolTip = nil
         cell.font = identifier == "root" || isUnrepresented
             ? .systemFont(ofSize: 12, weight: identifier == "root" ? .medium : .regular)
             : .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
@@ -1740,7 +1895,10 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
 
         let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .alertFirstButtonReturn, let self, let snapshot = self.latestSnapshot else { return }
-            self.index.flushUsageMetrics()
+            let index = self.index
+            DispatchQueue.global(qos: .utility).async {
+                index.flushUsageMetrics()
+            }
             let report = DiagnosticsReportBuilder.build(
                 snapshot: snapshot,
                 defaults: self.defaults,
@@ -1771,9 +1929,13 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
 
         let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let self, let url = panel.url else { return }
-            self.index.flushUsageMetrics()
+            let currentSnapshot = self.latestSnapshot ?? snapshot
+            let index = self.index
+            DispatchQueue.global(qos: .utility).async {
+                index.flushUsageMetrics()
+            }
             let report = DiagnosticsReportBuilder.build(
-                snapshot: snapshot,
+                snapshot: currentSnapshot,
                 defaults: self.defaults,
                 includeRootPaths: checkbox.state == .on
             )
@@ -2285,10 +2447,7 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
     }
 
     private func byteString(_ bytes: UInt64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        formatter.allowsNonnumericFormatting = false
-        return formatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
+        Self.byteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))))
     }
 
     private func durationString(_ duration: TimeInterval) -> String {
@@ -2354,7 +2513,7 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
             return usage.dailyBuckets
         }
 
-        let calendar = Calendar.current
+        let calendar = Self.gregorianCalendar
         let startKey = calendarDayKey(for: range.start, calendar: calendar)
         let endKey = calendarDayKey(for: range.end, calendar: calendar)
         return usage.dailyBuckets.filter { $0.day >= startKey && $0.day <= endKey }
@@ -2365,18 +2524,17 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
             return "Last 3 months"
         }
 
-        let calendar = Calendar.current
+        let calendar = Self.gregorianCalendar
         let startComponents = calendar.dateComponents([.year], from: range.start)
         let endComponents = calendar.dateComponents([.year], from: range.end)
-        let startFormatter = DateFormatter()
-        let endFormatter = DateFormatter()
-        startFormatter.dateFormat = startComponents.year == endComponents.year ? "MMM d" : "MMM d, yyyy"
-        endFormatter.dateFormat = "MMM d, yyyy"
-        return "\(startFormatter.string(from: range.start)) - \(endFormatter.string(from: range.end))"
+        let startFormatter = startComponents.year == endComponents.year
+            ? Self.calendarSameYearStartFormatter
+            : Self.calendarFullDateFormatter
+        return "\(startFormatter.string(from: range.start)) - \(Self.calendarFullDateFormatter.string(from: range.end))"
     }
 
     private func calendarEnergyDateRange(referenceDate: Date) -> (start: Date, end: Date)? {
-        let calendar = Calendar.current
+        let calendar = Self.gregorianCalendar
         guard
             let monthStart = calendar.date(
                 from: calendar.dateComponents([.year, .month], from: referenceDate)
@@ -2429,10 +2587,7 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
 
     private func dateOnlyString(_ date: Date?) -> String {
         guard let date else { return "unknown" }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .none
-        return formatter.string(from: date)
+        return Self.dateOnlyFormatter.string(from: date)
     }
 
     private func storageMeasurementValue(_ storage: IndexStorageInsights) -> String {
@@ -2484,9 +2639,7 @@ private final class InsightsViewController: NSViewController, NSTableViewDataSou
     }
 
     private func relativeDateString(_ date: Date) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .short
-        return formatter.localizedString(for: date, relativeTo: Date())
+        Self.relativeDateFormatter.localizedString(for: date, relativeTo: Date())
     }
 }
 
@@ -2539,7 +2692,10 @@ enum InsightsRootDisplay {
             return snapshotRoots
         }
 
-        let snapshotByPath = Dictionary(uniqueKeysWithValues: snapshotRoots.map { ($0.path, $0) })
+        let snapshotByPath = Dictionary(
+            snapshotRoots.map { ($0.path, $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         var seen = Set<String>()
         var roots: [IndexRootInsight] = []
         roots.reserveCapacity(max(snapshotRoots.count, configuredRootPaths.count))
@@ -2620,11 +2776,18 @@ enum InsightsIndexFileDisplay {
         return lhs.name < rhs.name
     }
 
-    static func byteString(_ bytes: UInt64) -> String {
+    private static let byteFormatterLock = NSLock()
+    private nonisolated(unsafe) static let byteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         formatter.allowsNonnumericFormatting = false
-        return formatter.string(fromByteCount: Int64(clamping: bytes))
+        return formatter
+    }()
+
+    static func byteString(_ bytes: UInt64) -> String {
+        byteFormatterLock.lock()
+        defer { byteFormatterLock.unlock() }
+        return byteFormatter.string(fromByteCount: Int64(clamping: bytes))
     }
 }
 
@@ -2699,9 +2862,12 @@ enum InsightsRootAccessStatus: Equatable {
     }
 
     static func statuses(for roots: [IndexRootInsight]) -> [String: InsightsRootAccessStatus] {
-        Dictionary(uniqueKeysWithValues: roots
-            .filter(InsightsRootDisplay.hasNoIndexedRows)
-            .map { ($0.path, status(for: $0.path)) })
+        Dictionary(
+            roots
+                .filter(InsightsRootDisplay.hasNoIndexedRows)
+                .map { ($0.path, status(for: $0.path)) },
+            uniquingKeysWith: { _, latest in latest }
+        )
     }
 
     static func status(for path: String, fileManager: FileManager = .default) -> InsightsRootAccessStatus {
@@ -3084,6 +3250,7 @@ enum HoverLine: Equatable {
 private final class InsightsHoverCardView: NSView {
     private var lines: [String] = []
     private var anchorPoint: NSPoint = .zero
+    weak var ownerView: NSView?
 
     override var isFlipped: Bool { true }
 
@@ -3091,7 +3258,8 @@ private final class InsightsHoverCardView: NSView {
         nil
     }
 
-    func show(lines: [String], near point: NSPoint) {
+    func show(lines: [String], near point: NSPoint, owner: NSView) {
+        ownerView = owner
         self.lines = lines
         anchorPoint = point
         isHidden = false
@@ -3099,6 +3267,7 @@ private final class InsightsHoverCardView: NSView {
     }
 
     func hide() {
+        ownerView = nil
         lines = []
         isHidden = true
         needsDisplay = true
@@ -3171,16 +3340,24 @@ enum InsightsHoverCard {
         }
         cardView.frame = contentView.bounds
         cardView.autoresizingMask = [.width, .height]
-        cardView.show(lines: lines, near: cardView.convert(point, from: sourceView))
+        cardView.show(lines: lines, near: cardView.convert(point, from: sourceView), owner: sourceView)
     }
 
     @MainActor
     static func hide(from sourceView: NSView) {
         guard let contentView = sourceView.window?.contentView else { return }
+        guard let cardView = contentView.subviews.compactMap({ $0 as? InsightsHoverCardView }).first else { return }
+        if cardView.ownerView == nil || cardView.ownerView === sourceView {
+            cardView.hide()
+        }
+    }
+
+    @MainActor
+    static func hideAll(in contentView: NSView?) {
+        guard let contentView else { return }
         contentView.subviews
             .compactMap { $0 as? InsightsHoverCardView }
-            .first?
-            .hide()
+            .forEach { $0.hide() }
     }
 
     @MainActor
@@ -3233,7 +3410,7 @@ private final class InsightsRouteMixView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
+            options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
             owner: self,
             userInfo: nil
         )
@@ -3249,16 +3426,22 @@ private final class InsightsRouteMixView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        let previousTarget = hoveredTarget
         updateHover(at: point)
         updateHoverCard()
-        needsDisplay = true
+        if hoveredTarget != previousTarget {
+            needsDisplay = true
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
+        let hadHover = hoveredTarget != nil
         hoveredTarget = nil
         hoverPoint = nil
         InsightsHoverCard.hide(from: self)
-        needsDisplay = true
+        if hadHover {
+            needsDisplay = true
+        }
     }
 
     private func refreshHoverAfterContentUpdate() {
@@ -3654,9 +3837,16 @@ enum InsightsIndexFilesChartLayout {
         var start: CGFloat = 0
         return slices.enumerated().map { index, slice in
             let isLast = index == slices.count - 1
-            let span = isLast
-                ? 360 - start
-                : max(0.5, CGFloat(Double(slice.bytes) / Double(total) * 360))
+            let remainingCount = slices.count - index
+            let span: CGFloat
+            if isLast {
+                span = max(0, 360 - start)
+            } else {
+                let proportional = CGFloat(Double(slice.bytes) / Double(total) * 360)
+                let reservedForLater = CGFloat(remainingCount - 1) * 0.5
+                let maxAllowed = max(0.5, (360 - start) - reservedForLater)
+                span = min(maxAllowed, max(0.5, proportional))
+            }
             let end = min(360, start + span)
             defer { start = end }
             return InsightsIndexFileChartSpan(slice: slice, startAngle: start, endAngle: end)
@@ -3723,7 +3913,7 @@ private final class InsightsIndexFilesChartView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
+            options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
             owner: self,
             userInfo: nil
         )
@@ -3739,16 +3929,22 @@ private final class InsightsIndexFilesChartView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        let previousSlice = hoveredSliceIndex
         updateHover(at: point)
         updateHoverCard()
-        needsDisplay = true
+        if hoveredSliceIndex != previousSlice {
+            needsDisplay = true
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
+        let hadHover = hoveredSliceIndex != nil
         hoveredSliceIndex = nil
         hoverPoint = nil
         InsightsHoverCard.hide(from: self)
-        needsDisplay = true
+        if hadHover {
+            needsDisplay = true
+        }
     }
 
     private func refreshHoverAfterContentUpdate() {
@@ -3920,7 +4116,7 @@ private final class InsightsTreemapView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
+            options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
             owner: self,
             userInfo: nil
         )
@@ -3936,16 +4132,22 @@ private final class InsightsTreemapView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        let previousRoot = hoveredRootIndex
         updateHover(at: point)
         updateHoverCard()
-        needsDisplay = true
+        if hoveredRootIndex != previousRoot {
+            needsDisplay = true
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
+        let hadHover = hoveredRootIndex != nil
         hoveredRootIndex = nil
         hoverPoint = nil
         InsightsHoverCard.hide(from: self)
-        needsDisplay = true
+        if hadHover {
+            needsDisplay = true
+        }
     }
 
     private func refreshHoverAfterContentUpdate() {
@@ -4229,7 +4431,7 @@ enum InsightsTreemapLayout {
         remainingWeight: UInt64,
         isLast: Bool
     ) -> CGFloat {
-        guard !isLast else { return totalSpan }
+        guard !isLast, remainingWeight > 0 else { return totalSpan }
         let proportional = floor(totalSpan * CGFloat(Double(entryWeight) / Double(remainingWeight)))
         let canReserveMinimums = totalSpan >= CGFloat(remainingItemCount) * minimumVisibleSpan
         guard canReserveMinimums else {
@@ -4273,7 +4475,7 @@ private final class InsightsBarChartView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
+            options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
             owner: self,
             userInfo: nil
         )
@@ -4289,16 +4491,22 @@ private final class InsightsBarChartView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        let previousBucket = hoveredBucketIndex
         updateHover(at: point)
         updateHoverCard()
-        needsDisplay = true
+        if hoveredBucketIndex != previousBucket {
+            needsDisplay = true
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
+        let hadHover = hoveredBucketIndex != nil
         hoveredBucketIndex = nil
         hoverPoint = nil
         InsightsHoverCard.hide(from: self)
-        needsDisplay = true
+        if hadHover {
+            needsDisplay = true
+        }
     }
 
     private func refreshHoverAfterContentUpdate() {
@@ -4368,9 +4576,10 @@ private final class InsightsBarChartView: NSView {
             let actionHeight = CGFloat(Double(actionCount) / Double(maxValue)) * plot.height
             let updateHeight = CGFloat(Double(bucket.health.incrementalRefreshBatches + bucket.health.fullRebuilds) / Double(maxValue)) * plot.height
 
-            drawBar(x: bucketRect.minX, width: bucketRect.width, height: searchHeight, color: .systemBlue, plot: plot)
-            drawBar(x: bucketRect.minX, width: bucketRect.width, height: actionHeight, color: .systemGreen.withAlphaComponent(0.75), plot: plot.insetBy(dx: bucketRect.width * 0.25, dy: 0))
-            drawBar(x: bucketRect.minX, width: bucketRect.width, height: updateHeight, color: .systemOrange.withAlphaComponent(0.8), plot: plot.insetBy(dx: bucketRect.width * 0.42, dy: 0))
+            let bars = InsightsActivityChartLayout.seriesBarRects(in: bucketRect)
+            drawBar(x: bars.searches.minX, width: bars.searches.width, height: searchHeight, color: .systemBlue, plot: plot)
+            drawBar(x: bars.actions.minX, width: bars.actions.width, height: actionHeight, color: .systemGreen.withAlphaComponent(0.75), plot: plot)
+            drawBar(x: bars.updates.minX, width: bars.updates.width, height: updateHeight, color: .systemOrange.withAlphaComponent(0.8), plot: plot)
         }
 
         drawLegend(in: InsightsActivityChartLayout.legendRect(in: bounds))
@@ -4446,7 +4655,7 @@ private final class InsightsMaintenanceCostChartView: NSView {
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
+            options: [.activeInKeyWindow, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved],
             owner: self,
             userInfo: nil
         )
@@ -4462,16 +4671,22 @@ private final class InsightsMaintenanceCostChartView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
+        let previousBucket = hoveredBucketIndex
         updateHover(at: point)
         updateHoverCard()
-        needsDisplay = true
+        if hoveredBucketIndex != previousBucket {
+            needsDisplay = true
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
+        let hadHover = hoveredBucketIndex != nil
         hoveredBucketIndex = nil
         hoverPoint = nil
         InsightsHoverCard.hide(from: self)
-        needsDisplay = true
+        if hadHover {
+            needsDisplay = true
+        }
     }
 
     private func refreshHoverAfterContentUpdate() {
@@ -4492,6 +4707,10 @@ private final class InsightsMaintenanceCostChartView: NSView {
 
     private func updateHover(at point: NSPoint) {
         hoverPoint = point
+        guard buckets.contains(where: { $0.maintenance.background.operations > 0 }) else {
+            hoveredBucketIndex = nil
+            return
+        }
         hoveredBucketIndex = InsightsMaintenanceCostChartLayout.bucketIndex(
             at: point,
             bucketCount: buckets.count,
@@ -4765,5 +4984,31 @@ enum InsightsActivityChartLayout {
     static func bucketIndex(at point: NSPoint, bucketCount: Int, in bounds: NSRect) -> Int? {
         bucketRects(bucketCount: bucketCount, in: bounds)
             .firstIndex { $0.contains(point) }
+    }
+
+    static func seriesBarRects(in bucketRect: NSRect) -> (searches: NSRect, actions: NSRect, updates: NSRect) {
+        let gap: CGFloat = bucketRect.width >= 9 ? 1.5 : (bucketRect.width >= 6 ? 1 : 0)
+        let subWidth = max(1, (bucketRect.width - gap * 2) / 3)
+        let searches = NSRect(
+            x: bucketRect.minX,
+            y: bucketRect.minY,
+            width: min(subWidth, bucketRect.width),
+            height: bucketRect.height
+        )
+        let actionsX = min(bucketRect.maxX, searches.maxX + gap)
+        let actions = NSRect(
+            x: actionsX,
+            y: bucketRect.minY,
+            width: max(0, min(subWidth, bucketRect.maxX - actionsX)),
+            height: bucketRect.height
+        )
+        let updatesX = min(bucketRect.maxX, actions.maxX + gap)
+        let updates = NSRect(
+            x: updatesX,
+            y: bucketRect.minY,
+            width: max(0, min(subWidth, bucketRect.maxX - updatesX)),
+            height: bucketRect.height
+        )
+        return (searches, actions, updates)
     }
 }

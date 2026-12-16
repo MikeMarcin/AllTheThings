@@ -182,6 +182,7 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
 
         var entries: [AppEntry] = []
         var seenAppPaths = Set<String>()
+        var visitedDirectories = Set<String>()
 
         for root in standardizedRoots {
             if shouldCancel() {
@@ -190,7 +191,7 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
 
             if root.pathExtension.lowercased() == "app" {
                 guard seenAppPaths.insert(root.path).inserted else { continue }
-                if let record = FileRecord(url: root) {
+                if let record = Self.appRecord(for: root) {
                     entries.append(AppEntry(
                         record: record,
                         rootPath: root.path,
@@ -200,11 +201,14 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
                 continue
             }
 
+            let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
+            guard visitedDirectories.insert(canonicalRoot).inserted else { continue }
             guard scan(
                 root,
                 rootPath: root.path,
                 entries: &entries,
                 seenAppPaths: &seenAppPaths,
+                visitedDirectories: &visitedDirectories,
                 shouldCancel: shouldCancel
             ) else {
                 return nil
@@ -228,34 +232,65 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
         }
     }
 
+    private static let scanResourceKeys: [URLResourceKey] = [
+        .isDirectoryKey,
+        .isSymbolicLinkKey,
+        .isPackageKey
+    ]
+    private static let scanResourceKeySet = Set(scanResourceKeys)
+
+    private static func appRecord(for url: URL, isSymbolicLink: Bool? = nil) -> FileRecord? {
+        let symlink: Bool
+        if let isSymbolicLink {
+            symlink = isSymbolicLink
+        } else {
+            symlink = (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) ?? false
+        }
+        if symlink {
+            let resolved = url.resolvingSymlinksInPath()
+            guard let resolvedValues = try? resolved.resourceValues(forKeys: FileRecord.resourceKeys),
+                  resolvedValues.isDirectory == true else {
+                return nil
+            }
+            return FileRecord(url: url, resourceValues: resolvedValues)
+        }
+        guard let values = try? url.resourceValues(forKeys: FileRecord.resourceKeys),
+              values.isDirectory == true else {
+            return nil
+        }
+        return FileRecord(url: url, resourceValues: values)
+    }
+
     @discardableResult
     private func scan(
         _ directory: URL,
         rootPath: String,
         entries: inout [AppEntry],
         seenAppPaths: inout Set<String>,
+        visitedDirectories: inout Set<String>,
         shouldCancel: () -> Bool
     ) -> Bool {
         guard !shouldCancel() else { return false }
         let children = (try? fileManager.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: Array(FileRecord.resourceKeys),
+            includingPropertiesForKeys: Self.scanResourceKeys,
             options: [.skipsHiddenFiles]
         )) ?? []
 
-        for child in children.sorted(by: { $0.path < $1.path }) {
+        for child in children {
             if shouldCancel() {
                 return false
             }
 
-            guard let values = try? child.resourceValues(forKeys: FileRecord.resourceKeys) else { continue }
+            guard let values = try? child.resourceValues(forKeys: Self.scanResourceKeySet) else { continue }
+            let isSymbolicLink = values.isSymbolicLink ?? false
             let isDirectory = values.isDirectory ?? false
-            guard isDirectory else { continue }
-
             let standardized = child.standardizedFileURL
+
             if standardized.pathExtension.lowercased() == "app" {
+                guard isDirectory || isSymbolicLink else { continue }
                 guard seenAppPaths.insert(standardized.path).inserted else { continue }
-                if let record = FileRecord(url: standardized, resourceValues: values) {
+                if let record = Self.appRecord(for: standardized, isSymbolicLink: isSymbolicLink) {
                     entries.append(AppEntry(
                         record: record,
                         rootPath: rootPath,
@@ -265,11 +300,16 @@ final class ApplicationSearchCatalog: @unchecked Sendable {
                 continue
             }
 
+            guard isDirectory, !isSymbolicLink, values.isPackage != true else { continue }
+            let canonicalChild = standardized.resolvingSymlinksInPath().standardizedFileURL.path
+            guard visitedDirectories.insert(canonicalChild).inserted else { continue }
+
             guard scan(
                 standardized,
                 rootPath: rootPath,
                 entries: &entries,
                 seenAppPaths: &seenAppPaths,
+                visitedDirectories: &visitedDirectories,
                 shouldCancel: shouldCancel
             ) else {
                 return false

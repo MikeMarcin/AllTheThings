@@ -1391,6 +1391,48 @@ struct FileSystemWatcherTests {
         #expect(action == .upToDate(baselineEventID: 40))
     }
 
+    @Test("event filter applies anchored exclusion rules relative to each indexed root")
+    func eventFilterAppliesAnchoredExclusionsRelativeToRoot() {
+        let root = "/Users/example/Projects"
+        let excluded = FileSystemEvent(
+            path: "\(root)/dist/app.js",
+            flags: FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile),
+            eventID: 10
+        )
+        let kept = FileSystemEvent(
+            path: "\(root)/src/dist/app.js",
+            flags: FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemIsFile),
+            eventID: 11
+        )
+
+        let filtered = FSEventIndexFilter.indexableEvents(
+            [excluded, kept],
+            context: FSEventIndexFilter.Context(
+                rootPaths: [root],
+                exclusionPatterns: ["/dist/"]
+            )
+        )
+
+        #expect(filtered.map(\.path) == [kept.path])
+    }
+
+    @Test("mount and unmount events require recursive rescan")
+    func mountAndUnmountEventsRequireRecursiveRescan() {
+        let mountEvent = FileSystemEvent(
+            path: "/Volumes/External",
+            flags: FSEventStreamEventFlags(kFSEventStreamEventFlagMount),
+            eventID: 1
+        )
+        let unmountEvent = FileSystemEvent(
+            path: "/Volumes/External",
+            flags: FSEventStreamEventFlags(kFSEventStreamEventFlagUnmount),
+            eventID: 2
+        )
+
+        #expect(mountEvent.requiresRecursiveRescan)
+        #expect(unmountEvent.requiresRecursiveRescan)
+    }
+
     private func memoryCursorStore() -> FSEventCursorStore {
         FSEventCursorStore(
             url: FileManager.default.temporaryDirectory

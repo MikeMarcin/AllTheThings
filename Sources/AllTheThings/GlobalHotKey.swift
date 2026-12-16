@@ -95,8 +95,83 @@ struct GlobalHotKey: Equatable {
     }
 
     private static func keyName(for keyCode: UInt32) -> String {
-        keyNames[keyCode] ?? "Key \(keyCode)"
+        if let specialName = specialKeyNames[keyCode] {
+            return specialName
+        }
+        if Thread.isMainThread, let layoutName = translatedKeyName(for: keyCode) {
+            return layoutName
+        }
+        return keyNames[keyCode] ?? "Key \(keyCode)"
     }
+
+    private static func translatedKeyName(for keyCode: UInt32) -> String? {
+        guard keyCode <= UInt32(UInt16.max),
+              let inputSource = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let rawLayoutData = TISGetInputSourceProperty(inputSource, kTISPropertyUnicodeKeyLayoutData) else {
+            return nil
+        }
+        let layoutData = unsafeBitCast(rawLayoutData, to: CFData.self)
+        guard let bytePtr = CFDataGetBytePtr(layoutData) else { return nil }
+        let keyboardLayout = UnsafeRawPointer(bytePtr).assumingMemoryBound(to: UCKeyboardLayout.self)
+
+        var deadKeyState: UInt32 = 0
+        var chars = [UniChar](repeating: 0, count: 4)
+        var actualLength: Int = 0
+        let status = UCKeyTranslate(
+            keyboardLayout,
+            UInt16(keyCode),
+            UInt16(kUCKeyActionDisplay),
+            0,
+            UInt32(LMGetKbdType()),
+            OptionBits(kUCKeyTranslateNoDeadKeysBit),
+            &deadKeyState,
+            chars.count,
+            &actualLength,
+            &chars
+        )
+        guard status == noErr, actualLength > 0 else { return nil }
+        let translated = String(utf16CodeUnits: chars, count: actualLength)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !translated.isEmpty else { return nil }
+        return translated.localizedUppercase
+    }
+
+    private static let specialKeyNames: [UInt32: String] = [
+        UInt32(kVK_Space): "Space",
+        UInt32(kVK_Return): "Return",
+        UInt32(kVK_Tab): "Tab",
+        UInt32(kVK_Delete): "Delete",
+        UInt32(kVK_ForwardDelete): "Forward Delete",
+        UInt32(kVK_Escape): "Escape",
+        UInt32(kVK_Home): "Home",
+        UInt32(kVK_End): "End",
+        UInt32(kVK_PageUp): "Page Up",
+        UInt32(kVK_PageDown): "Page Down",
+        UInt32(kVK_LeftArrow): "Left Arrow",
+        UInt32(kVK_RightArrow): "Right Arrow",
+        UInt32(kVK_DownArrow): "Down Arrow",
+        UInt32(kVK_UpArrow): "Up Arrow",
+        UInt32(kVK_F1): "F1",
+        UInt32(kVK_F2): "F2",
+        UInt32(kVK_F3): "F3",
+        UInt32(kVK_F4): "F4",
+        UInt32(kVK_F5): "F5",
+        UInt32(kVK_F6): "F6",
+        UInt32(kVK_F7): "F7",
+        UInt32(kVK_F8): "F8",
+        UInt32(kVK_F9): "F9",
+        UInt32(kVK_F10): "F10",
+        UInt32(kVK_F11): "F11",
+        UInt32(kVK_F12): "F12",
+        UInt32(kVK_F13): "F13",
+        UInt32(kVK_F14): "F14",
+        UInt32(kVK_F15): "F15",
+        UInt32(kVK_F16): "F16",
+        UInt32(kVK_F17): "F17",
+        UInt32(kVK_F18): "F18",
+        UInt32(kVK_F19): "F19",
+        UInt32(kVK_F20): "F20"
+    ]
 
     private static let keyNames: [UInt32: String] = [
         UInt32(kVK_ANSI_A): "A",
@@ -233,6 +308,7 @@ final class GlobalHotKeyController {
     private let hotKeyIDValue: UInt32
     private let action: () -> Void
     private var eventHandlerRef: EventHandlerRef?
+    private var eventHandlerInstallStatus: OSStatus = noErr
     private var hotKeyRef: EventHotKeyRef?
     private var registeredHotKey: GlobalHotKey?
 
@@ -266,6 +342,10 @@ final class GlobalHotKeyController {
             return
         }
 
+        guard eventHandlerInstallStatus == noErr else {
+            throw RegistrationError.failed(eventHandlerInstallStatus)
+        }
+
         guard hotKey.isValid else {
             throw RegistrationError.invalid(hotKey)
         }
@@ -290,7 +370,7 @@ final class GlobalHotKeyController {
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
-        InstallEventHandler(
+        eventHandlerInstallStatus = InstallEventHandler(
             GetApplicationEventTarget(),
             Self.eventHandler,
             1,

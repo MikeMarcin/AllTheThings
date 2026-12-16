@@ -982,6 +982,12 @@ final class SearchWindowController: NSWindowController {
     }
 
     @MainActor
+    func clearStatusSearchPreview() {
+        guard let viewController = window?.contentViewController as? SearchViewController else { return }
+        viewController.clearStatusSearchPreview()
+    }
+
+    @MainActor
     func suppressNextSearchFieldFocusOnAppear() {
         guard let viewController = window?.contentViewController as? SearchViewController else { return }
         viewController.suppressNextSearchFieldFocusOnAppear()
@@ -1581,7 +1587,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     private var rootDisplayNames: [String: String] = [:]
     private var pendingRawFSEventsByPath: [String: FileSystemEvent] = [:]
     private var pendingRawFSEventCount = 0
-    private var rawFSEventFilterDebounce: DispatchWorkItem?
+    private nonisolated(unsafe) var rawFSEventFilterDebounce: DispatchWorkItem?
     private var pendingFSEventsByPath: [String: FileSystemEvent] = [:]
     private var pendingFSEventCursorBatchIDs: [UInt64] = []
     private var fseventCursorCommitQueue = FSEventCursorCommitQueue()
@@ -1589,7 +1595,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     private var activeFSEventCatchUpCursorBarrierID: UInt64?
     private var activeFSEventCatchUpFinalUpdateID: UUID?
     private var fseventCursorCommitGate = FSEventCursorCommitGate()
-    private var eventDebounce: DispatchWorkItem?
+    private nonisolated(unsafe) var eventDebounce: DispatchWorkItem?
     private var lastDroppedOnlyFSEventLogDate: Date?
     private var suppressedDroppedOnlyFSEventCount = 0
     private var suppressedDroppedOnlyFSEventBatchCount = 0
@@ -1627,6 +1633,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     private var userExpandedMascot = false
     private var userCollapsedExpandedMascotDuringOperation = false
     private var isMascotPlaybackPaused = false
+    private var isWindowHiddenByLifecycle = false
+    private weak var observedWindow: NSWindow?
     private var wasImportantMascotOperationActive = false
     private var didRequestInitialSnapshotLoad = false
     private var didRequestInitialRebuild = false
@@ -1639,6 +1647,15 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     private var statusFooterMode: AppStatusFooterMode
     private var appFontFamilyName: String?
     private var appFontSize: CGFloat
+    private var cachedRegularFont: NSFont
+    private var cachedSemiboldFont: NSFont
+    private var cachedBoldFont: NSFont
+    private var cachedMatchIcons: [MatchClass: NSImage] = [:]
+    private var cachedMatchColors: [MatchClass: NSColor] = [:]
+    private var cachedHighlightAttributes: [MatchSpanStyle: [NSAttributedString.Key: Any]] = [:]
+    private var cachedAppearanceIsDark: Bool?
+    private let cachedHomeDirectoryPath: String
+    private let cachedHomeDirectoryUTF16Count: Int
     private var matchDetailsPopover: NSPopover?
 
     private enum DefaultsKey {
@@ -1784,6 +1801,12 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         self.statusFooterMode = AppSettings.statusFooterMode(defaults: defaults)
         self.appFontFamilyName = AppSettings.appFontFamilyName(defaults: defaults)
         self.appFontSize = AppSettings.appFontSize(defaults: defaults)
+        self.cachedRegularFont = AppSettings.appFont(defaults: defaults)
+        self.cachedSemiboldFont = AppSettings.appFont(defaults: defaults, weight: .semibold)
+        self.cachedBoldFont = AppSettings.appFont(defaults: defaults, weight: .bold)
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+        self.cachedHomeDirectoryPath = homePath
+        self.cachedHomeDirectoryUTF16Count = homePath.utf16.count
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -1792,6 +1815,12 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         activeSearchToken?.cancel()
         searchStatusTimer?.invalidate()
         searchStatusTimer = nil
+        mascotFlightFrameTimer?.invalidate()
+        mascotFlightFrameTimer = nil
+        rawFSEventFilterDebounce?.cancel()
+        rawFSEventFilterDebounce = nil
+        eventDebounce?.cancel()
+        eventDebounce = nil
         memoryStatusTask?.cancel()
         processResourceTask?.cancel()
         activeExplanationToken.cancel()
@@ -1809,6 +1838,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     override func loadView() {
         let rootView = ThemedBackgroundView()
         rootView.appearanceDidChange = { [weak self] in
+            self?.invalidateAppearanceCaches()
             self?.tableView.reloadData()
             self?.searchHistoryTableView.reloadData()
         }
@@ -1833,49 +1863,49 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             self,
             selector: #selector(userDefaultsDidChange(_:)),
             name: UserDefaults.didChangeNotification,
-            object: nil
+            object: defaults
         )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(appFontDidChange(_:)),
             name: AppSettings.appFontDidChangeNotification,
-            object: nil
+            object: defaults
         )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(statusFooterModeDidChange(_:)),
             name: AppSettings.statusFooterModeDidChangeNotification,
-            object: nil
+            object: defaults
         )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(matchColorsDidChange(_:)),
             name: AppSettings.matchColorsDidChangeNotification,
-            object: nil
+            object: defaults
         )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(indexedRootsDidChange(_:)),
             name: AppSettings.indexedRootsDidChangeNotification,
-            object: nil
+            object: defaults
         )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(appSearchRootsDidChange(_:)),
             name: AppSettings.appSearchRootsDidChangeNotification,
-            object: nil
+            object: defaults
         )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(exclusionPatternsDidChange(_:)),
             name: AppSettings.exclusionPatternsDidChangeNotification,
-            object: nil
+            object: defaults
         )
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(optimizedSortColumnsDidChange(_:)),
             name: AppSettings.optimizedSortColumnsDidChangeNotification,
-            object: nil
+            object: defaults
         )
         NotificationCenter.default.addObserver(
             self,
@@ -1906,6 +1936,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
     override func viewDidAppear() {
         super.viewDidAppear()
+        installWindowVisibilityObserversIfNeeded()
+        isWindowHiddenByLifecycle = false
+        applyMascotPlaybackSuspension()
         if suppressesNextSearchFieldFocusOnAppear {
             suppressesNextSearchFieldFocusOnAppear = false
         } else {
@@ -1917,8 +1950,49 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         }
     }
 
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        isWindowHiddenByLifecycle = true
+        applyMascotPlaybackSuspension()
+    }
+
+    private func installWindowVisibilityObserversIfNeeded() {
+        guard let window = view.window, observedWindow !== window else { return }
+        if let previous = observedWindow {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: previous)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didMiniaturizeNotification, object: previous)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: previous)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: previous)
+        }
+        observedWindow = window
+        for name in [
+            NSWindow.willCloseNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didChangeOcclusionStateNotification
+        ] {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(windowVisibilityDidChange(_:)),
+                name: name,
+                object: window
+            )
+        }
+    }
+
+    @objc private func windowVisibilityDidChange(_ notification: Notification) {
+        guard let window = view.window else { return }
+        if notification.name == NSWindow.willCloseNotification || window.isMiniaturized {
+            isWindowHiddenByLifecycle = true
+        } else {
+            isWindowHiddenByLifecycle = !window.occlusionState.contains(.visible)
+        }
+        applyMascotPlaybackSuspension()
+    }
+
     @MainActor
     func focusSearchField(selectText: Bool) {
+        statusPreviewSearchText = nil
         view.window?.makeFirstResponder(searchField)
         if selectText {
             searchField.selectText(nil)
@@ -1944,6 +2018,12 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         guard statusPreviewSearchText != text else { return }
         statusPreviewSearchText = text
         handleSearchTextChange()
+    }
+
+    func clearStatusSearchPreview() {
+        guard statusPreviewSearchText != nil else { return }
+        statusPreviewSearchText = nil
+        handleSearchTextChange(preservesHistoryNavigation: true)
     }
 
     func suppressNextSearchFieldFocusOnAppear() {
@@ -1974,12 +2054,12 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             switch column {
             case .query:
                 textField?.stringValue = entry.query
-                textField?.font = AppSettings.appFont(defaults: defaults, weight: .semibold)
+                textField?.font = cachedSemiboldFont
                 textField?.textColor = .labelColor
                 textField?.toolTip = entry.query
             case .timestamp:
                 textField?.stringValue = entry.timestamp.map(dateFormatter.string(from:)) ?? "—"
-                textField?.font = AppSettings.appFont(defaults: defaults)
+                textField?.font = cachedRegularFont
                 textField?.textColor = entry.timestamp == nil ? .secondaryLabelColor : .labelColor
             }
             return cell
@@ -2005,7 +2085,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
         let cell = makeCell(in: tableView, for: tableColumn.identifier)
         let textField = cell.textField
-        textField?.font = AppSettings.appFont(defaults: defaults)
+        textField?.font = cachedRegularFont
 
         switch column {
         case .match:
@@ -2017,7 +2097,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                 explanation: displayExplanation(for: result, schedulesAsyncExplanation: highlightsSearchText),
                 baseAttributes: [
                     .foregroundColor: NSColor.labelColor,
-                    .font: AppSettings.appFont(defaults: defaults, weight: .semibold)
+                    .font: cachedSemiboldFont
                 ]
             )
             textField?.lineBreakMode = .byTruncatingMiddle
@@ -2561,15 +2641,25 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
     private func applyFontSettings() {
         let baseSize = AppSettings.appFontSize(defaults: defaults)
+        cachedRegularFont = AppSettings.appFont(defaults: defaults)
+        cachedSemiboldFont = AppSettings.appFont(defaults: defaults, weight: .semibold)
+        cachedBoldFont = AppSettings.appFont(defaults: defaults, weight: .bold)
+        cachedHighlightAttributes.removeAll(keepingCapacity: true)
         searchField.font = AppSettings.appFont(defaults: defaults, sizeDelta: 4)
         tableView.rowHeight = max(20, baseSize + 8)
         searchHistoryTableView.rowHeight = tableView.rowHeight
         searchHistoryTableView.reloadData()
-        countLabel.font = AppSettings.appFont(defaults: defaults)
-        statusLabel.font = AppSettings.appFont(defaults: defaults)
-        operationStatusLabel.font = AppSettings.appFont(defaults: defaults)
-        versionLabel.font = AppSettings.appFont(defaults: defaults)
+        countLabel.font = cachedRegularFont
+        statusLabel.font = cachedRegularFont
+        operationStatusLabel.font = cachedRegularFont
+        versionLabel.font = cachedRegularFont
         loadingLabel.font = AppSettings.appFont(defaults: defaults, sizeDelta: 2, weight: .medium)
+    }
+
+    private func invalidateAppearanceCaches() {
+        cachedAppearanceIsDark = nil
+        cachedMatchColors.removeAll(keepingCapacity: true)
+        cachedHighlightAttributes.removeAll(keepingCapacity: true)
     }
 
     private func configureMascotSlotView() {
@@ -2729,7 +2819,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             emptyItem.isEnabled = false
             menu.addItem(emptyItem)
         } else {
-            for query in searchHistory.entries {
+            let maxMenuEntries = 50
+            for query in searchHistory.entries.prefix(maxMenuEntries) {
                 let item = NSMenuItem(
                     title: searchHistoryMenuTitle(query),
                     action: #selector(selectSearchHistoryEntry(_:)),
@@ -2739,6 +2830,15 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                 item.representedObject = query
                 item.toolTip = query
                 menu.addItem(item)
+            }
+            if searchHistory.entries.count > maxMenuEntries {
+                let overflowItem = NSMenuItem(
+                    title: "Show All \(searchHistory.entries.count.formatted()) Searches…",
+                    action: #selector(showSearchHistory(_:)),
+                    keyEquivalent: ""
+                )
+                overflowItem.target = self
+                menu.addItem(overflowItem)
             }
 
             menu.addItem(.separator())
@@ -3186,7 +3286,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
         let frameInterval = 1 / playback.framesPerSecond
         let timer = Timer(timeInterval: frameInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.advanceMascotFlightFrame()
             }
         }
@@ -3450,9 +3550,10 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func scheduleVisibleExplanations() {
+        guard visibleColumns.contains(.match) || highlightsSearchText else { return }
         let query = currentSearchText().trimmingCharacters(in: .whitespacesAndNewlines)
         guard ApplicationSearchQuery.parse(query) == nil else { return }
-        guard !query.isEmpty else { return }
+        guard !query.isEmpty, displayedSearchSignature?.query == query else { return }
 
         let visibleRows = tableView.rows(in: tableView.visibleRect)
         guard visibleRows.location != NSNotFound, visibleRows.length > 0 else { return }
@@ -3460,10 +3561,56 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         let end = min(results.count, visibleRows.location + visibleRows.length)
         guard visibleRows.location < end else { return }
 
+        var batch: [(record: FileRecord, key: ExplanationCacheKey)] = []
+        batch.reserveCapacity(end - visibleRows.location)
         for row in visibleRows.location..<end {
             let record = results[row].record
             let key = ExplanationCacheKey(query: query, recordID: record.id)
-            scheduleExplanation(for: record, query: query, key: key)
+            guard
+                explanationCache[key] == nil,
+                !failedExplanationKeys.contains(key),
+                !pendingExplanationKeys.contains(key)
+            else { continue }
+            pendingExplanationKeys.insert(key)
+            batch.append((record, key))
+        }
+        guard !batch.isEmpty else { return }
+
+        let batchItems = batch
+        let generation = explanationGeneration
+        let token = activeExplanationToken
+        explanationQueue.async { [weak self] in
+            guard !token.isCancelled else { return }
+            let parsedQuery = FuzzyMatcher.parse(query)
+            var resolved: [(key: ExplanationCacheKey, explanation: MatchExplanation?)] = []
+            resolved.reserveCapacity(batchItems.count)
+            for item in batchItems {
+                if token.isCancelled { return }
+                let explanation = FuzzyMatcher.explain(record: item.record, parsedQuery: parsedQuery)
+                resolved.append((item.key, explanation))
+            }
+            guard !token.isCancelled else { return }
+
+            DispatchQueue.main.async { [weak self] in
+                guard
+                    let self,
+                    self.explanationGeneration == generation,
+                    self.activeExplanationToken === token,
+                    self.displayedSearchSignature?.query == query
+                else {
+                    return
+                }
+
+                for entry in resolved {
+                    self.pendingExplanationKeys.remove(entry.key)
+                    if let explanation = entry.explanation {
+                        self.explanationCache[entry.key] = explanation
+                        self.scheduleExplanationReload(for: entry.key.recordID)
+                    } else {
+                        self.failedExplanationKeys.insert(entry.key)
+                    }
+                }
+            }
         }
     }
 
@@ -3531,9 +3678,17 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         }
 
         guard !rowIndexes.isEmpty else { return }
+        var columnIndexes = IndexSet()
+        for (columnIndex, tableColumn) in tableView.tableColumns.enumerated() {
+            guard let column = Column(rawValue: tableColumn.identifier.rawValue) else { continue }
+            if column == .match || column == .name || column == .path {
+                columnIndexes.insert(columnIndex)
+            }
+        }
+        guard !columnIndexes.isEmpty else { return }
         tableView.reloadData(
             forRowIndexes: rowIndexes,
-            columnIndexes: IndexSet(integersIn: 0..<tableView.numberOfColumns)
+            columnIndexes: columnIndexes
         )
     }
 
@@ -3578,7 +3733,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             return
         }
 
-        guard searchRefreshGate.request(isInteractive: energyMode == .interactive) else {
+        guard searchRefreshGate.request(isInteractive: energyMode == .interactive || statusPreviewSearchText != nil) else {
             pendingSearchInputStartedAt = nil
             return
         }
@@ -3730,8 +3885,16 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                             timedOut, signature: signature, token: token,
                             searchStartedAt: searchStartedAt, isFinal: true
                         )
+                        if SearchRunReconciliation.shouldRetryStaleFinalResponse(
+                            responseSnapshotRevision: timedOut.snapshotRevision,
+                            currentSnapshotRevision: self.indexStats.snapshotRevision,
+                            signatureStillScheduled: signature == self.scheduledSearchSignature
+                        ) {
+                            self.scheduleSearch(force: true)
+                        }
                         return
                     }
+                    let isCurrentRun = self.queryGeneration == generation && self.activeSearchToken === token
                     let shouldRetry = budgetTimeout.didTimeOut && !self.shouldBudgetSearchDuringIndexing(request: request)
                     let keptPendingPreview = self.handleFullSearchCancelled(
                         signature: signature,
@@ -3744,7 +3907,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                         displayedSnapshotRevision: self.displayedSearchSnapshotRevision,
                         currentSnapshotRevision: self.indexStats.snapshotRevision
                     )
-                    if !keptPendingPreview, shouldRetry || shouldRefreshPreview {
+                    if isCurrentRun, !keptPendingPreview, shouldRetry || shouldRefreshPreview {
                         self.scheduleSearch(force: true)
                     }
                 }
@@ -4678,6 +4841,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         let context = currentMascotPresentationContext()
         loadingMascotImageView.isHidden = !context.loadingMascotVisible
         expandedMascotPresenter?.updatePlacement(context: context)
+        applyMascotPlaybackSuspension()
     }
 
     private func persistentMascotAnimation() -> OperationMascotAnimation {
@@ -4853,12 +5017,20 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     @objc private func matchColorsDidChange(_ notification: Notification) {
+        invalidateAppearanceCaches()
         tableView.reloadData()
     }
 
     @objc private func indexedRootsDidChange(_ notification: Notification) {
         let updatedRoots = AppSettings.indexedRoots(defaults: defaults)
-        guard rootPaths(updatedRoots) != rootPaths(indexedRoots) else {
+        let updatedPathSet = Set(rootPaths(updatedRoots))
+        let existingPathSet = Set(rootPaths(indexedRoots))
+        guard updatedPathSet != existingPathSet else {
+            if rootPaths(updatedRoots) != rootPaths(indexedRoots) {
+                indexedRoots = updatedRoots
+                refreshRootDisplayNames()
+                tableView.reloadData()
+            }
             updateSetupSuggestions()
             updateLoadingOverlay()
             updateStatus()
@@ -4989,16 +5161,16 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func applyMascotPlaybackSuspension() {
-        let suspended = isMascotPlaybackSuspended
-        mascotCoordinator?.setPlaybackSuspended(suspended)
-        expandedMascotPresenter?.setPlaybackSuspended(suspended)
-        loadingMascotCoordinator?.setPlaybackSuspended(suspended)
-        setupMascotCoordinator?.setPlaybackSuspended(suspended)
+        let globallySuspended = isMascotPlaybackSuspended
+        mascotCoordinator?.setPlaybackSuspended(globallySuspended || mascotImageView.isHidden)
+        expandedMascotPresenter?.setPlaybackSuspended(globallySuspended || expandedMascotView.isHidden)
+        loadingMascotCoordinator?.setPlaybackSuspended(globallySuspended || loadingOverlay.isHidden || loadingMascotImageView.isHidden)
+        setupMascotCoordinator?.setPlaybackSuspended(globallySuspended || indexingSetupOverlay.isHidden)
         updateMascotFlightFramePlaybackForEnergyMode()
     }
 
     private var isMascotPlaybackSuspended: Bool {
-        energyMode.suspendsMascotPlayback || isMascotPlaybackPaused
+        energyMode.suspendsMascotPlayback || isMascotPlaybackPaused || isWindowHiddenByLifecycle
     }
 
     private func rebuildIndexForCurrentSettings() {
@@ -5066,7 +5238,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             return indexStats.indexedCount == 0
         }
 
-        return activeIndexRootPaths == rootPaths(AppSettings.indexedRoots(defaults: defaults))
+        return Set(activeIndexRootPaths) == Set(rootPaths(AppSettings.indexedRoots(defaults: defaults)))
     }
 
     private func rootPaths(_ roots: [URL]) -> [String] {
@@ -5150,11 +5322,18 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func pathsIncludingReadableZeroRowRecoveryCandidates(_ paths: [String]) -> [String] {
-        guard !zeroRowRootRecoveryCandidatePaths.isEmpty else { return paths }
+        Self.pathsIncludingReadableZeroRowRecoveryCandidates(paths, candidates: zeroRowRootRecoveryCandidatePaths)
+    }
+
+    nonisolated private static func pathsIncludingReadableZeroRowRecoveryCandidates(
+        _ paths: [String],
+        candidates: [String]
+    ) -> [String] {
+        guard !candidates.isEmpty else { return paths }
 
         var seen = Set(paths)
         var merged = paths
-        for path in zeroRowRootRecoveryCandidatePaths where !seen.contains(path) {
+        for path in candidates where !seen.contains(path) {
             guard InsightsRootAccessStatus.status(for: path) == .readable else { continue }
             seen.insert(path)
             merged.append(path)
@@ -5201,16 +5380,31 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         guard
             previous.isIndexing,
             !current.isIndexing,
-            current.phase == .ready,
-            current.activityPresentation == .backgroundCatchUp,
-            current.status.hasPrefix("Caught up"),
             let baseline = activeFSEventScopedCatchUpBaseline
         else {
             return
         }
 
         activeFSEventScopedCatchUpBaseline = nil
-        finishScopedFSEventCatchUp(baseline)
+        if current.phase == .ready,
+           current.activityPresentation == .backgroundCatchUp,
+           current.status.hasPrefix("Caught up") {
+            finishScopedFSEventCatchUp(baseline)
+        } else {
+            releaseFSEventCatchUpCursorBarrierWithoutCommit(cursorEpoch: baseline.cursorEpoch)
+        }
+    }
+
+    private func releaseFSEventCatchUpCursorBarrierWithoutCommit(cursorEpoch: UInt64) {
+        guard cursorEpoch == fseventCursorEpoch else { return }
+        if let barrierID = activeFSEventCatchUpCursorBarrierID {
+            activeFSEventCatchUpCursorBarrierID = nil
+            commitReadyFSEventCursorBatches([barrierID])
+        }
+        startWatchingIfNeeded()
+        scheduleZeroRowRootRecoveryIfNeeded()
+        runPendingFSEventCatchUpIfNeeded(stats: indexStats)
+        resumeFSEventCursorCommitsIfCatchUpFinished()
     }
 
     private func finishScopedFSEventCatchUp(_ baseline: ScopedFSEventCatchUpBaseline) {
@@ -5377,7 +5571,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         guard
             !roots.isEmpty,
             AppSettings.indexingSetupCompleted(defaults: defaults),
-            rootPaths(roots) == rootPaths(indexedRoots),
+            Set(rootPaths(roots)) == Set(rootPaths(indexedRoots)),
             indexedExclusionPatterns == AppSettings.exclusionPatterns(defaults: defaults)
         else {
             return
@@ -5438,54 +5632,63 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
             switch action {
             case let .reconcile(paths, baselineEventID):
-                let paths = self.pathsIncludingReadableZeroRowRecoveryCandidates(paths)
-                let routedScopes = FSEventReconciliationScopeRouter.route(paths: paths)
                 let rootPaths = self.rootPaths(roots)
-                DiagnosticLogger.shared.log(
-                    category: "fsevents",
-                    event: "fsevents.reconciliationReconcile",
-                    fields: [
-                        "pathCount": .publicInt(paths.count),
-                        "directoryScopeCount": .publicInt(routedScopes.directoryPaths.count),
-                        "updatePathCount": .publicInt(routedScopes.updatePaths.count)
-                    ],
-                    diagnosticFields: [
-                        "paths": .pathArray(paths),
-                        "directoryScopes": .pathArray(routedScopes.directoryPaths),
-                        "updatePaths": .pathArray(routedScopes.updatePaths)
-                    ]
-                )
-                if routedScopes.directoryPaths.isEmpty {
-                    if routedScopes.updatePaths.isEmpty {
-                        self.commitFSEventCatchUpBaseline(
-                            rootPaths: rootPaths,
-                            eventID: baselineEventID,
-                            cursorEpoch: cursorEpoch
+                let candidatePaths = self.zeroRowRootRecoveryCandidatePaths
+                self.fseventFilterQueue.async { [weak self] in
+                    let mergedPaths = Self.pathsIncludingReadableZeroRowRecoveryCandidates(
+                        paths,
+                        candidates: candidatePaths
+                    )
+                    let routedScopes = FSEventReconciliationScopeRouter.route(paths: mergedPaths)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.fseventCursorEpoch == cursorEpoch else { return }
+                        DiagnosticLogger.shared.log(
+                            category: "fsevents",
+                            event: "fsevents.reconciliationReconcile",
+                            fields: [
+                                "pathCount": .publicInt(mergedPaths.count),
+                                "directoryScopeCount": .publicInt(routedScopes.directoryPaths.count),
+                                "updatePathCount": .publicInt(routedScopes.updatePaths.count)
+                            ],
+                            diagnosticFields: [
+                                "paths": .pathArray(mergedPaths),
+                                "directoryScopes": .pathArray(routedScopes.directoryPaths),
+                                "updatePaths": .pathArray(routedScopes.updatePaths)
+                            ]
                         )
-                    } else {
-                        self.scheduleFSEventCatchUpFinalUpdate(
-                            paths: routedScopes.updatePaths,
-                            baseline: ScopedFSEventCatchUpBaseline(
-                                rootPaths: rootPaths,
-                                eventID: baselineEventID,
+                        if routedScopes.directoryPaths.isEmpty {
+                            if routedScopes.updatePaths.isEmpty {
+                                self.commitFSEventCatchUpBaseline(
+                                    rootPaths: rootPaths,
+                                    eventID: baselineEventID,
+                                    cursorEpoch: cursorEpoch
+                                )
+                            } else {
+                                self.scheduleFSEventCatchUpFinalUpdate(
+                                    paths: routedScopes.updatePaths,
+                                    baseline: ScopedFSEventCatchUpBaseline(
+                                        rootPaths: rootPaths,
+                                        eventID: baselineEventID,
+                                        deferredUpdatePaths: routedScopes.updatePaths,
+                                        cursorEpoch: cursorEpoch
+                                    )
+                                )
+                            }
+                            self.updateStatus()
+                        } else {
+                            let result = self.index.reconcileIndexedRootsInBackground(
+                                rootURLs: routedScopes.directoryPaths.map { URL(fileURLWithPath: $0, isDirectory: true) },
+                                activityPresentation: .backgroundCatchUp
+                            )
+                            self.handleScopedFSEventCatchUpRequestResult(
+                                result,
+                                roots: roots,
+                                baselineEventID: baselineEventID,
                                 deferredUpdatePaths: routedScopes.updatePaths,
                                 cursorEpoch: cursorEpoch
                             )
-                        )
+                        }
                     }
-                    self.updateStatus()
-                } else {
-                    let result = self.index.reconcileIndexedRootsInBackground(
-                        rootURLs: routedScopes.directoryPaths.map { URL(fileURLWithPath: $0, isDirectory: true) },
-                        activityPresentation: .backgroundCatchUp
-                    )
-                    self.handleScopedFSEventCatchUpRequestResult(
-                        result,
-                        roots: roots,
-                        baselineEventID: baselineEventID,
-                        deferredUpdatePaths: routedScopes.updatePaths,
-                        cursorEpoch: cursorEpoch
-                    )
                 }
             case let .upToDate(baselineEventID):
                 DiagnosticLogger.shared.log(
@@ -5581,6 +5784,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                     "baselineEventID": .publicUInt64(baselineEventID)
                 ]
             )
+            releaseFSEventCatchUpCursorBarrierWithoutCommit(cursorEpoch: cursorEpoch)
         }
     }
 
@@ -5879,9 +6083,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         refreshMemoryStatus()
         memoryStatusTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
-                try? await Task.sleep(for: self.energyMode.memoryStatusPollInterval)
-                guard !Task.isCancelled else { return }
+                guard let interval = self?.energyMode.memoryStatusPollInterval else { return }
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
                 self.refreshMemoryStatusAndUpdateFooter()
             }
         }
@@ -5901,9 +6105,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         }
         processResourceTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
-                try? await Task.sleep(for: self.energyMode.processResourcePollInterval)
-                guard !Task.isCancelled else { return }
+                guard let interval = self?.energyMode.processResourcePollInterval else { return }
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
                 self.recordProcessResourceSample(mode: self.energyMode)
             }
         }
@@ -5960,7 +6164,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     private func startSearchStatusTimerIfNeeded() {
         guard searchStatusTimer == nil else { return }
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self, SearchRunReconciliation.searchTimingIsActive(
                     hasActiveSearch: self.activeSearchToken != nil,
                     isRefiningSearchResults: self.isRefiningSearchResults
@@ -6155,6 +6359,11 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         let primaryRecordID: UInt64? = selectedRow >= 0 && selectedRow < oldResultIDs.count
             ? oldResultIDs[selectedRow]
             : nil
+        let visibleRows = tableView.rows(in: tableView.visibleRect)
+        let primaryRowWasVisible = primaryRecordID != nil
+            && visibleRows.location != NSNotFound
+            && selectedRow >= visibleRows.location
+            && selectedRow < visibleRows.location + visibleRows.length
 
         results = newResults
         tableView.reloadData()
@@ -6165,10 +6374,11 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             resultRecordIDs: newResultIDs
         )
         tableView.selectRowIndexes(selectedRows, byExtendingSelection: false)
-        if let primaryRow = ResultIdentityRemapping.row(
-            recordID: primaryRecordID,
-            resultRecordIDs: newResultIDs
-        ) {
+        if primaryRowWasVisible,
+           let primaryRow = ResultIdentityRemapping.row(
+               recordID: primaryRecordID,
+               resultRecordIDs: newResultIDs
+           ) {
             tableView.scrollRowToVisible(primaryRow)
         }
 
@@ -6261,7 +6471,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         let displayPath = AppSettings.displayPath(directoryPath)
         let attributes: [NSAttributedString.Key: Any] = [
             .foregroundColor: NSColor.secondaryLabelColor,
-            .font: AppSettings.appFont(defaults: defaults)
+            .font: cachedRegularFont
         ]
         return highlightedText(
             displayPath,
@@ -6300,10 +6510,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         if
             let originalPath,
             displayText.hasPrefix("~"),
-            originalPath.hasPrefix(FileManager.default.homeDirectoryForCurrentUser.path)
+            originalPath.hasPrefix(cachedHomeDirectoryPath)
         {
-            let home = FileManager.default.homeDirectoryForCurrentUser.path
-            let homeUTF16Count = home.utf16.count
+            let homeUTF16Count = cachedHomeDirectoryUTF16Count
             let end = location + length
             if end <= homeUTF16Count {
                 location = 0
@@ -6322,31 +6531,46 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         return NSRange(location: location, length: length)
     }
 
+    private func resolvedAppearanceIsDark() -> Bool {
+        if let cachedAppearanceIsDark {
+            return cachedAppearanceIsDark
+        }
+        let isDark = AppTheme.isDarkAppearance(for: view)
+        cachedAppearanceIsDark = isDark
+        return isDark
+    }
+
     private func highlightAttributes(for style: MatchSpanStyle) -> [NSAttributedString.Key: Any] {
+        if let cached = cachedHighlightAttributes[style] {
+            return cached
+        }
         let color = highlightTextColor()
+        let attributes: [NSAttributedString.Key: Any]
         switch style {
         case .contiguous:
-            return [
+            attributes = [
                 .foregroundColor: color,
-                .font: AppSettings.appFont(defaults: defaults, weight: .bold)
+                .font: cachedBoldFont
             ]
         case .subsequence:
-            return [
+            attributes = [
                 .foregroundColor: color,
-                .font: AppSettings.appFont(defaults: defaults, weight: .bold),
+                .font: cachedBoldFont,
                 .underlineStyle: NSUnderlineStyle.single.rawValue
             ]
         case .typo:
-            return [
+            attributes = [
                 .foregroundColor: color,
-                .font: AppSettings.appFont(defaults: defaults, weight: .bold),
+                .font: cachedBoldFont,
                 .backgroundColor: color.withAlphaComponent(0.18)
             ]
         }
+        cachedHighlightAttributes[style] = attributes
+        return attributes
     }
 
     private func highlightTextColor() -> NSColor {
-        AppTheme.isDarkAppearance(for: view) ? .systemYellow : .systemOrange
+        resolvedAppearanceIsDark() ? .systemYellow : .systemOrange
     }
 
     private func matchLabel(for matchClass: MatchClass) -> String {
@@ -6392,6 +6616,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func matchIcon(for matchClass: MatchClass, accessibilityDescription: String) -> NSImage? {
+        if let cached = cachedMatchIcons[matchClass] {
+            return cached
+        }
         let candidates: [String] = switch matchClass {
         case .alias:
             ["tag.circle.fill", "tag.circle", "tag.fill", "tag"]
@@ -6412,6 +6639,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         for symbolName in candidates {
             if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibilityDescription) {
                 image.isTemplate = true
+                cachedMatchIcons[matchClass] = image
                 return image
             }
         }
@@ -6422,11 +6650,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         let baseColor = matchColor(for: explanation.quality)
         guard explanation.isAliasDerived else { return baseColor }
 
-        let aliasColor = AppSettings.matchColor(
-            for: .alias,
-            isDark: AppTheme.isDarkAppearance(for: view),
-            defaults: defaults
-        )
+        let aliasColor = cachedMatchColor(for: .alias)
         return saturatedColor(
             blendedColor(baseColor, with: aliasColor, fraction: 0.42),
             multiplier: 1.12
@@ -6434,11 +6658,20 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func matchColor(for quality: MatchQuality) -> NSColor {
-        AppSettings.matchColor(
-            for: quality.matchClass,
-            isDark: AppTheme.isDarkAppearance(for: view),
+        cachedMatchColor(for: quality.matchClass)
+    }
+
+    private func cachedMatchColor(for matchClass: MatchClass) -> NSColor {
+        if let cached = cachedMatchColors[matchClass] {
+            return cached
+        }
+        let color = AppSettings.matchColor(
+            for: matchClass,
+            isDark: resolvedAppearanceIsDark(),
             defaults: defaults
         )
+        cachedMatchColors[matchClass] = color
+        return color
     }
 
     private func blendedColor(_ baseColor: NSColor, with overlayColor: NSColor, fraction: CGFloat) -> NSColor {
@@ -6537,12 +6770,15 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
     @objc private func searchFieldDidChange(_ sender: NSSearchField) {
         guard !searchFieldHasMarkedText else { return }
+        let hadStatusPreview = statusPreviewSearchText != nil
         statusPreviewSearchText = nil
         // The field's action can arrive after a change that was already handled
-        // (for example a recalled history entry). Re-handling identical text must
-        // not discard history navigation.
-        let alreadyHandled = lastHandledSearchText == untrimmedSearchText()
-        handleSearchTextChange(preservesHistoryNavigation: alreadyHandled)
+        // (for example a recalled history entry or controlTextDidChange). Skip
+        // redundant work and preserve history navigation.
+        if !hadStatusPreview, lastHandledSearchText == untrimmedSearchText() {
+            return
+        }
+        handleSearchTextChange(preservesHistoryNavigation: false)
     }
 
     private func handleSearchTextChange(preservesHistoryNavigation: Bool = false) {
@@ -6555,11 +6791,22 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
         if let historyQuery = SearchHistoryQuery.parse(untrimmedSearchText()) {
             cancelPendingSearchHistoryCommit()
+            activeSearchToken?.cancel()
+            activeSearchToken = nil
+            pendingExactSearchRetrySignature = nil
+            pendingPreviewSearchToken = nil
+            activeSearchFullFinished = false
+            activeSearchNeedsRetryAfterPreview = false
+            isRefiningSearchResults = false
+            activeSearchStartedAt = nil
+            queryGeneration &+= 1
+            stopSearchStatusTimer()
             showSearchHistoryResults(matching: historyQuery.searchText)
             updateSetupSuggestions()
             updateLoadingOverlay()
             updateStatus()
             updateActionButtons()
+            updateMascotPersistentAnimation()
             return
         }
 
@@ -6888,18 +7135,20 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     @objc private func openSelectedWithApplication(_ sender: NSMenuItem) {
+        let records = fileActionRecords()
         guard
             let applicationURL = sender.representedObject as? URL,
-            !fileActionRecords().isEmpty
+            !records.isEmpty
         else {
             return
         }
 
-        openSelectedRecords(with: applicationURL)
+        openRecords(records, with: applicationURL)
     }
 
     @objc private func openSelectedWithOtherApplication(_ sender: Any?) {
-        guard !fileActionRecords().isEmpty else { return }
+        let records = fileActionRecords()
+        guard !records.isEmpty else { return }
 
         let panel = NSOpenPanel()
         panel.title = "Choose Application"
@@ -6912,7 +7161,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
         let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .OK, let applicationURL = panel.url else { return }
-            self?.openSelectedRecords(with: applicationURL)
+            self?.openRecords(records, with: applicationURL)
         }
 
         if let window = view.window {
@@ -6922,8 +7171,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         }
     }
 
-    private func openSelectedRecords(with applicationURL: URL) {
-        let records = fileActionRecords()
+    private func openRecords(_ records: [FileRecord], with applicationURL: URL) {
         let urls = records.map(\.url)
         guard !urls.isEmpty else { return }
 
@@ -6955,16 +7203,47 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
+    private static func deduplicatedTrashTargets(_ records: [FileRecord]) -> [FileRecord] {
+        let sorted = records.sorted { lhs, rhs in
+            if lhs.path.count != rhs.path.count {
+                return lhs.path.count < rhs.path.count
+            }
+            return lhs.path < rhs.path
+        }
+        var kept: [FileRecord] = []
+        var keptDirectories: [String] = []
+        var seenPaths = Set<String>()
+        for record in sorted {
+            let standardized = URL(fileURLWithPath: record.path).standardizedFileURL.path
+            guard seenPaths.insert(standardized).inserted else { continue }
+            let coveredByAncestor = keptDirectories.contains { ancestor in
+                ancestor == "/" || standardized.hasPrefix(ancestor + "/")
+            }
+            guard !coveredByAncestor else { continue }
+            kept.append(record)
+            if record.isDirectory {
+                keptDirectories.append(standardized)
+            }
+        }
+        return kept
+    }
+
     @objc private func moveSelectedToTrash(_ sender: Any?) {
-        let records = fileActionRecords()
+        let records = Self.deduplicatedTrashTargets(fileActionRecords())
         guard !records.isEmpty else { return }
 
-        var changedPaths: [String] = []
+        var trashedRecords: [FileRecord] = []
+        var failedItems: [(record: FileRecord, message: String)] = []
+        var invalidatedApplications = false
+
         for record in records {
             do {
                 var trashedURL: NSURL?
                 try FileManager.default.trashItem(at: record.url, resultingItemURL: &trashedURL)
-                changedPaths.append(record.path)
+                trashedRecords.append(record)
+                if Self.isApplicationBundle(record) || record.isDirectory {
+                    invalidatedApplications = true
+                }
             } catch {
                 logFileAction(
                     "moveToTrashFailed",
@@ -6974,27 +7253,31 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                         "error": .errorText(error.localizedDescription)
                     ]
                 )
-                presentError("Could not move item to Trash.", informativeText: error.localizedDescription)
-                break
+                failedItems.append((record, error.localizedDescription))
             }
         }
 
-        if !changedPaths.isEmpty {
+        if !trashedRecords.isEmpty {
+            let changedPaths = trashedRecords.map(\.path)
             index.recordFileAction(.moveToTrash)
-            DiagnosticLogger.shared.log(
-                category: "fileAction",
-                event: "fileAction.moveToTrash",
-                fields: [
-                    "action": .publicString("moveToTrash"),
-                    "selectionCount": .publicInt(changedPaths.count)
-                ],
-                diagnosticFields: [
-                    "paths": .pathArray(changedPaths)
-                ]
-            )
+            logFileAction("moveToTrash", records: trashedRecords)
+            if invalidatedApplications {
+                applicationSearchCatalog.invalidate()
+            }
             playMascotTransient(.fileChanged)
             index.update(paths: changedPaths)
             scheduleSearch(force: true)
+        }
+
+        if let firstFailure = failedItems.first {
+            if failedItems.count == 1 {
+                presentError("Could not move item to Trash.", informativeText: firstFailure.message)
+            } else {
+                presentError(
+                    "Could not move \(failedItems.count) items to Trash.",
+                    informativeText: firstFailure.message
+                )
+            }
         }
     }
 
@@ -7008,21 +7291,27 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         end tell
         """
 
-        var error: NSDictionary?
-        NSAppleScript(source: source)?.executeAndReturnError(&error)
-        if let error {
-            logFileAction(
-                "getInfoFailed",
-                records: [record],
-                level: .error,
-                extraFields: [
-                    "error": .errorText(error.description)
-                ]
-            )
-            presentError("Could not show item info.", informativeText: error.description)
-        } else {
-            index.recordFileAction(.getInfo)
-            logFileAction("getInfo", records: [record])
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var error: NSDictionary?
+            NSAppleScript(source: source)?.executeAndReturnError(&error)
+            let errorDescription = error?.description
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let errorDescription {
+                    self.logFileAction(
+                        "getInfoFailed",
+                        records: [record],
+                        level: .error,
+                        extraFields: [
+                            "error": .errorText(errorDescription)
+                        ]
+                    )
+                    self.presentError("Could not show item info.", informativeText: errorDescription)
+                } else {
+                    self.index.recordFileAction(.getInfo)
+                    self.logFileAction("getInfo", records: [record])
+                }
+            }
         }
     }
 
@@ -7070,22 +7359,47 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         }
 
         let destination = URL(fileURLWithPath: record.directoryPath, isDirectory: true).appendingPathComponent(newName)
-        guard !FileManager.default.fileExists(atPath: destination.path) else {
-            logFileAction(
-                "renameRejected",
-                records: [record],
-                level: .warning,
-                extraFields: [
-                    "reason": .publicString("destinationExists"),
-                    "destination": .path(destination.path)
-                ]
-            )
-            presentError("Could not rename item.", informativeText: "An item named \"\(newName)\" already exists.")
-            return
+        let isSameFileCaseOnlyRename: Bool
+        if FileManager.default.fileExists(atPath: destination.path) {
+            let sourceID = try? record.url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+            let destID = try? destination.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier
+            if let sourceID, let destID, sourceID.isEqual(destID) {
+                isSameFileCaseOnlyRename = true
+            } else {
+                logFileAction(
+                    "renameRejected",
+                    records: [record],
+                    level: .warning,
+                    extraFields: [
+                        "reason": .publicString("destinationExists"),
+                        "destination": .path(destination.path)
+                    ]
+                )
+                presentError("Could not rename item.", informativeText: "An item named \"\(newName)\" already exists.")
+                return
+            }
+        } else {
+            isSameFileCaseOnlyRename = false
         }
 
         do {
-            try FileManager.default.moveItem(at: record.url, to: destination)
+            if isSameFileCaseOnlyRename {
+                do {
+                    try FileManager.default.moveItem(at: record.url, to: destination)
+                } catch {
+                    let tempURL = URL(fileURLWithPath: record.directoryPath, isDirectory: true)
+                        .appendingPathComponent(".att-rename-\(UUID().uuidString)")
+                    try FileManager.default.moveItem(at: record.url, to: tempURL)
+                    do {
+                        try FileManager.default.moveItem(at: tempURL, to: destination)
+                    } catch {
+                        try? FileManager.default.moveItem(at: tempURL, to: record.url)
+                        throw error
+                    }
+                }
+            } else {
+                try FileManager.default.moveItem(at: record.url, to: destination)
+            }
             index.recordFileAction(.rename)
             logFileAction(
                 "rename",
@@ -7094,6 +7408,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                     "destination": .path(destination.path)
                 ]
             )
+            if Self.isApplicationBundle(record) || destination.pathExtension.lowercased() == "app" || record.isDirectory {
+                applicationSearchCatalog.invalidate()
+            }
             playMascotTransient(.fileChanged)
             index.update(paths: [record.path, destination.path])
             scheduleSearch(force: true)
@@ -7161,19 +7478,18 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         matchDetailsPopover?.close()
         matchDetailsPopover = popover
 
-        let anchorView = matchDetailsAnchorView(forRow: row)
-        popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .maxX)
+        let (anchorView, anchorRect) = matchDetailsAnchor(forRow: row)
+        popover.show(relativeTo: anchorRect, of: anchorView, preferredEdge: .maxX)
     }
 
-    private func matchDetailsAnchorView(forRow row: Int) -> NSView {
-        guard
-            let matchColumn = tableView.tableColumns.firstIndex(where: { $0.identifier.rawValue == Column.match.rawValue }),
-            let cell = tableView.view(atColumn: matchColumn, row: row, makeIfNecessary: false)
-        else {
-            return tableView
+    private func matchDetailsAnchor(forRow row: Int) -> (view: NSView, rect: NSRect) {
+        if let matchColumn = tableView.tableColumns.firstIndex(where: { $0.identifier.rawValue == Column.match.rawValue }),
+           let cell = tableView.view(atColumn: matchColumn, row: row, makeIfNecessary: false) {
+            return (cell, cell.bounds)
         }
 
-        return cell
+        let rowRect = tableView.rect(ofRow: row)
+        return (tableView, rowRect.isEmpty ? tableView.bounds : rowRect)
     }
 
     @objc private func openTerminalHere(_ sender: NSMenuItem) {
@@ -7186,6 +7502,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
         let directoryPath = terminalDirectoryPath(for: record)
         let pasteboard = NSPasteboard.withUniqueName()
+        defer {
+            pasteboard.releaseGlobally()
+        }
         pasteboard.clearContents()
         pasteboard.setString(directoryPath, forType: .string)
         pasteboard.setPropertyList([directoryPath], forType: NSPasteboard.PasteboardType("NSFilenamesPboardType"))

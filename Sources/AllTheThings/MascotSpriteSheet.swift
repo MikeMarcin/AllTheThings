@@ -379,22 +379,21 @@ struct OperationMascotAnimationController {
 final class MascotSpriteSheet {
     static let shared = MascotSpriteSheet()
 
-    private let frames: [OperationMascotAnimation: [NSImage]]
-    private let idleClipFrames: [OperationMascotIdleClip: [NSImage]]
-    private let standaloneClipFrames: [OperationMascotStandaloneClip: [NSImage]]
+    private let resourceDirectoryURL: URL?
+    private var loadedStripsByResourceName: [String: [NSImage]] = [:]
+    private var attemptedResourceNames: Set<String> = []
 
     convenience init() {
         self.init(resourceDirectoryURL: Bundle.main.resourceURL)
     }
 
     init(resourceDirectoryURL: URL? = nil) {
-        self.frames = Self.loadAnimationFrames(from: resourceDirectoryURL)
-        self.idleClipFrames = Self.loadIdleClipFrames(from: resourceDirectoryURL)
-        self.standaloneClipFrames = Self.loadStandaloneClipFrames(from: resourceDirectoryURL)
+        self.resourceDirectoryURL = resourceDirectoryURL
     }
 
     func frame(for animation: OperationMascotAnimation, index: Int) -> NSImage? {
-        guard let animationFrames = frames[animation], !animationFrames.isEmpty else {
+        guard let animationFrames = stripFrames(resourceName: animation.resourceName, frameCount: animation.frameCount),
+              !animationFrames.isEmpty else {
             return nil
         }
 
@@ -403,88 +402,49 @@ final class MascotSpriteSheet {
     }
 
     func loadedFrameCount(for animation: OperationMascotAnimation) -> Int {
-        frames[animation]?.count ?? 0
+        stripFrames(resourceName: animation.resourceName, frameCount: animation.frameCount)?.count ?? 0
     }
 
     func frame(for idleClip: OperationMascotIdleClip, index: Int) -> NSImage? {
-        guard let frames = idleClipFrames[idleClip], !frames.isEmpty else { return nil }
+        guard let frames = stripFrames(resourceName: idleClip.resourceName, frameCount: idleClip.frameCount),
+              !frames.isEmpty else { return nil }
 
         let wrappedIndex = ((index % frames.count) + frames.count) % frames.count
         return frames[wrappedIndex]
     }
 
     func loadedFrameCount(for idleClip: OperationMascotIdleClip) -> Int {
-        idleClipFrames[idleClip]?.count ?? 0
+        stripFrames(resourceName: idleClip.resourceName, frameCount: idleClip.frameCount)?.count ?? 0
     }
 
     func frame(for standaloneClip: OperationMascotStandaloneClip, index: Int) -> NSImage? {
-        guard let frames = standaloneClipFrames[standaloneClip], !frames.isEmpty else { return nil }
+        guard let frames = stripFrames(resourceName: standaloneClip.resourceName, frameCount: standaloneClip.frameCount),
+              !frames.isEmpty else { return nil }
 
         let wrappedIndex = ((index % frames.count) + frames.count) % frames.count
         return frames[wrappedIndex]
     }
 
     func loadedFrameCount(for standaloneClip: OperationMascotStandaloneClip) -> Int {
-        standaloneClipFrames[standaloneClip]?.count ?? 0
+        stripFrames(resourceName: standaloneClip.resourceName, frameCount: standaloneClip.frameCount)?.count ?? 0
     }
 
-    private static func loadAnimationFrames(from directoryURL: URL?) -> [OperationMascotAnimation: [NSImage]] {
-        var result: [OperationMascotAnimation: [NSImage]] = [:]
-        for animation in OperationMascotAnimation.allCases {
-            if
-                let directoryURL,
-                let stripFrames = sliceStripFrames(
-                    from: directoryURL
-                        .appendingPathComponent(animation.resourceName, isDirectory: false)
-                        .appendingPathExtension("png"),
-                    frameCount: animation.frameCount
-                )
-            {
-                result[animation] = stripFrames
-            }
+    private func stripFrames(resourceName: String, frameCount: Int) -> [NSImage]? {
+        if let cached = loadedStripsByResourceName[resourceName] {
+            return cached
+        }
+        guard attemptedResourceNames.insert(resourceName).inserted, let directoryURL = resourceDirectoryURL else {
+            return nil
         }
 
-        return result
-    }
-
-    private static func loadIdleClipFrames(from directoryURL: URL?) -> [OperationMascotIdleClip: [NSImage]] {
-        var result: [OperationMascotIdleClip: [NSImage]] = [:]
-
-        for clip in OperationMascotIdleClip.allCases {
-            if
-                let directoryURL,
-                let stripFrames = sliceStripFrames(
-                    from: directoryURL
-                        .appendingPathComponent(clip.resourceName, isDirectory: false)
-                        .appendingPathExtension("png"),
-                    frameCount: clip.frameCount
-                )
-            {
-                result[clip] = stripFrames
-            }
+        let url = directoryURL
+            .appendingPathComponent(resourceName, isDirectory: false)
+            .appendingPathExtension("png")
+        guard let stripFrames = Self.sliceStripFrames(from: url, frameCount: frameCount) else {
+            return nil
         }
-
-        return result
-    }
-
-    private static func loadStandaloneClipFrames(from directoryURL: URL?) -> [OperationMascotStandaloneClip: [NSImage]] {
-        var result: [OperationMascotStandaloneClip: [NSImage]] = [:]
-
-        for clip in OperationMascotStandaloneClip.allCases {
-            if
-                let directoryURL,
-                let stripFrames = sliceStripFrames(
-                    from: directoryURL
-                        .appendingPathComponent(clip.resourceName, isDirectory: false)
-                        .appendingPathExtension("png"),
-                    frameCount: clip.frameCount
-                )
-            {
-                result[clip] = stripFrames
-            }
-        }
-
-        return result
+        loadedStripsByResourceName[resourceName] = stripFrames
+        return stripFrames
     }
 
     private static func sliceStripFrames(from url: URL, frameCount: Int) -> [NSImage]? {
@@ -534,6 +494,7 @@ final class StandaloneMascotCoordinator {
     private var isActive = false
     private var playbackSuspended = false
     private nonisolated(unsafe) var frameTimer: Timer?
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
     private var reduceMotion: Bool {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
@@ -550,10 +511,22 @@ final class StandaloneMascotCoordinator {
         self.displaySize = displaySize
         configureImageView()
         renderCurrentFrame()
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.accessibilityDisplayOptionsDidChange()
+            }
+        }
     }
 
     deinit {
         frameTimer?.invalidate()
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+        }
     }
 
     func setActive(_ active: Bool) {
@@ -621,7 +594,7 @@ final class StandaloneMascotCoordinator {
 
         let frameInterval = 1 / clip.framesPerSecond
         let timer = Timer(timeInterval: frameInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.advanceFrame()
             }
         }
@@ -630,8 +603,28 @@ final class StandaloneMascotCoordinator {
         frameTimer = timer
     }
 
+    private func accessibilityDisplayOptionsDidChange() {
+        renderCurrentFrame()
+        if isActive, !playbackSuspended {
+            configureTimer()
+        } else {
+            stop()
+        }
+    }
+
     private func advanceFrame() {
-        frameIndex = (frameIndex + 1) % clip.frameCount
+        let nextIndex = frameIndex + 1
+        if nextIndex >= clip.frameCount {
+            if clip.loops {
+                frameIndex = 0
+            } else {
+                frameIndex = max(0, clip.frameCount - 1)
+                stop()
+                return
+            }
+        } else {
+            frameIndex = nextIndex
+        }
         renderCurrentFrame()
     }
 
@@ -666,6 +659,7 @@ final class OperationMascotCoordinator {
     private var scaleTransitionActive = false
     private var playbackSuspended = false
     private nonisolated(unsafe) var frameTimer: Timer?
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
     private var reduceMotion: Bool {
         NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     }
@@ -684,10 +678,22 @@ final class OperationMascotCoordinator {
         self.displaySize = displaySize
         configureImageView()
         start(.idle)
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.accessibilityDisplayOptionsDidChange()
+            }
+        }
     }
 
     deinit {
         frameTimer?.invalidate()
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+        }
     }
 
     func setPersistentAnimation(_ animation: OperationMascotAnimation) {
@@ -772,9 +778,35 @@ final class OperationMascotCoordinator {
         frameTimer?.invalidate()
         frameTimer = nil
 
-        guard !reduceMotion, !scaleTransitionActive, !playbackSuspended else { return }
+        guard !scaleTransitionActive, !playbackSuspended else { return }
+
+        if reduceMotion {
+            if !animationController.activeAnimation.loops {
+                let holdDuration = max(
+                    0.4,
+                    Double(animationController.currentPlaybackFrameCount)
+                        / max(1, animationController.currentFramesPerSecond)
+                )
+                let timer = Timer(timeInterval: holdDuration, repeats: false) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.start(self.animationController.persistentAnimation)
+                    }
+                }
+                timer.tolerance = min(0.1, holdDuration * 0.2)
+                RunLoop.main.add(timer, forMode: .common)
+                frameTimer = timer
+            }
+            return
+        }
 
         configureFrameTimer()
+    }
+
+    private func accessibilityDisplayOptionsDidChange() {
+        configureMotionAccent()
+        renderCurrentFrame()
+        configureTimers()
     }
 
     private func configureFrameTimer() {
@@ -788,7 +820,7 @@ final class OperationMascotCoordinator {
             timeInterval: frameInterval,
             repeats: true
         ) { [weak self] _ in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 self?.advanceFrame()
             }
         }

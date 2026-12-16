@@ -507,6 +507,18 @@ struct AppSettingsTests {
         #expect(DiagnosticLogger.shared.currentMinimumLevel() == .diagnostic)
     }
 
+    @Test("fresh install registers exclusion defaults without persisting them as custom patterns")
+    func freshInstallRegistersExclusionDefaultsCleanly() throws {
+        let (defaults, suiteName) = try makeDefaults()
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        AppSettings.registerDefaults(defaults)
+        #expect(AppSettings.exclusionPatterns(defaults: defaults) == FileExclusionRules.defaultPatterns)
+        #expect(defaults.persistentDomain(forName: suiteName)?[AppSettings.exclusionPatternsKey] == nil)
+    }
+
     private func makeDefaults() throws -> (UserDefaults, String) {
         let suiteName = "AllTheThingsTests-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))

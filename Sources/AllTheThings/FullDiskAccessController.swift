@@ -121,7 +121,9 @@ enum FullDiskAccessController {
     }
 
     private static func pathsOverlap(_ firstPath: String, _ secondPath: String) -> Bool {
-        firstPath == secondPath
+        firstPath == "/"
+            || secondPath == "/"
+            || firstPath == secondPath
             || firstPath.hasPrefix(secondPath + "/")
             || secondPath.hasPrefix(firstPath + "/")
     }

@@ -2,15 +2,73 @@ import ATTCore
 import AppKit
 import Foundation
 
+private final class AppAppearanceCache: @unchecked Sendable {
+    struct FontKey: Hashable {
+        let familyName: String
+        let size: CGFloat
+        let weightRawValue: CGFloat
+    }
+
+    static let shared = AppAppearanceCache()
+
+    private let lock = NSLock()
+    private var availableFontFamilies: Set<String>?
+    private var fontCache: [FontKey: NSFont] = [:]
+    private var colorByHexCache: [String: NSColor] = [:]
+
+    func hasFontFamily(_ familyName: String) -> Bool {
+        lock.withLock {
+            if let availableFontFamilies {
+                return availableFontFamilies.contains(familyName)
+            }
+            let families = Set(NSFontManager.shared.availableFontFamilies)
+            availableFontFamilies = families
+            return families.contains(familyName)
+        }
+    }
+
+    func font(familyName: String, size: CGFloat, weight: NSFont.Weight, builder: () -> NSFont) -> NSFont {
+        let key = FontKey(familyName: familyName, size: size, weightRawValue: weight.rawValue)
+        if let cached = lock.withLock({ fontCache[key] }) {
+            return cached
+        }
+        let resolved = builder()
+        lock.withLock {
+            if fontCache.count >= 128 {
+                fontCache.removeAll(keepingCapacity: true)
+            }
+            fontCache[key] = resolved
+        }
+        return resolved
+    }
+
+    func color(forHex hex: String, builder: () -> NSColor?) -> NSColor? {
+        if let cached = lock.withLock({ colorByHexCache[hex] }) {
+            return cached
+        }
+        guard let resolved = builder() else { return nil }
+        lock.withLock {
+            if colorByHexCache.count >= 256 {
+                colorByHexCache.removeAll(keepingCapacity: true)
+            }
+            colorByHexCache[hex] = resolved
+        }
+        return resolved
+    }
+}
+
 extension AppSettings {
     static let defaultAppFontSize: CGFloat = 12
     static let appFontSizeRange: ClosedRange<CGFloat> = 10...18
+
+    private static let lightDefaultMatchColorHexes: [String: String] = buildDefaultMatchColorHexes(isDark: false)
+    private static let darkDefaultMatchColorHexes: [String: String] = buildDefaultMatchColorHexes(isDark: true)
 
     static func appFontFamilyName(defaults: UserDefaults = .standard) -> String? {
         guard
             let familyName = defaults.string(forKey: appFontFamilyNameKey),
             !familyName.isEmpty,
-            NSFontManager.shared.availableFontFamilies.contains(familyName)
+            AppAppearanceCache.shared.hasFontFamily(familyName)
         else {
             return nil
         }
@@ -34,12 +92,14 @@ extension AppSettings {
             return .systemFont(ofSize: size, weight: weight)
         }
 
-        return NSFontManager.shared.font(
-            withFamily: familyName,
-            traits: [],
-            weight: fontManagerWeight(for: weight),
-            size: size
-        ) ?? NSFont(name: familyName, size: size) ?? .systemFont(ofSize: size, weight: weight)
+        return AppAppearanceCache.shared.font(familyName: familyName, size: size, weight: weight) {
+            NSFontManager.shared.font(
+                withFamily: familyName,
+                traits: [],
+                weight: fontManagerWeight(for: weight),
+                size: size
+            ) ?? NSFont(name: familyName, size: size) ?? .systemFont(ofSize: size, weight: weight)
+        }
     }
 
     static func saveAppFontFamilyName(_ familyName: String?, defaults: UserDefaults = .standard) {
@@ -72,13 +132,13 @@ extension AppSettings {
         isDark: Bool,
         defaults: UserDefaults = .standard
     ) -> NSColor {
-        let hexes = matchColorHexes(defaults: defaults, isDark: isDark)
         let key = matchColorKey(for: matchClass)
+        let savedHexes = defaults.dictionary(forKey: matchColorStorageKey(isDark: isDark)) as? [String: String]
         let defaultHex = defaultMatchColorHexes(isDark: isDark)[key]
 
         guard
-            let hex = hexes[key] ?? defaultHex,
-            let color = color(fromHexString: hex)
+            let hex = savedHexes?[key] ?? defaultHex,
+            let color = AppAppearanceCache.shared.color(forHex: hex, builder: { color(fromHexString: hex) })
         else {
             return defaultMatchColor(for: matchClass, isDark: isDark)
         }
@@ -112,6 +172,10 @@ extension AppSettings {
     }
 
     static func defaultMatchColorHexes(isDark: Bool) -> [String: String] {
+        isDark ? darkDefaultMatchColorHexes : lightDefaultMatchColorHexes
+    }
+
+    private static func buildDefaultMatchColorHexes(isDark: Bool) -> [String: String] {
         Dictionary(
             uniqueKeysWithValues: MatchClass.allCases.map { matchClass in
                 (

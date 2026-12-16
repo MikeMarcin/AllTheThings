@@ -309,6 +309,7 @@ protocol RecordStore: AnyObject, Sendable {
     func rowID(forPath path: String) -> Int?
     func allRecords() -> [FileRecord]
     func forEachResultRecord(_ body: (FileRecord) -> Void)
+    func forEachResultRecordWithRowID(_ body: (Int, FileRecord) -> Void)
     func recordID(at index: Int) -> UInt64
     func path(at index: Int) -> String
     func name(at index: Int) -> String
@@ -328,6 +329,7 @@ protocol RecordStore: AnyObject, Sendable {
     func makeSubtreeRowCursor(atPath path: String) -> RecordStoreSubtreeCursor
     func rowIDs(inSubtreeAtPath path: String) -> [Int]?
     func depth(at index: Int) -> Int
+    func pathSlashCount(at index: Int) -> Int
     func rootID(at index: Int) -> UInt16?
     func rootPath(at index: Int) -> String?
     func isResultRow(at index: Int) -> Bool
@@ -349,19 +351,22 @@ struct RecordStoreSubtreeRowBatch: Sendable {
 
     private let pathFilterStore: RecordStore
     private let subtreePath: String
+    private let maskedRows: PackedRowBitSet?
 
     fileprivate init(
         rowRange: Range<Int>,
         includesEveryRow: Bool,
         isComplete: Bool,
         pathFilterStore: RecordStore,
-        subtreePath: String
+        subtreePath: String,
+        maskedRows: PackedRowBitSet? = nil
     ) {
         self.rowRange = rowRange
-        self.includesEveryRow = includesEveryRow
+        self.includesEveryRow = includesEveryRow && maskedRows == nil
         self.isComplete = isComplete
         self.pathFilterStore = pathFilterStore
         self.subtreePath = subtreePath
+        self.maskedRows = maskedRows
     }
 
     @discardableResult
@@ -374,6 +379,22 @@ struct RecordStoreSubtreeRowBatch: Sendable {
         }
 
         var emittedRowCount = 0
+        if let maskedRows {
+            let filtersByPath = !subtreePath.isEmpty
+            for rowID in rowRange where !maskedRows.contains(rowID) {
+                if filtersByPath,
+                   !RootAttributionMatcher.matches(
+                       path: pathFilterStore.path(at: rowID),
+                       rootPath: subtreePath
+                   ) {
+                    continue
+                }
+                emittedRowCount += 1
+                body(rowID)
+            }
+            return emittedRowCount
+        }
+
         for rowID in rowRange where RootAttributionMatcher.matches(
             path: pathFilterStore.path(at: rowID),
             rootPath: subtreePath
@@ -411,6 +432,7 @@ struct RecordStoreSubtreeCursor: Sendable {
     private var currentSegment: Segment?
     private var followingSegment: Segment?
     private var finalSegment: Segment?
+    private let maskedRows: PackedRowBitSet?
 
     fileprivate init(
         store: RecordStore,
@@ -418,7 +440,8 @@ struct RecordStoreSubtreeCursor: Sendable {
         currentSegment: Segment?,
         followingSegment: Segment? = nil,
         finalSegment: Segment? = nil,
-        pathFilterStore: RecordStore? = nil
+        pathFilterStore: RecordStore? = nil,
+        maskedRows: PackedRowBitSet? = nil
     ) {
         self.retainedStore = store
         self.pathFilterStore = pathFilterStore ?? store
@@ -426,6 +449,7 @@ struct RecordStoreSubtreeCursor: Sendable {
         self.currentSegment = currentSegment
         self.followingSegment = followingSegment
         self.finalSegment = finalSegment
+        self.maskedRows = maskedRows
         advancePastEmptySegment()
     }
 
@@ -445,18 +469,20 @@ struct RecordStoreSubtreeCursor: Sendable {
             includesEveryRow: !segment.filtersByPath,
             isComplete: isComplete,
             pathFilterStore: pathFilterStore,
-            subtreePath: subtreePath
+            subtreePath: segment.filtersByPath ? subtreePath : "",
+            maskedRows: maskedRows
         )
     }
 
-    fileprivate func rebound(to store: RecordStore) -> Self {
+    fileprivate func rebound(to store: RecordStore, maskedRows: PackedRowBitSet? = nil) -> Self {
         Self(
             store: store,
             subtreePath: subtreePath,
             currentSegment: currentSegment,
             followingSegment: followingSegment,
             finalSegment: finalSegment,
-            pathFilterStore: pathFilterStore
+            pathFilterStore: pathFilterStore,
+            maskedRows: maskedRows ?? self.maskedRows
         )
     }
 
@@ -490,6 +516,7 @@ struct RecordSearchView: Sendable {
     var normalizedName: String { store.normalizedName(at: rowID) }
     var normalizedPath: String { store.normalizedPath(at: rowID) }
     var normalizedDirectoryPath: String { store.normalizedDirectoryPath(at: rowID) }
+    var pathSlashCount: Int { store.pathSlashCount(at: rowID) }
     var rootPath: String? { store.rootPath(at: rowID) }
 
     func materializedRecord() -> FileRecord {
@@ -543,8 +570,14 @@ extension RecordStore {
     }
 
     func forEachResultRecord(_ body: (FileRecord) -> Void) {
+        forEachResultRecordWithRowID { _, record in
+            body(record)
+        }
+    }
+
+    func forEachResultRecordWithRowID(_ body: (Int, FileRecord) -> Void) {
         for index in 0..<count where isResultRow(at: index) {
-            body(record(at: index))
+            body(index, record(at: index))
         }
     }
 
@@ -587,6 +620,14 @@ extension RecordStore {
     func depth(at index: Int) -> Int {
         let path = path(at: index)
         return path.split(separator: "/").count
+    }
+    func pathSlashCount(at index: Int) -> Int {
+        var count = 0
+        for byte in path(at: index).utf8 where byte == UInt8(ascii: "/") {
+            count += 1
+            if count == 30 { break }
+        }
+        return count
     }
     func rootID(at index: Int) -> UInt16? { nil }
     func rootPath(at index: Int) -> String? {
@@ -719,13 +760,18 @@ final class HeapPagedRecordStore: RecordStore {
         pages: [[FileRecord]],
         count: Int,
         pathIndex: [String: Int]?,
+        visiblePages: [[Bool]]? = nil,
+        hiddenDirectoryPaths: Set<String>? = nil,
         rootIDPages: [[UInt16]]?,
         rootAttribution: RootAttributionTable?
     ) {
         self.pages = pages
         self.count = count
         self.pathIndex = pathIndex
-        self.visiblePages = Self.makeVisiblePages(from: pages)
+        self.visiblePages = visiblePages ?? Self.makeVisiblePages(
+            from: pages,
+            knownHiddenDirectoryPaths: hiddenDirectoryPaths
+        )
         self.rootIDPages = rootIDPages
         self.storedRootAttribution = rootAttribution
     }
@@ -784,25 +830,74 @@ final class HeapPagedRecordStore: RecordStore {
         return pages
     }
 
-    private static func makeVisiblePages(from pages: [[FileRecord]]) -> [[Bool]] {
-        var hiddenDirectoryPaths = Set<String>()
-        for page in pages {
-            for record in page where record.isDirectory && record.isHidden {
-                hiddenDirectoryPaths.insert(record.path)
+    private static func parentDirectoryPath(of path: String) -> String? {
+        guard path.count > 1, let slash = path.lastIndex(of: "/") else { return nil }
+        if slash == path.startIndex {
+            return "/"
+        }
+        return String(path[..<slash])
+    }
+
+    private static func makeVisiblePages(
+        from pages: [[FileRecord]],
+        knownHiddenDirectoryPaths: Set<String>? = nil
+    ) -> [[Bool]] {
+        let hiddenDirectoryPaths: Set<String>
+        if let knownHiddenDirectoryPaths {
+            hiddenDirectoryPaths = knownHiddenDirectoryPaths
+        } else {
+            var collected = Set<String>()
+            for page in pages {
+                for record in page where record.isDirectory && record.isHidden {
+                    collected.insert(record.path)
+                }
             }
+            hiddenDirectoryPaths = collected
+        }
+
+        if hiddenDirectoryPaths.isEmpty {
+            return pages.map { page in
+                page.map { !$0.isHidden }
+            }
+        }
+
+        var directoryHiddenCache: [String: Bool] = [:]
+        directoryHiddenCache.reserveCapacity(min(hiddenDirectoryPaths.count * 8, 16_384))
+
+        func directoryHasHiddenAncestor(_ directoryPath: String) -> Bool {
+            if let cached = directoryHiddenCache[directoryPath] {
+                return cached
+            }
+            var chain: [String] = []
+            var cursor = directoryPath
+            var hidden = false
+            while !cursor.isEmpty {
+                if let cached = directoryHiddenCache[cursor] {
+                    hidden = cached
+                    break
+                }
+                if hiddenDirectoryPaths.contains(cursor) {
+                    hidden = true
+                    break
+                }
+                chain.append(cursor)
+                guard let parent = parentDirectoryPath(of: cursor), parent != cursor else {
+                    break
+                }
+                cursor = parent
+            }
+            for visited in chain {
+                directoryHiddenCache[visited] = hidden
+            }
+            return hidden
         }
 
         return pages.map { page in
             page.map { record in
                 guard !record.isHidden else { return false }
-                var ancestor = record.directoryPath
-                while ancestor != record.path, !ancestor.isEmpty {
-                    if hiddenDirectoryPaths.contains(ancestor) { return false }
-                    let parent = (ancestor as NSString).deletingLastPathComponent
-                    guard parent != ancestor else { break }
-                    ancestor = parent
-                }
-                return true
+                let directoryPath = record.directoryPath
+                guard directoryPath != record.path, !directoryPath.isEmpty else { return true }
+                return !directoryHasHiddenAncestor(directoryPath)
             }
         }
     }
@@ -898,10 +993,31 @@ extension HeapPagedRecordStore {
         }
     }
 
+    struct SnapshotCapture: Sendable {
+        fileprivate let pages: [[FileRecord]]
+        let count: Int
+        fileprivate let pathIndex: [String: Int]?
+        fileprivate let hiddenDirectoryPaths: Set<String>
+        fileprivate let rootIDPages: [[UInt16]]?
+        fileprivate let rootAttribution: RootAttributionTable?
+
+        func materialize() -> HeapPagedRecordStore {
+            HeapPagedRecordStore(
+                pages: pages,
+                count: count,
+                pathIndex: pathIndex,
+                hiddenDirectoryPaths: hiddenDirectoryPaths,
+                rootIDPages: rootIDPages,
+                rootAttribution: rootAttribution
+            )
+        }
+    }
+
     final class Builder: @unchecked Sendable {
         private var sealedPages: [[FileRecord]] = []
         private var currentPage: [FileRecord] = []
         private var pathIndex: [String: Int] = [:]
+        private var hiddenDirectoryPaths: Set<String> = []
         private var rootIDPageBuilder: RootIDPageBuilder?
         private var rootAttribution: RootAttributionTable?
         private let rootAttributionMatcher: RootAttributionMatcher?
@@ -945,6 +1061,9 @@ extension HeapPagedRecordStore {
 
             currentPage.append(record)
             pathIndex[record.path] = recordCount
+            if record.isDirectory && record.isHidden {
+                hiddenDirectoryPaths.insert(record.path)
+            }
             appendRootAttribution(for: record)
             recordCount += 1
         }
@@ -955,20 +1074,25 @@ extension HeapPagedRecordStore {
             }
         }
 
-        func snapshot(includesPathIndex: Bool = false) -> HeapPagedRecordStore {
+        func captureSnapshot(includesPathIndex: Bool = false) -> SnapshotCapture {
             snapshotCount += 1
             var pages = sealedPages
             if !currentPage.isEmpty {
                 pages.append(currentPage)
             }
             let rootIDPages = rootIDPageBuilder?.snapshotPages()
-            return HeapPagedRecordStore(
+            return SnapshotCapture(
                 pages: pages,
                 count: recordCount,
                 pathIndex: includesPathIndex ? pathIndex : nil,
+                hiddenDirectoryPaths: hiddenDirectoryPaths,
                 rootIDPages: rootIDPages,
                 rootAttribution: rootAttribution
             )
+        }
+
+        func snapshot(includesPathIndex: Bool = false) -> HeapPagedRecordStore {
+            captureSnapshot(includesPathIndex: includesPathIndex).materialize()
         }
 
         func allRecords() -> [FileRecord] {
@@ -983,6 +1107,12 @@ extension HeapPagedRecordStore {
             } else {
                 previousRecord = currentPage[index - sealedPages.count * HeapPagedRecordStore.pageSize]
                 currentPage[index - sealedPages.count * HeapPagedRecordStore.pageSize] = record
+            }
+            if previousRecord.isDirectory && previousRecord.isHidden {
+                hiddenDirectoryPaths.remove(previousRecord.path)
+            }
+            if record.isDirectory && record.isHidden {
+                hiddenDirectoryPaths.insert(record.path)
             }
             replaceRootAttribution(at: index, previousRecord: previousRecord, with: record)
         }
@@ -1031,6 +1161,8 @@ final class OverlayRecordStore: RecordStore {
     private let visibleBaseCount: Int
     private let pathToOverlay: [String: Int]
     private let baseRowsByPath: [String: Int]?
+    private let hiddenOverlayDirectories: Set<String>
+    private let unhiddenOverlayDirectories: Set<String>
     private let resultCount: Int
     private let rootAttribution: RootAttributionTable?
     private let rootAttributionMatcher: RootAttributionMatcher?
@@ -1040,7 +1172,7 @@ final class OverlayRecordStore: RecordStore {
     var heapPageCount: Int { base.heapPageCount }
     var overlayCount: Int { upserts.count + deletedRows.count }
     var hasColumnarSidecars: Bool { base.hasColumnarSidecars }
-    var hasFastPathLookup: Bool { true }
+    var hasFastPathLookup: Bool { base.hasFastPathLookup || baseRowsByPath != nil }
     var storedResultCount: Int? { resultCount }
     var storedRootAttribution: RootAttributionTable? { rootAttribution }
     var schemaVersion: Int { base.schemaVersion }
@@ -1080,7 +1212,10 @@ final class OverlayRecordStore: RecordStore {
         }
 
         func resolvedBaseRow(for path: String) -> Int? {
-            baseRowsByPath?[path] ?? resolvedBase.rowID(forPath: path)
+            if let baseRowsByPath {
+                return baseRowsByPath[path]
+            }
+            return resolvedBase.rowID(forPath: path)
         }
 
         enum PriorRowOrigin {
@@ -1142,6 +1277,18 @@ final class OverlayRecordStore: RecordStore {
         self.pathToOverlay = Dictionary(
             uniqueKeysWithValues: upserts.enumerated().map { ($0.element.path, visibleBaseCount + $0.offset) }
         )
+        var hiddenOverlayDirectories = Set<String>()
+        var unhiddenOverlayDirectories = Set<String>()
+        for record in upserts where record.isDirectory {
+            if record.isHidden {
+                hiddenOverlayDirectories.insert(record.path)
+            } else if let baseRow = resolvedBaseRow(for: record.path),
+                      resolvedBase.isHidden(at: baseRow) {
+                unhiddenOverlayDirectories.insert(record.path)
+            }
+        }
+        self.hiddenOverlayDirectories = hiddenOverlayDirectories
+        self.unhiddenOverlayDirectories = unhiddenOverlayDirectories
         let baseResultCount = resolvedBase.storedResultCount
             ?? (0..<resolvedBase.count).filter { resolvedBase.isResultRow(at: $0) }.count
         let deletedResultCount = resolvedDeletedRows.filter { resolvedBase.isResultRow(at: $0) }.count
@@ -1172,6 +1319,33 @@ final class OverlayRecordStore: RecordStore {
         records.reserveCapacity(resultCount)
         records.append(contentsOf: upserts)
         return records
+    }
+
+    func forEachResultRecord(_ body: (FileRecord) -> Void) {
+        base.forEachResultRecordWithRowID { baseRow, record in
+            guard !deletedRows.contains(baseRow) else { return }
+            body(record)
+        }
+        for record in upserts {
+            body(record)
+        }
+    }
+
+    func forEachResultRecordWithRowID(_ body: (Int, FileRecord) -> Void) {
+        var deletedCursor = 0
+        let deletedCount = deletedRowsSorted.count
+        base.forEachResultRecordWithRowID { baseRow, record in
+            while deletedCursor < deletedCount, deletedRowsSorted[deletedCursor] < baseRow {
+                deletedCursor += 1
+            }
+            if deletedCursor < deletedCount, deletedRowsSorted[deletedCursor] == baseRow {
+                return
+            }
+            body(baseRow - deletedCursor, record)
+        }
+        for (offset, record) in upserts.enumerated() {
+            body(visibleBaseCount + offset, record)
+        }
     }
 
     func recordID(at index: Int) -> UInt64 {
@@ -1246,7 +1420,9 @@ final class OverlayRecordStore: RecordStore {
 
     func makeSubtreeRowCursor(atPath path: String) -> RecordStoreSubtreeCursor {
         let baseSegment: RecordStoreSubtreeCursor.Segment?
-        if base.hasContiguousSubtreeRanges, let baseRow = base.rowID(forPath: path) {
+        if path == "/" {
+            baseSegment = visibleBaseCount > 0 ? .init(0..<visibleBaseCount) : nil
+        } else if base.hasContiguousSubtreeRanges, let baseRow = lookupBaseRow(for: path) {
             let lowerBound = visibleLowerBound(forBaseRowAtLeast: baseRow)
             let upperBound = visibleLowerBound(forBaseRowAtLeast: base.subtreeEnd(at: baseRow))
             baseSegment = .init(lowerBound..<upperBound)
@@ -1327,40 +1503,104 @@ final class OverlayRecordStore: RecordStore {
 
     func isVisible(at index: Int) -> Bool {
         if index < visibleBaseCount {
-            guard base.isVisible(at: baseRow(forVisibleIndex: index)) else { return false }
-            return !hasHiddenOverlayAncestor(of: base.directoryPath(at: baseRow(forVisibleIndex: index)))
+            let bRow = baseRow(forVisibleIndex: index)
+            guard base.isResultRow(at: bRow) else { return false }
+            if hiddenOverlayDirectories.isEmpty && unhiddenOverlayDirectories.isEmpty {
+                return base.isVisible(at: bRow)
+            }
+            if unhiddenOverlayDirectories.isEmpty {
+                guard base.isVisible(at: bRow) else { return false }
+                return !hasHiddenOverlayAncestor(of: base.directoryPath(at: bRow))
+            }
+            guard !base.isHidden(at: bRow) else { return false }
+            return !isDirectoryChainHidden(startingAt: base.directoryPath(at: bRow))
         }
         let record = upserts[index - visibleBaseCount]
-        guard !record.isHidden, !hasHiddenOverlayAncestor(of: record.directoryPath) else { return false }
+        guard !record.isHidden else { return false }
+        if !unhiddenOverlayDirectories.isEmpty {
+            return !isDirectoryChainHidden(startingAt: record.directoryPath)
+        }
+        if !hiddenOverlayDirectories.isEmpty, hasHiddenOverlayAncestor(of: record.directoryPath) {
+            return false
+        }
         if let baseAncestor = nearestBaseAncestorRow(for: record.directoryPath) {
-            return base.isVisible(at: baseAncestor)
+            var cache: [Int: Bool] = [:]
+            return !base.isHiddenInPath(at: baseAncestor, cache: &cache)
         }
         return true
     }
 
-    func isHiddenInPath(at index: Int, cache _: inout [Int: Bool]) -> Bool {
-        !isVisible(at: index)
+    func isHiddenInPath(at index: Int, cache: inout [Int: Bool]) -> Bool {
+        if index < visibleBaseCount {
+            let bRow = baseRow(forVisibleIndex: index)
+            if hiddenOverlayDirectories.isEmpty && unhiddenOverlayDirectories.isEmpty {
+                return base.isHiddenInPath(at: bRow, cache: &cache)
+            }
+            if unhiddenOverlayDirectories.isEmpty {
+                if base.isHiddenInPath(at: bRow, cache: &cache) {
+                    return true
+                }
+                return hasHiddenOverlayAncestor(of: base.directoryPath(at: bRow))
+            }
+            if base.isHidden(at: bRow) {
+                return true
+            }
+            return isDirectoryChainHidden(startingAt: base.directoryPath(at: bRow))
+        }
+        return !isVisible(at: index)
     }
 
     func rowID(forPath path: String) -> Int? {
         if let row = pathToOverlay[path] {
             return row
         }
-        guard let row = base.rowID(forPath: path), !deletedRows.contains(row) else {
+        guard let row = lookupBaseRow(for: path), !deletedRows.contains(row) else {
             return nil
         }
         return visibleIndex(forBaseRow: row)
     }
 
+    private func lookupBaseRow(for path: String) -> Int? {
+        if let baseRowsByPath {
+            return baseRowsByPath[path]
+        }
+        return base.rowID(forPath: path)
+    }
+
+    private static func parentDirectoryPath(of path: String) -> String? {
+        guard path.count > 1, let slash = path.lastIndex(of: "/") else { return nil }
+        if slash == path.startIndex {
+            return "/"
+        }
+        return String(path[..<slash])
+    }
+
     private func hasHiddenOverlayAncestor(of directoryPath: String) -> Bool {
+        guard !hiddenOverlayDirectories.isEmpty else { return false }
         var path = directoryPath
         while !path.isEmpty {
-            if let rowID = pathToOverlay[path], rowID >= visibleBaseCount,
-               upserts[rowID - visibleBaseCount].isHidden {
+            if hiddenOverlayDirectories.contains(path) {
                 return true
             }
-            let parent = (path as NSString).deletingLastPathComponent
-            guard parent != path else { break }
+            guard let parent = Self.parentDirectoryPath(of: path), parent != path else { break }
+            path = parent
+        }
+        return false
+    }
+
+    private func isDirectoryChainHidden(startingAt directoryPath: String) -> Bool {
+        var path = directoryPath
+        while !path.isEmpty {
+            if let overlayRow = pathToOverlay[path], overlayRow >= visibleBaseCount {
+                if upserts[overlayRow - visibleBaseCount].isHidden {
+                    return true
+                }
+            } else if let bRow = lookupBaseRow(for: path), !deletedRows.contains(bRow) {
+                if base.isHidden(at: bRow) {
+                    return true
+                }
+            }
+            guard let parent = Self.parentDirectoryPath(of: path), parent != path else { break }
             path = parent
         }
         return false
@@ -1369,11 +1609,10 @@ final class OverlayRecordStore: RecordStore {
     private func nearestBaseAncestorRow(for directoryPath: String) -> Int? {
         var path = directoryPath
         while !path.isEmpty {
-            if let rowID = base.rowID(forPath: path), !deletedRows.contains(rowID) {
+            if let rowID = lookupBaseRow(for: path), !deletedRows.contains(rowID) {
                 return rowID
             }
-            let parent = (path as NSString).deletingLastPathComponent
-            guard parent != path else { break }
+            guard let parent = Self.parentDirectoryPath(of: path), parent != path else { break }
             path = parent
         }
         return nil
@@ -1562,6 +1801,7 @@ final class RowMaskingRecordStore: RecordStore {
     func parentRowID(at index: Int) -> Int? { base.parentRowID(at: index) }
     func subtreeEnd(at index: Int) -> Int { base.subtreeEnd(at: index) }
     func depth(at index: Int) -> Int { base.depth(at: index) }
+    func pathSlashCount(at index: Int) -> Int { base.pathSlashCount(at: index) }
     func rootID(at index: Int) -> UInt16? { base.rootID(at: index) }
     func rootPath(at index: Int) -> String? { base.rootPath(at: index) }
     func isVirtual(at index: Int) -> Bool { base.isVirtual(at: index) }
@@ -1574,8 +1814,16 @@ final class RowMaskingRecordStore: RecordStore {
     }
 
     func forEachResultRecord(_ body: (FileRecord) -> Void) {
-        for rowID in 0..<count where isResultRow(at: rowID) {
-            body(base.record(at: rowID))
+        base.forEachResultRecordWithRowID { rowID, record in
+            guard !maskedRows.contains(rowID) else { return }
+            body(record)
+        }
+    }
+
+    func forEachResultRecordWithRowID(_ body: (Int, FileRecord) -> Void) {
+        base.forEachResultRecordWithRowID { rowID, record in
+            guard !maskedRows.contains(rowID) else { return }
+            body(rowID, record)
         }
     }
 
@@ -1587,7 +1835,7 @@ final class RowMaskingRecordStore: RecordStore {
     }
 
     func makeSubtreeRowCursor(atPath path: String) -> RecordStoreSubtreeCursor {
-        base.makeSubtreeRowCursor(atPath: path).rebound(to: self)
+        base.makeSubtreeRowCursor(atPath: path).rebound(to: self, maskedRows: maskedRows)
     }
 
     func rowIDs(inSubtreeAtPath path: String) -> [Int]? {
@@ -1602,21 +1850,22 @@ final class RowMaskingRecordStore: RecordStore {
         !maskedRows.contains(index) && base.isVisible(at: index)
     }
 
+    // Masked directory rows remain valid path ancestors for unmasked descendants
+    // in the base segment; liveness of returned rows is enforced via isResultRow/isVisible.
     func normalizedPath(at index: Int, contains token: String, cache: inout [Int: Bool]) -> Bool {
-        guard !maskedRows.contains(index) else { return false }
-        return base.normalizedPath(at: index, contains: token, cache: &cache)
+        base.normalizedPath(at: index, contains: token, cache: &cache)
     }
 
     func normalizedName(at index: Int, contains token: String) -> Bool {
-        !maskedRows.contains(index) && base.normalizedName(at: index, contains: token)
+        base.normalizedName(at: index, contains: token)
     }
 
     func normalizedName(at index: Int, contains tokenBytes: [UInt8]) -> Bool {
-        !maskedRows.contains(index) && base.normalizedName(at: index, contains: tokenBytes)
+        base.normalizedName(at: index, contains: tokenBytes)
     }
 
     func isHiddenInPath(at index: Int, cache: inout [Int: Bool]) -> Bool {
-        maskedRows.contains(index) || base.isHiddenInPath(at: index, cache: &cache)
+        base.isHiddenInPath(at: index, cache: &cache)
     }
 }
 
@@ -1625,6 +1874,7 @@ final class ReplacingRecordStore: RecordStore {
 
     private let base: RecordStore
     private let replacements: [Int: FileRecord]
+    private let hasDirectoryHiddenChanges: Bool
     private let rootAttribution: RootAttributionTable?
 
     var count: Int { base.count }
@@ -1661,6 +1911,9 @@ final class ReplacingRecordStore: RecordStore {
         }
         self.base = resolvedBase
         self.replacements = resolvedReplacements
+        self.hasDirectoryHiddenChanges = resolvedReplacements.contains { rowID, replacement in
+            replacement.isDirectory && replacement.isHidden != resolvedBase.isHidden(at: rowID)
+        }
         self.rootAttribution = Self.adjustedRootAttribution(base: resolvedBase, replacements: resolvedReplacements)
     }
 
@@ -1672,10 +1925,38 @@ final class ReplacingRecordStore: RecordStore {
         guard !replacements.isEmpty else { return base.allRecords() }
 
         var records = base.allRecords()
-        for (rowID, replacement) in replacements where records.indices.contains(rowID) {
-            records[rowID] = replacement
+        if records.count == base.count {
+            for (rowID, replacement) in replacements where records.indices.contains(rowID) {
+                records[rowID] = replacement
+            }
+            return records
+        }
+
+        // Base contains virtual rows, so result indices lag behind physical row IDs.
+        guard let maxReplacementRow = replacements.keys.max() else { return records }
+        let limit = min(maxReplacementRow, base.count - 1)
+        var resultIndex = 0
+        if limit >= 0 {
+            for rowID in 0...limit where base.isResultRow(at: rowID) {
+                if let replacement = replacements[rowID], resultIndex < records.count {
+                    records[resultIndex] = replacement
+                }
+                resultIndex += 1
+            }
         }
         return records
+    }
+
+    func forEachResultRecord(_ body: (FileRecord) -> Void) {
+        base.forEachResultRecordWithRowID { rowID, record in
+            body(replacements[rowID] ?? record)
+        }
+    }
+
+    func forEachResultRecordWithRowID(_ body: (Int, FileRecord) -> Void) {
+        base.forEachResultRecordWithRowID { rowID, record in
+            body(rowID, replacements[rowID] ?? record)
+        }
     }
 
     func recordID(at index: Int) -> UInt64 {
@@ -1707,7 +1988,10 @@ final class ReplacingRecordStore: RecordStore {
     }
 
     func createdTime(at index: Int) -> TimeInterval? {
-        replacements[index]?.createdTime ?? base.createdTime(at: index)
+        if let replacement = replacements[index] {
+            return replacement.createdTime
+        }
+        return base.createdTime(at: index)
     }
 
     func isDirectory(at index: Int) -> Bool {
@@ -1750,6 +2034,10 @@ final class ReplacingRecordStore: RecordStore {
         base.depth(at: index)
     }
 
+    func pathSlashCount(at index: Int) -> Int {
+        base.pathSlashCount(at: index)
+    }
+
     func isResultRow(at index: Int) -> Bool {
         base.isResultRow(at: index)
     }
@@ -1762,19 +2050,11 @@ final class ReplacingRecordStore: RecordStore {
         guard isResultRow(at: index) else {
             return false
         }
-        guard let replacement = replacements[index] else {
+        if !hasDirectoryHiddenChanges, replacements[index] == nil {
             return base.isVisible(at: index)
         }
-
-        if replacement.isHidden {
-            return false
-        }
-
-        guard let parent = base.parentRowID(at: index), parent != index else {
-            return true
-        }
-
-        return base.isVisible(at: parent)
+        var cache: [Int: Bool] = [:]
+        return !isHiddenInPath(at: index, cache: &cache)
     }
 
     func normalizedPath(at index: Int, contains token: String, cache: inout [Int: Bool]) -> Bool {
@@ -1799,7 +2079,26 @@ final class ReplacingRecordStore: RecordStore {
     }
 
     func isHiddenInPath(at index: Int, cache: inout [Int: Bool]) -> Bool {
-        !isVisible(at: index)
+        if let cached = cache[index] {
+            return cached
+        }
+        if !hasDirectoryHiddenChanges, replacements[index] == nil {
+            return base.isHiddenInPath(at: index, cache: &cache)
+        }
+        let hidden: Bool
+        if isHidden(at: index) {
+            hidden = true
+        } else if let parent = base.parentRowID(at: index), parent != index {
+            hidden = hasDirectoryHiddenChanges
+                ? isHiddenInPath(at: parent, cache: &cache)
+                : base.isHiddenInPath(at: parent, cache: &cache)
+        } else {
+            hidden = false
+        }
+        if isDirectory(at: index) {
+            cache[index] = hidden
+        }
+        return hidden
     }
 
     func rowID(forPath path: String) -> Int? {
@@ -1958,23 +2257,48 @@ final class MappedRecordStore: RecordStore {
               Set(checksums.keys) == Set(Self.checksummedFileNames) else {
             throw CocoaError(.fileReadCorruptFile)
         }
+
+        let recordsData = try Data(contentsOf: recordsURL, options: [.mappedIfSafe])
+        let stringsData = try Data(contentsOf: stringsURL, options: [.mappedIfSafe])
+        let internsData = try Data(contentsOf: internsURL, options: [.mappedIfSafe])
+        let pathLookupData = try Data(contentsOf: lookupURL, options: [.mappedIfSafe])
+        let parentData = try Data(contentsOf: parentURL, options: [.mappedIfSafe])
+        let flagsData = try Data(contentsOf: flagsURL, options: [.mappedIfSafe])
+        let visibleData = try Data(contentsOf: visibleURL, options: [.mappedIfSafe])
+        let subtreeEndData = try Data(contentsOf: subtreeEndURL, options: [.mappedIfSafe])
+        let depthData = try Data(contentsOf: depthURL, options: [.mappedIfSafe])
+        let rootIDData = try Data(contentsOf: rootIDURL, options: [.mappedIfSafe])
+        let rootsData = try Data(contentsOf: rootsURL)
+
+        let mappedFilesByName: [String: Data] = [
+            SnapshotLayout.FileName.records: recordsData,
+            SnapshotLayout.FileName.strings: stringsData,
+            SnapshotLayout.FileName.interns: internsData,
+            SnapshotLayout.FileName.pathLookup: pathLookupData,
+            SnapshotLayout.FileName.parent: parentData,
+            SnapshotLayout.FileName.flags: flagsData,
+            SnapshotLayout.FileName.visible: visibleData,
+            SnapshotLayout.FileName.subtreeEnd: subtreeEndData,
+            SnapshotLayout.FileName.depth: depthData,
+            SnapshotLayout.FileName.rootID: rootIDData,
+            SnapshotLayout.FileName.roots: rootsData
+        ]
         for (fileName, expectedChecksum) in checksums {
-            let url = packageURL.appendingPathComponent(fileName, isDirectory: false)
-            guard try Self.checksum(of: url) == expectedChecksum else {
+            guard let fileData = mappedFilesByName[fileName],
+                  Self.checksum(of: fileData) == expectedChecksum else {
                 throw CocoaError(.fileReadCorruptFile)
             }
         }
 
-        self.recordsData = try Data(contentsOf: recordsURL, options: [.mappedIfSafe])
-        self.stringsData = try Data(contentsOf: stringsURL, options: [.mappedIfSafe])
-        self.pathLookupData = try Data(contentsOf: lookupURL, options: [.mappedIfSafe])
-        self.parentData = try Data(contentsOf: parentURL, options: [.mappedIfSafe])
-        self.flagsData = try Data(contentsOf: flagsURL, options: [.mappedIfSafe])
-        self.visibleData = try Data(contentsOf: visibleURL, options: [.mappedIfSafe])
-        self.subtreeEndData = (try? Data(contentsOf: subtreeEndURL, options: [.mappedIfSafe]))
-        self.depthData = (try? Data(contentsOf: depthURL, options: [.mappedIfSafe]))
-        self.rootIDData = try Data(contentsOf: rootIDURL, options: [.mappedIfSafe])
-        let rootsData = try Data(contentsOf: rootsURL)
+        self.recordsData = recordsData
+        self.stringsData = stringsData
+        self.pathLookupData = pathLookupData
+        self.parentData = parentData
+        self.flagsData = flagsData
+        self.visibleData = visibleData
+        self.subtreeEndData = subtreeEndData
+        self.depthData = depthData
+        self.rootIDData = rootIDData
         self.rootsByteSize = rootsData.count
         let rootAttribution = try JSONDecoder().decode(RootAttributionTable.self, from: rootsData)
         guard rootAttribution.isValid else {
@@ -2005,14 +2329,10 @@ final class MappedRecordStore: RecordStore {
             parentData.count == rowCount * 4,
             flagsData.count == rowCount,
             visibleData.count == Self.bitsetByteCount(for: rowCount),
-            rootIDData.count == rowCount * 2
+            rootIDData.count == rowCount * 2,
+            subtreeEndData.count == rowCount * 4,
+            depthData.count == rowCount * 2
         else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        if let subtreeEndData, subtreeEndData.count != rowCount * 4 {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        if let depthData, depthData.count != rowCount * 2 {
             throw CocoaError(.fileReadCorruptFile)
         }
         self.visibleCount = Self.countVisibleRows(in: visibleData, rowCount: rowCount)
@@ -2038,7 +2358,7 @@ final class MappedRecordStore: RecordStore {
         }
         self.pathLookupCount = lookupCount
 
-        let interns = try Self.loadInterns(from: internsURL)
+        let interns = try Self.loadInterns(from: internsData)
         // Older scans stored lowercase extensions without folding accents.
         self.extensions = interns.extensions.map(FuzzyMatcher.normalize)
         self.volumes = interns.volumes
@@ -2163,6 +2483,14 @@ final class MappedRecordStore: RecordStore {
                           parent < rowID else {
                         return false
                     }
+                    let parentRow = readRow(parent)
+                    if parentRow.parent < 0,
+                       parentRow.nameLength == 1,
+                       parentRow.nameOffset <= UInt64(Int.max),
+                       Int(parentRow.nameOffset) < storedBytes.count,
+                       storedBytes[Int(parentRow.nameOffset)] == Self.pathSeparator {
+                        return pathEnd == 1
+                    }
                     pathEnd -= 1
                     rowID = parent
                     continue
@@ -2180,6 +2508,11 @@ final class MappedRecordStore: RecordStore {
                 if directoryLength == 1,
                    directoryOffset < storedBytes.count,
                    storedBytes[directoryOffset] == Self.pathSeparator {
+                    if nameLength == 1,
+                       Int(row.nameOffset) < storedBytes.count,
+                       storedBytes[Int(row.nameOffset)] == Self.pathSeparator {
+                        return pathEnd == 0
+                    }
                     return pathEnd == 1 && pathBytes[0] == Self.pathSeparator
                 }
 
@@ -2229,6 +2562,12 @@ final class MappedRecordStore: RecordStore {
     }
 
     func forEachResultRecord(_ body: (FileRecord) -> Void) {
+        forEachResultRecordWithRowID { _, record in
+            body(record)
+        }
+    }
+
+    func forEachResultRecordWithRowID(_ body: (Int, FileRecord) -> Void) {
         var materializedPaths = Array<String?>(repeating: nil, count: count)
         var materializedNormalizedPaths = Array<String?>(repeating: nil, count: count)
 
@@ -2261,7 +2600,7 @@ final class MappedRecordStore: RecordStore {
             materializedNormalizedPaths[rowID] = normalizedPath
 
             guard row.flags & UInt32(Self.virtualFlag) == 0 else { continue }
-            body(FileRecord(
+            body(rowID, FileRecord(
                 id: row.id,
                 path: path,
                 name: name,
@@ -2280,8 +2619,11 @@ final class MappedRecordStore: RecordStore {
     }
 
     private static func join(directory: String, name: String) -> String {
-        if directory.isEmpty || directory == "/" {
-            return directory == "/" ? "/\(name)" : name
+        if directory.isEmpty {
+            return name
+        }
+        if directory == "/" {
+            return name == "/" ? "/" : "/\(name)"
         }
         return "\(directory)/\(name)"
     }
@@ -2302,6 +2644,13 @@ final class MappedRecordStore: RecordStore {
     }
 
     func makeSubtreeRowCursor(atPath path: String) -> RecordStoreSubtreeCursor {
+        if path == "/" {
+            return RecordStoreSubtreeCursor(
+                store: self,
+                subtreePath: path,
+                currentSegment: count > 0 ? .init(0..<count) : nil
+            )
+        }
         guard let rowID = rowID(forPath: path) else {
             return RecordStoreSubtreeCursor(
                 store: self,
@@ -2316,11 +2665,66 @@ final class MappedRecordStore: RecordStore {
         )
     }
 
+    func rowIDs(inSubtreeAtPath path: String) -> [Int]? {
+        if path == "/" {
+            return Array(0..<count)
+        }
+        guard let rowID = rowID(forPath: path) else { return nil }
+        return Array(rowID..<subtreeEnd(at: rowID))
+    }
+
     func depth(at index: Int) -> Int {
         guard let depthData else {
             return path(at: index).split(separator: "/").count
         }
         return Int(depthData.readUInt16LE(at: columnOffset(for: index, stride: 2)))
+    }
+
+    private func isRootSlashRow(_ index: Int) -> Bool {
+        let offset = rowOffset(for: index)
+        guard recordsData.readInt32LE(at: offset + 8) < 0 else { return false }
+        let nameLength = Int(recordsData.readUInt32LE(at: offset + 48))
+        guard nameLength == 1 else { return false }
+        let nameOffset = Int(recordsData.readUInt64LE(at: offset + 40))
+        return nameOffset < stringsData.count && stringsData[nameOffset] == Self.pathSeparator
+    }
+
+    func pathSlashCount(at index: Int) -> Int {
+        var slashes = 0
+        var rowID = index
+        while true {
+            let parent = parentData.readInt32LE(at: columnOffset(for: rowID, stride: 4))
+            if parent >= 0 {
+                let parentIndex = Int(parent)
+                if !isRootSlashRow(parentIndex) {
+                    slashes += 1
+                    if slashes >= 30 { return 30 }
+                }
+                rowID = parentIndex
+            } else {
+                let offset = rowOffset(for: rowID)
+                let baseDirOffset = Int(recordsData.readUInt64LE(at: offset + 64))
+                let baseDirLength = Int(recordsData.readUInt32LE(at: offset + 72))
+                if baseDirLength == 0 {
+                    let nameOffset = Int(recordsData.readUInt64LE(at: offset + 40))
+                    let nameLength = Int(recordsData.readUInt32LE(at: offset + 48))
+                    if nameLength == 1, nameOffset < stringsData.count, stringsData[nameOffset] == Self.pathSeparator {
+                        slashes += 1
+                    }
+                } else if baseDirLength == 1,
+                          baseDirOffset < stringsData.count,
+                          stringsData[baseDirOffset] == Self.pathSeparator {
+                    slashes += 1
+                } else {
+                    let upper = min(baseDirOffset + baseDirLength, stringsData.count)
+                    for byteOffset in baseDirOffset..<upper where stringsData[byteOffset] == Self.pathSeparator {
+                        slashes += 1
+                    }
+                    slashes += 1
+                }
+                return min(slashes, 30)
+            }
+        }
     }
 
     func name(at index: Int) -> String {
@@ -2352,12 +2756,7 @@ final class MappedRecordStore: RecordStore {
         let row = readRow(index)
         let name = string(offset: row.nameOffset, length: row.nameLength)
         let directory = directoryPath(at: index)
-        let value: String
-        if directory.isEmpty || directory == "/" {
-            value = directory == "/" ? "/\(name)" : name
-        } else {
-            value = "\(directory)/\(name)"
-        }
+        let value = Self.join(directory: directory, name: name)
         cache.setPath(value, for: index)
         return value
     }
@@ -2407,6 +2806,14 @@ final class MappedRecordStore: RecordStore {
     }
     func normalizedName(at index: Int, contains token: String) -> Bool {
         guard !token.isEmpty else { return false }
+        let offset = rowOffset(for: index)
+        let lower = Int(recordsData.readUInt64LE(at: offset + 52))
+        let length = Int(recordsData.readUInt32LE(at: offset + 60))
+        if let matched = token.utf8.withContiguousStorageIfAvailable({ tokenBytes in
+            stringsData.containsBytes(tokenBytes, in: lower..<(lower + length))
+        }) {
+            return matched
+        }
         return normalizedName(at: index, contains: Array(token.utf8))
     }
 
@@ -2431,12 +2838,7 @@ final class MappedRecordStore: RecordStore {
             directory = string(offset: row.normalizedBaseDirectoryOffset, length: row.normalizedBaseDirectoryLength)
         }
 
-        let value: String
-        if directory.isEmpty || directory == "/" {
-            value = directory == "/" ? "/\(name)" : name
-        } else {
-            value = "\(directory)/\(name)"
-        }
+        let value = Self.join(directory: directory, name: name)
         cache.setNormalizedPath(value, for: index)
         return value
     }
@@ -2446,9 +2848,17 @@ final class MappedRecordStore: RecordStore {
             return cached
         }
 
+        if token.contains("/") {
+            let containsToken = normalizedPath(at: index).contains(token)
+            if isDirectory(at: index) || parentRowID(at: index) == nil {
+                cache[index] = containsToken
+            }
+            return containsToken
+        }
+
         let row = readRow(index)
         let containsToken: Bool
-        if string(offset: row.normalizedNameOffset, length: row.normalizedNameLength).contains(token) {
+        if normalizedName(at: index, contains: token) {
             containsToken = true
         } else if row.parent >= 0 {
             containsToken = normalizedPath(at: Int(row.parent), contains: token, cache: &cache)
@@ -2466,7 +2876,21 @@ final class MappedRecordStore: RecordStore {
     }
 
     func isHiddenInPath(at index: Int, cache: inout [Int: Bool]) -> Bool {
-        !isVisible(at: index)
+        if let cached = cache[index] {
+            return cached
+        }
+        if isResultRow(at: index) {
+            let hidden = !Self.bitsetValue(in: visibleData, at: index)
+            if isDirectory(at: index) {
+                cache[index] = hidden
+            }
+            return hidden
+        }
+        let parent = parentRowID(at: index)
+        let hidden = isHidden(at: index)
+            || (parent.map { $0 != index && isHiddenInPath(at: $0, cache: &cache) } ?? false)
+        cache[index] = hidden
+        return hidden
     }
 
     private func readRow(_ index: Int) -> Row {
@@ -2530,14 +2954,14 @@ final class MappedRecordStore: RecordStore {
         return values[index]
     }
 
-    private static func loadInterns(from url: URL) throws -> (extensions: [String], volumes: [String]) {
-        let data = try Data(contentsOf: url, options: [.mappedIfSafe])
+    private static func loadInterns(from data: Data) throws -> (extensions: [String], volumes: [String]) {
         var offset = 0
 
         func readStringTable() throws -> [String] {
             guard offset + 4 <= data.count else { throw CocoaError(.fileReadCorruptFile) }
             let count = Int(data.readUInt32LE(at: offset))
             offset += 4
+            guard count <= (data.count - offset) / 4 else { throw CocoaError(.fileReadCorruptFile) }
 
             var values: [String] = []
             values.reserveCapacity(count)
@@ -2545,7 +2969,7 @@ final class MappedRecordStore: RecordStore {
                 guard offset + 4 <= data.count else { throw CocoaError(.fileReadCorruptFile) }
                 let length = Int(data.readUInt32LE(at: offset))
                 offset += 4
-                guard offset + length <= data.count else { throw CocoaError(.fileReadCorruptFile) }
+                guard length <= data.count - offset else { throw CocoaError(.fileReadCorruptFile) }
                 values.append(String(decoding: data[offset..<offset + length], as: UTF8.self))
                 offset += length
             }
@@ -2636,12 +3060,19 @@ final class MappedRecordStore: RecordStore {
 
     private static func checksum(of url: URL) throws -> UInt64 {
         let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in data {
-            hash ^= UInt64(byte)
-            hash &*= 1_099_511_628_211
+        return checksum(of: data)
+    }
+
+    private static func checksum(of data: Data) -> UInt64 {
+        data.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            for byte in bytes {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            return hash
         }
-        return hash
     }
 
     private struct PackageRow {
@@ -2950,53 +3381,63 @@ final class MappedRecordStore: RecordStore {
         var rootIDColumn = Data()
         rootIDColumn.reserveCapacity(packageRows.count * 2)
 
-        for (index, packageRow) in packageRows.enumerated() {
-            let record = packageRow.record
+        var rowBuffer = Data()
+        rowBuffer.reserveCapacity(Self.rowSize)
+        var batchStart = 0
+        while batchStart < packageRows.count {
+            let batchEnd = min(batchStart + 4_096, packageRows.count)
             try autoreleasepool {
-                let name = try appendString(record.name)
-                let normalizedName = try appendString(record.normalizedName)
-                let parent = record.directoryPath == record.path ? -1 : (pathToRow[record.directoryPath] ?? -1)
-                let baseDirectory: (offset: UInt64, length: UInt32) = parent >= 0 ? (0, 0) : try appendString(record.directoryPath)
-                let normalizedDirectory: (offset: UInt64, length: UInt32) = parent >= 0 ? (0, 0) : try appendString(FuzzyMatcher.normalize(record.directoryPath))
+                for index in batchStart..<batchEnd {
+                    let packageRow = packageRows[index]
+                    let record = packageRow.record
+                    let name = try appendString(record.name)
+                    let normalizedName = try appendString(record.normalizedName)
+                    let parent = record.directoryPath == record.path ? -1 : (pathToRow[record.directoryPath] ?? -1)
+                    let baseDirectory: (offset: UInt64, length: UInt32) = parent >= 0 ? (0, 0) : try appendString(record.directoryPath)
+                    let normalizedDirectory: (offset: UInt64, length: UInt32) = parent >= 0 ? (0, 0) : try appendString(FuzzyMatcher.normalize(record.directoryPath))
 
-                var rowFlags: UInt32 = 0
-                if record.isDirectory { rowFlags |= 1 }
-                if record.isHidden { rowFlags |= 2 }
-                if record.createdTime != nil { rowFlags |= 4 }
-                if packageRow.isVirtual { rowFlags |= UInt32(Self.virtualFlag) }
-                let packedFlags = UInt8(truncatingIfNeeded: rowFlags)
+                    var rowFlags: UInt32 = 0
+                    if record.isDirectory { rowFlags |= 1 }
+                    if record.isHidden { rowFlags |= 2 }
+                    if record.createdTime != nil { rowFlags |= 4 }
+                    if packageRow.isVirtual { rowFlags |= UInt32(Self.virtualFlag) }
+                    let packedFlags = UInt8(truncatingIfNeeded: rowFlags)
 
-                var row = Data()
-                row.appendUInt64LE(record.id)
-                row.appendInt32LE(parent)
-                row.appendUInt32LE(rowFlags)
-                row.appendUInt64LE(record.sizeBytes)
-                row.appendUInt64LE(record.modifiedTime.bitPattern)
-                row.appendUInt64LE((record.createdTime ?? 0).bitPattern)
-                row.appendUInt64LE(name.offset)
-                row.appendUInt32LE(name.length)
-                row.appendUInt64LE(normalizedName.offset)
-                row.appendUInt32LE(normalizedName.length)
-                row.appendUInt64LE(baseDirectory.0)
-                row.appendUInt32LE(baseDirectory.1)
-                row.appendUInt64LE(normalizedDirectory.0)
-                row.appendUInt32LE(normalizedDirectory.1)
-                row.appendUInt32LE(extensionIDs[record.fileExtension] ?? 0)
-                row.appendUInt32LE(volumeIDs[record.volumeName] ?? 0)
-                row.appendUInt64LE(0)
+                    rowBuffer.removeAll(keepingCapacity: true)
+                    rowBuffer.appendUInt64LE(record.id)
+                    rowBuffer.appendInt32LE(parent)
+                    rowBuffer.appendUInt32LE(rowFlags)
+                    rowBuffer.appendUInt64LE(record.sizeBytes)
+                    rowBuffer.appendUInt64LE(record.modifiedTime.bitPattern)
+                    rowBuffer.appendUInt64LE((record.createdTime ?? 0).bitPattern)
+                    rowBuffer.appendUInt64LE(name.offset)
+                    rowBuffer.appendUInt32LE(name.length)
+                    rowBuffer.appendUInt64LE(normalizedName.offset)
+                    rowBuffer.appendUInt32LE(normalizedName.length)
+                    rowBuffer.appendUInt64LE(baseDirectory.0)
+                    rowBuffer.appendUInt32LE(baseDirectory.1)
+                    rowBuffer.appendUInt64LE(normalizedDirectory.0)
+                    rowBuffer.appendUInt32LE(normalizedDirectory.1)
+                    rowBuffer.appendUInt32LE(extensionIDs[record.fileExtension] ?? 0)
+                    rowBuffer.appendUInt32LE(volumeIDs[record.volumeName] ?? 0)
+                    rowBuffer.appendUInt64LE(0)
 
-                precondition(row.count == Self.rowSize)
-                try recordsWriter.write(contentsOf: row)
-                lookupEntries.append((FileRecord.stableID(for: record.path), Int32(index)))
-                parentColumn.appendInt32LE(parent)
-                flagColumn.append(packedFlags)
-                rootIDColumn.appendUInt16LE(rootAttribution.rootIDs[index])
-                parents.append(parent)
-                flagBytes.append(packedFlags)
-                if parent >= 0 {
-                    depths[index] = UInt16(min(Int(depths[Int(parent)]) + 1, Int(UInt16.max)))
+                    precondition(rowBuffer.count == Self.rowSize)
+                    try recordsWriter.write(contentsOf: rowBuffer)
+                    lookupEntries.append((FileRecord.stableID(for: record.path), Int32(index)))
+                    parentColumn.appendInt32LE(parent)
+                    flagColumn.append(packedFlags)
+                    rootIDColumn.appendUInt16LE(rootAttribution.rootIDs[index])
+                    parents.append(parent)
+                    flagBytes.append(packedFlags)
+                    if parent >= 0 {
+                        depths[index] = UInt16(min(Int(depths[Int(parent)]) + 1, Int(UInt16.max)))
+                    } else {
+                        depths[index] = UInt16(min(record.path.split(separator: "/").count, Int(UInt16.max)))
+                    }
                 }
             }
+            batchStart = batchEnd
         }
 
         try parentColumn.write(to: parentURL, options: .atomic)
@@ -3023,12 +3464,14 @@ final class MappedRecordStore: RecordStore {
         lookupHeader.appendUInt64LE(UInt64(lookupEntries.count))
         try lookupWriter.write(contentsOf: lookupHeader)
 
+        var lookupEntryBuffer = Data()
+        lookupEntryBuffer.reserveCapacity(Self.pathLookupEntrySize)
         for entry in lookupEntries {
-            var data = Data()
-            data.appendUInt64LE(entry.hash)
-            data.appendInt32LE(entry.rowID)
-            data.appendUInt32LE(0)
-            try lookupWriter.write(contentsOf: data)
+            lookupEntryBuffer.removeAll(keepingCapacity: true)
+            lookupEntryBuffer.appendUInt64LE(entry.hash)
+            lookupEntryBuffer.appendInt32LE(entry.rowID)
+            lookupEntryBuffer.appendUInt32LE(0)
+            try lookupWriter.write(contentsOf: lookupEntryBuffer)
         }
 
         try stringsWriter.flush()
@@ -3081,12 +3524,27 @@ final class MappedRecordStore: RecordStore {
 
     private static func countVisibleRows(in data: Data, rowCount: Int) -> Int {
         guard rowCount > 0 else { return 0 }
-
-        var count = 0
-        for rowID in 0..<rowCount where bitsetValue(in: data, at: rowID) {
-            count += 1
+        let fullByteCount = rowCount / 8
+        let trailingBits = rowCount % 8
+        return data.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            var count = 0
+            var offset = 0
+            while offset + 8 <= fullByteCount {
+                let word = rawBuffer.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                count += word.nonzeroBitCount
+                offset += 8
+            }
+            while offset < fullByteCount {
+                count += bytes[offset].nonzeroBitCount
+                offset += 1
+            }
+            if trailingBits > 0, fullByteCount < bytes.count {
+                let mask = UInt8((1 << trailingBits) - 1)
+                count += (bytes[fullByteCount] & mask).nonzeroBitCount
+            }
+            return count
         }
-        return count
     }
 
     private static func countResultRows(flagsData: Data, rowCount: Int) -> Int {
@@ -3268,35 +3726,50 @@ final class MappedIntPostingIndex: @unchecked Sendable {
         outputURL: URL,
         removesFileOnDeinit: Bool
     ) throws -> MappedIntPostingIndex {
-        var data = Data()
         let sortedEntries = index.sorted { $0.key < $1.key }
         let postingCount = sortedEntries.reduce(0) { $0 + $1.value.count }
 
-        data.reserveCapacity(Self.headerSize + sortedEntries.count * Self.entrySize + postingCount * 4)
-        data.appendUInt64LE(Self.magic)
-        data.appendUInt64LE(UInt64(sortedEntries.count))
-        data.appendUInt64LE(UInt64(postingCount))
-        data.appendUInt64LE(0)
-
-        var postingOffset = 0
-        for (key, values) in sortedEntries {
-            data.appendInt32LE(Int32(key))
-            data.appendUInt32LE(UInt32(postingOffset))
-            data.appendUInt32LE(UInt32(values.count))
-            data.appendUInt32LE(0)
-            postingOffset += values.count
-        }
-
-        for (_, values) in sortedEntries {
-            for value in values {
-                data.appendInt32LE(value)
-            }
-        }
-
         do {
-            // The path is unique and unpublished, so an atomic shadow copy only
-            // doubles peak I/O for large posting indexes without adding crash safety.
-            try data.write(to: outputURL)
+            guard FileManager.default.createFile(atPath: outputURL.path, contents: nil) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            let handle = try FileHandle(forWritingTo: outputURL)
+            let writer = BufferedFileWriter(handle: handle)
+            defer { try? handle.close() }
+
+            var buffer = Data()
+            buffer.reserveCapacity(4_096)
+            buffer.appendUInt64LE(Self.magic)
+            buffer.appendUInt64LE(UInt64(sortedEntries.count))
+            buffer.appendUInt64LE(UInt64(postingCount))
+            buffer.appendUInt64LE(0)
+            try writer.write(contentsOf: buffer)
+
+            var postingOffset = 0
+            for (key, values) in sortedEntries {
+                buffer.removeAll(keepingCapacity: true)
+                buffer.appendInt32LE(Int32(key))
+                buffer.appendUInt32LE(UInt32(postingOffset))
+                buffer.appendUInt32LE(UInt32(values.count))
+                buffer.appendUInt32LE(0)
+                try writer.write(contentsOf: buffer)
+                postingOffset += values.count
+            }
+
+            for (_, values) in sortedEntries {
+                var offset = 0
+                while offset < values.count {
+                    let chunkEnd = min(offset + 1_024, values.count)
+                    buffer.removeAll(keepingCapacity: true)
+                    for value in values[offset..<chunkEnd] {
+                        buffer.appendInt32LE(value)
+                    }
+                    try writer.write(contentsOf: buffer)
+                    offset = chunkEnd
+                }
+            }
+            try writer.flush()
+
             let mapped = try Data(contentsOf: outputURL, options: [.mappedIfSafe])
             return try MappedIntPostingIndex(
                 data: mapped,
@@ -3400,11 +3873,15 @@ enum CompactSearchStructureFiles {
             return nil
         }
 
+        let (payloadBytes, mulOverflow) = expectedCount.multipliedReportingOverflow(by: 4)
+        let (expectedFileSize, addOverflow) = modifiedOrderHeaderSize.addingReportingOverflow(payloadBytes)
         guard
+            !mulOverflow,
+            !addOverflow,
             let attributes = try? fileManager.attributesOfItem(atPath: url.path),
             ((attributes[.size] as? NSNumber)?.intValue ?? 0) > 0,
             let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
-            data.count == modifiedOrderHeaderSize + expectedCount * 4,
+            data.count == expectedFileSize,
             data.readUInt64LE(at: 0) == modifiedOrderMagic,
             data.readUInt32LE(at: 8) == modifiedOrderVersion,
             Int(exactly: data.readUInt64LE(at: 16)) == expectedCount
@@ -3412,20 +3889,26 @@ enum CompactSearchStructureFiles {
             return nil
         }
 
-        var seen = Set<Int>()
-        seen.reserveCapacity(expectedCount)
+        var seen = PackedRowBitSet(bitCount: rowIDUpperBound)
         var order: [Int] = []
         order.reserveCapacity(expectedCount)
 
-        for index in 0..<expectedCount {
-            let rowID = Int(data.readInt32LE(at: modifiedOrderHeaderSize + index * 4))
-            guard rowID >= 0, rowID < rowIDUpperBound, seen.insert(rowID).inserted else {
-                return nil
+        let valid = data.withUnsafeBytes { rawBuffer -> Bool in
+            for index in 0..<expectedCount {
+                let rowID = Int(Int32(littleEndian: rawBuffer.loadUnaligned(
+                    fromByteOffset: modifiedOrderHeaderSize + index * 4,
+                    as: Int32.self
+                )))
+                guard rowID >= 0, rowID < rowIDUpperBound, !seen.contains(rowID) else {
+                    return false
+                }
+                seen.insert(rowID)
+                order.append(rowID)
             }
-            order.append(rowID)
+            return true
         }
 
-        return order
+        return valid ? order : nil
     }
 
     static func writeModifiedOrder(_ order: [Int], to url: URL) throws {
@@ -3541,19 +4024,13 @@ private extension NSLock {
 
 private extension Data {
     mutating func appendUInt16LE(_ value: UInt16) {
-        append(contentsOf: [
-            UInt8(value & 0xff),
-            UInt8((value >> 8) & 0xff)
-        ])
+        var little = value.littleEndian
+        Swift.withUnsafeBytes(of: &little) { append(contentsOf: $0) }
     }
 
     mutating func appendUInt32LE(_ value: UInt32) {
-        append(contentsOf: [
-            UInt8(value & 0xff),
-            UInt8((value >> 8) & 0xff),
-            UInt8((value >> 16) & 0xff),
-            UInt8((value >> 24) & 0xff)
-        ])
+        var little = value.littleEndian
+        Swift.withUnsafeBytes(of: &little) { append(contentsOf: $0) }
     }
 
     mutating func appendInt32LE(_ value: Int32) {
@@ -3561,16 +4038,8 @@ private extension Data {
     }
 
     mutating func appendUInt64LE(_ value: UInt64) {
-        append(contentsOf: [
-            UInt8(value & 0xff),
-            UInt8((value >> 8) & 0xff),
-            UInt8((value >> 16) & 0xff),
-            UInt8((value >> 24) & 0xff),
-            UInt8((value >> 32) & 0xff),
-            UInt8((value >> 40) & 0xff),
-            UInt8((value >> 48) & 0xff),
-            UInt8((value >> 56) & 0xff)
-        ])
+        var little = value.littleEndian
+        Swift.withUnsafeBytes(of: &little) { append(contentsOf: $0) }
     }
 
     func readUInt32LE(at offset: Int) -> UInt32 {
@@ -3600,26 +4069,28 @@ private extension Data {
     }
 
     func containsBytes(_ needle: [UInt8], in range: Range<Int>) -> Bool {
-        guard !needle.isEmpty else { return true }
-        guard range.lowerBound >= 0, range.upperBound <= count, needle.count <= range.count else {
+        needle.withUnsafeBufferPointer { needleBuffer in
+            containsBytes(needleBuffer, in: range)
+        }
+    }
+
+    func containsBytes(_ needleBuffer: UnsafeBufferPointer<UInt8>, in range: Range<Int>) -> Bool {
+        guard !needleBuffer.isEmpty else { return true }
+        guard range.lowerBound >= 0, range.upperBound <= count, needleBuffer.count <= range.count else {
             return false
         }
 
         return withUnsafeBytes { rawBuffer in
-            guard let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+            guard let baseAddress = rawBuffer.bindMemory(to: UInt8.self).baseAddress,
+                  let needleAddress = needleBuffer.baseAddress else {
                 return false
             }
-            return needle.withUnsafeBufferPointer { needleBuffer in
-                guard let needleAddress = needleBuffer.baseAddress else {
-                    return false
-                }
-                return Self.containsBytes(
-                    haystack: baseAddress.advanced(by: range.lowerBound),
-                    haystackCount: range.count,
-                    needle: needleAddress,
-                    needleCount: needle.count
-                )
-            }
+            return Self.containsBytes(
+                haystack: baseAddress.advanced(by: range.lowerBound),
+                haystackCount: range.count,
+                needle: needleAddress,
+                needleCount: needleBuffer.count
+            )
         }
     }
 
@@ -3637,15 +4108,16 @@ private extension Data {
         var offset = 0
 
         while offset + 16 <= haystackCount {
-            let chunk = SIMD16<UInt8>(UnsafeBufferPointer(start: haystack.advanced(by: offset), count: 16))
+            let chunk = UnsafeRawPointer(haystack.advanced(by: offset))
+                .loadUnaligned(as: SIMD16<UInt8>.self)
             let matches = chunk .== firstVector
-            for lane in 0..<16 {
-                let candidate = offset + lane
-                if candidate > lastStart {
-                    break
-                }
-                if matches[lane], bytesMatch(haystack.advanced(by: candidate), needle, count: needleCount) {
-                    return true
+            if any(matches) {
+                let limit = Swift.min(16, lastStart - offset + 1)
+                for lane in 0..<limit where matches[lane] {
+                    if needleCount == 1
+                        || memcmp(haystack.advanced(by: offset + lane + 1), needle.advanced(by: 1), needleCount - 1) == 0 {
+                        return true
+                    }
                 }
             }
             offset += 16
@@ -3653,17 +4125,11 @@ private extension Data {
 
         guard offset <= lastStart else { return false }
         for candidate in offset...lastStart where haystack[candidate] == first {
-            if bytesMatch(haystack.advanced(by: candidate), needle, count: needleCount) {
+            if needleCount == 1
+                || memcmp(haystack.advanced(by: candidate + 1), needle.advanced(by: 1), needleCount - 1) == 0 {
                 return true
             }
         }
         return false
-    }
-
-    private static func bytesMatch(_ lhs: UnsafePointer<UInt8>, _ rhs: UnsafePointer<UInt8>, count: Int) -> Bool {
-        for index in 0..<count where lhs[index] != rhs[index] {
-            return false
-        }
-        return true
     }
 }

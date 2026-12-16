@@ -48,8 +48,11 @@ struct FileSystemEvent: Sendable {
     }
 
     var requiresRecursiveRescan: Bool {
-        flags & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs) != 0
-            || historyIsUnsafe
+        flags & FSEventStreamEventFlags(
+            kFSEventStreamEventFlagMustScanSubDirs
+                | kFSEventStreamEventFlagMount
+                | kFSEventStreamEventFlagUnmount
+        ) != 0 || historyIsUnsafe
     }
 
     var itemIsDirectory: Bool {
@@ -96,9 +99,22 @@ enum ApplicationSearchEventFilter {
             if event.historyIsUnsafe {
                 return true
             }
-            return rootPaths.contains { root in
-                event.path == root || event.path.hasPrefix(root + "/")
+            guard let matchedRoot = rootPaths.first(where: { root in
+                root == "/" || event.path == root || event.path.hasPrefix(root + "/")
+            }) else {
+                return false
             }
+            if event.path == matchedRoot || event.requiresRecursiveRescan {
+                return true
+            }
+            let lowerPath = event.path.lowercased()
+            if lowerPath.hasSuffix("/.ds_store") {
+                return false
+            }
+            if lowerPath.contains(".app/contents/") {
+                return lowerPath.hasSuffix(".app/contents/info.plist")
+            }
+            return true
         }
     }
 }
@@ -196,6 +212,7 @@ enum FSEventIndexFilter {
 
     struct Context: Sendable {
         let rootPaths: [String]
+        let rootMatcher: FSEventRootMatcher
         let exclusionPatterns: [String]
         let activePatterns: Set<String>
         let usesKnownExclusionFastPath: Bool
@@ -207,6 +224,7 @@ enum FSEventIndexFilter {
             eventsArePreCoalesced: Bool = false
         ) {
             self.rootPaths = rootPaths
+            rootMatcher = FSEventRootMatcher(rootPaths: rootPaths)
             self.exclusionPatterns = exclusionPatterns
             self.eventsArePreCoalesced = eventsArePreCoalesced
             activePatterns = Set(exclusionPatterns)
@@ -257,8 +275,14 @@ enum FSEventIndexFilter {
             }
             if context.usesKnownExclusionFastPath {
                 instrumentation.defaultFastPathDecisionCount += 1
+                let matchPath: String
+                if let matchedRoot = context.rootMatcher.matchingRoot(for: event.path) {
+                    matchPath = Self.relativeEventPath(event.path, within: matchedRoot)
+                } else {
+                    matchPath = event.path
+                }
                 if isKnownExcludedEventPath(
-                    event.path,
+                    matchPath,
                     activePatterns: context.activePatterns,
                     isDirectory: event.itemIsDirectory
                 ) {
@@ -304,6 +328,18 @@ enum FSEventIndexFilter {
         }
 
         return coalescedEvents
+    }
+
+    static func relativeEventPath(_ path: String, within rootPath: String) -> String {
+        guard rootPath != "/" else { return path }
+        if path == rootPath {
+            return "/"
+        }
+        let prefix = rootPath + "/"
+        if path.hasPrefix(prefix) {
+            return "/" + String(path.dropFirst(prefix.count))
+        }
+        return path
     }
 
     static func isKnownExcludedEventPath(
@@ -876,10 +912,12 @@ enum FSEventReconciliationScopeRouter {
         }
 
         if !directoryPaths.isEmpty && !updatePaths.isEmpty {
+            var directoryScopeIndex = FSEventPathScopeIndex()
+            for directoryPath in directoryPaths {
+                directoryScopeIndex.insert(directoryPath)
+            }
             updatePaths.removeAll { updatePath in
-                directoryPaths.contains { directoryPath in
-                    updatePath == directoryPath || updatePath.hasPrefix(directoryPath + "/")
-                }
+                directoryScopeIndex.containsScope(covering: updatePath)
             }
         }
 
@@ -945,6 +983,21 @@ final class FileSystemWatcher {
             }
         }
 
+        func drainPendingEventsAndInvalidate() -> [FileSystemEvent] {
+            lock.withLock {
+                isActive = false
+                isDeliveryScheduled = false
+                let drained = pendingEventsByPath.values.sorted { lhs, rhs in
+                    if lhs.eventID != rhs.eventID {
+                        return lhs.eventID < rhs.eventID
+                    }
+                    return lhs.path < rhs.path
+                }
+                pendingEventsByPath.removeAll(keepingCapacity: false)
+                return drained
+            }
+        }
+
         func invalidate() {
             lock.withLock {
                 isActive = false
@@ -957,9 +1010,26 @@ final class FileSystemWatcher {
         private func flush() {
             let delivery = lock.withLock { () -> (events: [FileSystemEvent], hasMore: Bool) in
                 guard isActive else { return ([], false) }
-                let events = pendingEventsByPath.prefix(Self.maximumEventsPerDelivery).map(\.value)
-                for event in events {
-                    pendingEventsByPath.removeValue(forKey: event.path)
+                let events: [FileSystemEvent]
+                if pendingEventsByPath.count <= Self.maximumEventsPerDelivery {
+                    events = pendingEventsByPath.values.sorted { lhs, rhs in
+                        if lhs.eventID != rhs.eventID {
+                            return lhs.eventID < rhs.eventID
+                        }
+                        return lhs.path < rhs.path
+                    }
+                    pendingEventsByPath.removeAll(keepingCapacity: true)
+                } else {
+                    let ordered = pendingEventsByPath.values.sorted { lhs, rhs in
+                        if lhs.eventID != rhs.eventID {
+                            return lhs.eventID < rhs.eventID
+                        }
+                        return lhs.path < rhs.path
+                    }
+                    events = Array(ordered.prefix(Self.maximumEventsPerDelivery))
+                    for event in events {
+                        pendingEventsByPath.removeValue(forKey: event.path)
+                    }
                 }
                 let hasMore = !pendingEventsByPath.isEmpty
                 if !hasMore {
@@ -975,6 +1045,17 @@ final class FileSystemWatcher {
                 self?.flush()
             }
         }
+    }
+
+    private static let retainContext: CFAllocatorRetainCallBack = { info in
+        guard let info else { return nil }
+        _ = Unmanaged<AnyObject>.fromOpaque(info).retain()
+        return info
+    }
+
+    private static let releaseContext: CFAllocatorReleaseCallBack = { info in
+        guard let info else { return }
+        Unmanaged<AnyObject>.fromOpaque(info).release()
     }
 
     private let stateQueue = DispatchQueue(label: "att.fsevents.state", qos: .utility)
@@ -1006,14 +1087,25 @@ final class FileSystemWatcher {
                 return
             }
 
-            stopWithoutLock()
+            let isSameRootReconfiguration = stream != nil
+                && paths == rootPaths
+                && requestedSinceWhen == FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+            var effectiveSinceWhen = requestedSinceWhen
+            if isSameRootReconfiguration, let existingStream = stream {
+                let latestDeliveredEventID = FSEventStreamGetLatestEventId(existingStream)
+                if latestDeliveredEventID != FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                   latestDeliveredEventID > 0 {
+                    effectiveSinceWhen = latestDeliveredEventID
+                }
+            }
+            let preservedEvents = stopWithoutLock(preservePendingEvents: isSameRootReconfiguration)
 
             let sink = EventSink(eventHandler: eventHandler)
             var context = FSEventStreamContext(
                 version: 0,
                 info: Unmanaged.passUnretained(sink).toOpaque(),
-                retain: nil,
-                release: nil,
+                retain: Self.retainContext,
+                release: Self.releaseContext,
                 copyDescription: nil
             )
 
@@ -1034,7 +1126,7 @@ final class FileSystemWatcher {
                 callback,
                 &context,
                 paths as CFArray,
-                requestedSinceWhen,
+                effectiveSinceWhen,
                 configuration.latency,
                 configuration.flags
             )
@@ -1045,9 +1137,12 @@ final class FileSystemWatcher {
             rootPaths = paths
             streamConfiguration = configuration
             streamSinceWhen = requestedSinceWhen
+            if !preservedEvents.isEmpty {
+                sink.deliver(preservedEvents)
+            }
             FSEventStreamSetDispatchQueue(createdStream, callbackQueue)
             guard FSEventStreamStart(createdStream) else {
-                stopWithoutLock()
+                _ = stopWithoutLock(preservePendingEvents: false)
                 return
             }
         }
@@ -1055,7 +1150,7 @@ final class FileSystemWatcher {
 
     func stop() {
         stateQueue.sync {
-            stopWithoutLock()
+            _ = stopWithoutLock(preservePendingEvents: false)
         }
     }
 
@@ -1063,18 +1158,26 @@ final class FileSystemWatcher {
         stateQueue.sync { streamSinceWhen }
     }
 
-    private func stopWithoutLock() {
-        guard let stream else { return }
-        eventSink?.invalidate()
+    @discardableResult
+    private func stopWithoutLock(preservePendingEvents: Bool) -> [FileSystemEvent] {
+        guard let stream else { return [] }
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         callbackQueue.sync {}
+        let preservedEvents: [FileSystemEvent]
+        if preservePendingEvents {
+            preservedEvents = eventSink?.drainPendingEventsAndInvalidate() ?? []
+        } else {
+            eventSink?.invalidate()
+            preservedEvents = []
+        }
         FSEventStreamRelease(stream)
         self.stream = nil
         eventSink = nil
         rootPaths = []
         streamConfiguration = nil
         streamSinceWhen = nil
+        return preservedEvents
     }
 }
 
@@ -1242,6 +1345,13 @@ private final class FSEventHistoryReplayCollector: @unchecked Sendable {
                 }
             }
 
+            if requiresGlobalFallback {
+                if event.invalidatesEntireStream {
+                    invalidatedEntireStream = true
+                }
+                continue
+            }
+
             if event.invalidatesEntireStream {
                 invalidatedEntireStream = true
                 fallbackRootPaths.formUnion(rootPaths)
@@ -1268,7 +1378,7 @@ private final class FSEventHistoryReplayCollector: @unchecked Sendable {
             let decision: FileExclusionRules.Decision
             if usesKnownExclusionFastPath {
                 if FSEventIndexFilter.isKnownExcludedEventPath(
-                    event.path,
+                    FSEventIndexFilter.relativeEventPath(event.path, within: rootPath),
                     activePatterns: activeExclusionPatterns,
                     isDirectory: isDirectory
                 ) {
@@ -1285,10 +1395,6 @@ private final class FSEventHistoryReplayCollector: @unchecked Sendable {
             }
 
             reconciliationPaths.insert(reconciliationScope(for: event, rootPath: rootPath, decision: decision))
-
-            if requiresGlobalFallback {
-                continue
-            }
 
             guard reconciliationPaths.count < Self.maximumHistoricalReconciliationPaths else {
                 let collapsedParentScopes = Set(reconciliationPaths.map {
@@ -1403,6 +1509,9 @@ private final class FSEventHistoryReplayCollector: @unchecked Sendable {
 
     private func parentScope(for path: String, rootPath: String) -> String {
         let parent = URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL.path
+        if rootPath == "/" {
+            return parent.isEmpty ? "/" : parent
+        }
         guard parent != "/", parent == rootPath || parent.hasPrefix(rootPath + "/") else {
             return rootPath
         }
@@ -1415,6 +1524,17 @@ private final class FSEventHistoryReplayCollector: @unchecked Sendable {
 }
 
 private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable, @unchecked Sendable {
+    private static let retainContext: CFAllocatorRetainCallBack = { info in
+        guard let info else { return nil }
+        _ = Unmanaged<AnyObject>.fromOpaque(info).retain()
+        return info
+    }
+
+    private static let releaseContext: CFAllocatorReleaseCallBack = { info in
+        guard let info else { return }
+        Unmanaged<AnyObject>.fromOpaque(info).release()
+    }
+
     private let queue = DispatchQueue(label: "att.fsevents.history", qos: .utility)
     private let roots: [URL]
     private let sinceEventID: FSEventStreamEventId
@@ -1423,6 +1543,7 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
     private let completion: @Sendable (FSEventHistoryReplayCompletion) -> Void
     private let lock = NSLock()
     private var stream: FSEventStreamRef?
+    private var timeoutWorkItem: DispatchWorkItem?
     private var didFinish = false
 
     init(
@@ -1450,8 +1571,8 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
         var context = FSEventStreamContext(
             version: 0,
             info: Unmanaged.passUnretained(self).toOpaque(),
-            retain: nil,
-            release: nil,
+            retain: Self.retainContext,
+            release: Self.releaseContext,
             copyDescription: nil
         )
 
@@ -1483,8 +1604,13 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
             return false
         }
 
+        let timeoutWorkItem = DispatchWorkItem { [weak self] in
+            self?.finish(.timedOut)
+        }
+
         lock.lock()
         self.stream = stream
+        self.timeoutWorkItem = timeoutWorkItem
         lock.unlock()
 
         FSEventStreamSetDispatchQueue(stream, queue)
@@ -1493,9 +1619,7 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
             return false
         }
 
-        queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
-            self?.finish(.timedOut)
-        }
+        queue.asyncAfter(deadline: .now() + timeout, execute: timeoutWorkItem)
 
         return true
     }
@@ -1506,6 +1630,8 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
 
     private func handle(_ events: [FileSystemEvent]) {
         guard !events.isEmpty else { return }
+        let isFinished = lock.withLock { didFinish }
+        guard !isFinished else { return }
         eventHandler(events)
         if events.contains(where: \.historyReplayCompleted) {
             finish(.completed)
@@ -1514,6 +1640,7 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
 
     private func finish(_ result: FSEventHistoryReplayCompletion, notifiesCompletion: Bool = true) {
         let streamToClose: FSEventStreamRef?
+        let timeoutToCancel: DispatchWorkItem?
         lock.lock()
         if didFinish {
             lock.unlock()
@@ -1522,8 +1649,11 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
         didFinish = true
         streamToClose = stream
         stream = nil
+        timeoutToCancel = timeoutWorkItem
+        timeoutWorkItem = nil
         lock.unlock()
 
+        timeoutToCancel?.cancel()
         if let streamToClose {
             FSEventStreamStop(streamToClose)
             FSEventStreamInvalidate(streamToClose)
@@ -1544,6 +1674,7 @@ final class FSEventCursorStore: @unchecked Sendable {
     private let deferredUpdateInterval: TimeInterval
     private let saveQueue = DispatchQueue(label: "att.fsevents.cursor-save", qos: .utility)
     private let lock = NSLock()
+    private var cachedCursors: [String: UInt64]?
     private var pendingUpdates: [String: UInt64] = [:]
     private var pendingSave: DispatchWorkItem?
 
@@ -1652,9 +1783,8 @@ final class FSEventCursorStore: @unchecked Sendable {
     func invalidate(roots: [String]) {
         guard !roots.isEmpty else { return }
 
+        var rescheduledWorkItem: DispatchWorkItem?
         lock.lock()
-        defer { lock.unlock() }
-
         pendingSave?.cancel()
         pendingSave = nil
         var cursors = load()
@@ -1664,6 +1794,18 @@ final class FSEventCursorStore: @unchecked Sendable {
             pendingUpdates.removeValue(forKey: key)
         }
         save(cursors)
+        if !pendingUpdates.isEmpty {
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.flushPendingUpdates()
+            }
+            pendingSave = workItem
+            rescheduledWorkItem = workItem
+        }
+        lock.unlock()
+
+        if let rescheduledWorkItem {
+            saveQueue.asyncAfter(deadline: .now() + deferredUpdateInterval, execute: rescheduledWorkItem)
+        }
     }
 
     private func merge(_ updates: [String: UInt64], into cursors: inout [String: UInt64]) {
@@ -1673,16 +1815,22 @@ final class FSEventCursorStore: @unchecked Sendable {
     }
 
     private func load() -> [String: UInt64] {
-        guard
-            let data = try? Data(contentsOf: url),
-            let cursors = try? JSONDecoder().decode([String: UInt64].self, from: data)
-        else {
-            return [:]
+        if let cachedCursors {
+            return cachedCursors
         }
-        return cursors
+        let loaded: [String: UInt64]
+        if let data = try? Data(contentsOf: url),
+           let cursors = try? JSONDecoder().decode([String: UInt64].self, from: data) {
+            loaded = cursors
+        } else {
+            loaded = [:]
+        }
+        cachedCursors = loaded
+        return loaded
     }
 
     private func save(_ cursors: [String: UInt64]) {
+        cachedCursors = cursors
         do {
             try fileManager.createDirectory(
                 at: url.deletingLastPathComponent(),

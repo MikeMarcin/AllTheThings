@@ -1,6 +1,8 @@
 import Foundation
 
 final class FileExclusionQuery {
+    private static let maximumAncestorCacheEntries = 8_192
+
     private let roots: [String]
     private let rules: [Rule]
     private let ancestorPropagatingRules: [(index: Int, rule: Rule)]
@@ -64,7 +66,10 @@ final class FileExclusionQuery {
         instrumentation.compiledExclusionDecisionCount += 1
 
         let relativePaths = relativePathContexts(for: path, instrumentation: &instrumentation)
-        let literalCandidateGeneration = markLiteralRuleCandidates(in: relativePaths)
+        let hasNonASCIIComponent = relativePaths.contains { !$0.allComponentsASCII }
+        let literalCandidateGeneration = hasNonASCIIComponent
+            ? 0
+            : markLiteralRuleCandidates(in: relativePaths)
         var excluded = false
         var finalMatchingRuleIndex: Int?
         var finalMatchingRule: Rule?
@@ -75,7 +80,8 @@ final class FileExclusionQuery {
         )
 
         for (index, rule) in rules.enumerated() {
-            if rule.indexedLiteralComponent != nil,
+            if !hasNonASCIIComponent,
+               rule.indexedLiteralComponent != nil,
                literalRuleCandidateGenerations[index] != literalCandidateGeneration {
                 instrumentation.literalRuleFastRejectCount += 1
                 continue
@@ -183,6 +189,9 @@ final class FileExclusionQuery {
             }
         }
 
+        if ancestorRuleIndexCache.count >= Self.maximumAncestorCacheEntries {
+            ancestorRuleIndexCache.removeAll(keepingCapacity: true)
+        }
         ancestorRuleIndexCache[cacheKey] = indexes
         return indexes
     }
@@ -191,18 +200,21 @@ final class FileExclusionQuery {
         for path: String,
         instrumentation: inout Instrumentation
     ) -> [RelativePathContext] {
+        let normalizedPath = Self.normalizedRootPath(path)
         var relativePaths: [String] = []
 
         for root in roots {
-            if path == root {
+            if normalizedPath == root {
                 relativePaths.append("")
-            } else if path.hasPrefix(root + "/") {
-                relativePaths.append(String(path.dropFirst(root.count + 1)))
+            } else if root == "/", normalizedPath.hasPrefix("/") {
+                relativePaths.append(String(normalizedPath.dropFirst()))
+            } else if normalizedPath.hasPrefix(root + "/") {
+                relativePaths.append(String(normalizedPath.dropFirst(root.count + 1)))
             }
         }
 
         if relativePaths.isEmpty {
-            relativePaths.append(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+            relativePaths.append(normalizedPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
         }
 
         return relativePaths.map {
@@ -248,6 +260,7 @@ private final class RelativePathContext {
     let components: [String]
     let lowercasedComponents: [String]
     let componentASCII: [Bool]
+    let allComponentsASCII: Bool
     let prefixes: [String]
 
     private var rangeStrings: [RangeKey: String] = [:]
@@ -261,7 +274,9 @@ private final class RelativePathContext {
         instrumentation.componentSplitCount += 1
         components = value.split(separator: "/").map(String.init)
         lowercasedComponents = components.map { $0.lowercased() }
-        componentASCII = components.map { $0.unicodeScalars.allSatisfy(\.isASCII) }
+        let asciiFlags = components.map { $0.unicodeScalars.allSatisfy(\.isASCII) }
+        componentASCII = asciiFlags
+        allComponentsASCII = asciiFlags.allSatisfy { $0 }
 
         var prefixes: [String] = []
         var prefix = ""
@@ -305,8 +320,7 @@ private final class RelativePathContext {
     }
 
     func prefixString(componentCount: Int) -> String {
-        guard componentCount > 0 else { return "" }
-        guard componentCount < prefixes.count else { return value }
+        guard componentCount > 0, componentCount <= prefixes.count else { return "" }
         return prefixes[componentCount - 1]
     }
 
@@ -333,10 +347,12 @@ private final class RelativePathContext {
 private final class Rule {
     let isNegated: Bool
     let isTraversalOnlyDirectoryReinclude: Bool
+    private let isDirectoryOnlyWildcard: Bool
     private let isDirectoryPattern: Bool
     private let isAnchored: Bool
     private let containsSlash: Bool
     private let literalPrefix: String
+    private let hasPartialComponentLiteralPrefix: Bool
     private let matcher: Matcher
     let indexedLiteralComponent: String?
 
@@ -388,15 +404,28 @@ private final class Rule {
 
         isAnchored = anchored
         containsSlash = pattern.contains("/")
-        isTraversalOnlyDirectoryReinclude = isNegated
-            && ((isDirectoryPattern && !containsSlash && pattern == "*") || pattern.hasSuffix("/**"))
-        literalPrefix = Self.literalPrefix(for: pattern)
+        isDirectoryOnlyWildcard = isNegated && isDirectoryPattern && !containsSlash && pattern == "*"
+        isTraversalOnlyDirectoryReinclude = isDirectoryOnlyWildcard
+            || (isNegated && pattern.hasSuffix("/**"))
+        let prefix = Self.literalPrefix(for: pattern)
+        literalPrefix = prefix
+        hasPartialComponentLiteralPrefix = !prefix.isEmpty
+            && !prefix.hasSuffix("/")
+            && prefix.count < pattern.count
 
         let compiledMatcher: Matcher
-        if Self.isLiteral(pattern) {
+        let patternIsASCII = pattern.unicodeScalars.allSatisfy(\.isASCII)
+        if Self.isLiteral(pattern), patternIsASCII {
+            guard let fallbackRegex = try? NSRegularExpression(
+                pattern: Self.regexPattern(for: pattern),
+                options: [.caseInsensitive]
+            ) else {
+                return nil
+            }
             compiledMatcher = .literal(
                 lowercasedValue: pattern.lowercased(),
-                lowercasedComponents: pattern.split(separator: "/").map { String($0).lowercased() }
+                lowercasedComponents: pattern.split(separator: "/").map { String($0).lowercased() },
+                nonASCIIFallback: fallbackRegex
             )
         } else if let glob = NativeGlobMatcher(pattern: pattern) {
             guard let fallbackRegex = try? NSRegularExpression(
@@ -417,7 +446,7 @@ private final class Rule {
             }
         }
         matcher = compiledMatcher
-        if case .literal(let lowercasedValue, let lowercasedComponents) = compiledMatcher {
+        if case .literal(let lowercasedValue, let lowercasedComponents, _) = compiledMatcher {
             indexedLiteralComponent = lowercasedComponents.max {
                 $0.count < $1.count
             } ?? lowercasedValue
@@ -445,18 +474,26 @@ private final class Rule {
     }
 
     func mayReincludeDescendant(of relativePaths: [RelativePathContext]) -> Bool {
-        guard isNegated, !isTraversalOnlyDirectoryReinclude, containsSlash, !literalPrefix.isEmpty else {
+        guard isNegated, !isDirectoryOnlyWildcard else {
             return false
         }
 
-        let prefix = literalPrefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !prefix.isEmpty else { return false }
+        if !containsSlash {
+            if isAnchored {
+                return relativePaths.contains { $0.value.isEmpty }
+            }
+            return true
+        }
+
+        let prefix = literalPrefix.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        guard !prefix.isEmpty else { return true }
 
         return relativePaths.contains { relativePath in
             Self.pathsMayOverlapForDescendant(
                 rulePrefix: prefix,
-                directoryPath: relativePath.value,
-                isAnchored: isAnchored
+                directoryPath: relativePath.value.lowercased(),
+                isAnchored: isAnchored,
+                hasPartialComponentPrefix: hasPartialComponentLiteralPrefix
             )
         }
     }
@@ -525,23 +562,39 @@ private final class Rule {
     ) -> Bool {
         guard componentCount > 0 else { return false }
 
-        let matchableComponentCount: Int
-        if isDirectoryPattern {
-            if isNegated, !isDirectory {
+        let indexRange: Range<Int>
+        if isNegated {
+            if isDirectoryPattern, !isDirectory {
                 return false
             }
-            matchableComponentCount = isDirectory ? componentCount : max(componentCount - 1, 0)
+            indexRange = (componentCount - 1)..<componentCount
+        } else if isDirectoryPattern {
+            let matchableComponentCount = isDirectory ? componentCount : max(componentCount - 1, 0)
+            guard matchableComponentCount > 0 else { return false }
+            indexRange = 0..<matchableComponentCount
         } else {
-            matchableComponentCount = componentCount
+            indexRange = 0..<componentCount
         }
-        guard matchableComponentCount > 0 else { return false }
 
         switch matcher {
-        case .literal(let lowercasedValue, _):
-            instrumentation.fastPathDecisionCount += 1
-            return relativePath.componentMatches(lowercasedValue, in: 0..<matchableComponentCount)
+        case .literal(let lowercasedValue, _, let nonASCIIFallback):
+            for index in indexRange {
+                if relativePath.componentIsASCII(at: index) {
+                    instrumentation.fastPathDecisionCount += 1
+                    if relativePath.lowercasedComponents[index] == lowercasedValue {
+                        return true
+                    }
+                } else if matchesWholeString(
+                    relativePath.components[index],
+                    regex: nonASCIIFallback,
+                    instrumentation: &instrumentation
+                ) {
+                    return true
+                }
+            }
+            return false
         case .glob(let glob, let nonASCIIFallback):
-            for index in 0..<matchableComponentCount {
+            for index in indexRange {
                 if relativePath.componentIsASCII(at: index) {
                     instrumentation.fastPathDecisionCount += 1
                     if glob.matchesComponent(relativePath.lowercasedComponents[index]) {
@@ -557,7 +610,7 @@ private final class Rule {
             }
             return false
         case .regex:
-            for index in 0..<matchableComponentCount {
+            for index in indexRange {
                 if matchesWholeString(
                     relativePath.components[index],
                     instrumentation: &instrumentation
@@ -577,8 +630,15 @@ private final class Rule {
     ) -> Bool {
         guard componentCount > 0 else { return false }
 
-        if isNegated, isDirectoryPattern, !isDirectory {
-            return false
+        if isNegated {
+            if isDirectoryPattern, !isDirectory {
+                return false
+            }
+            return matchesPathCandidate(
+                relativePath,
+                componentCount: componentCount,
+                instrumentation: &instrumentation
+            )
         }
 
         if isDirectoryPattern {
@@ -609,12 +669,31 @@ private final class Rule {
         instrumentation: inout FileExclusionQuery.Instrumentation
     ) -> Bool {
         switch matcher {
-        case .literal(_, let lowercasedComponents):
-            instrumentation.fastPathDecisionCount += 1
-            guard relativePath.suffixMatches(lowercasedComponents, endingAt: componentCount) else {
-                return false
+        case .literal(_, let lowercasedComponents, let nonASCIIFallback):
+            if relativePath.componentsAreASCII(in: 0..<componentCount) {
+                instrumentation.fastPathDecisionCount += 1
+                guard relativePath.suffixMatches(lowercasedComponents, endingAt: componentCount) else {
+                    return false
+                }
+                return !isAnchored || lowercasedComponents.count == componentCount
             }
-            return !isAnchored || lowercasedComponents.count == componentCount
+            if matchesWholeString(
+                relativePath.prefixString(componentCount: componentCount),
+                regex: nonASCIIFallback,
+                instrumentation: &instrumentation
+            ) {
+                return true
+            }
+            guard !isAnchored, componentCount > 1 else { return false }
+            for index in 1..<componentCount
+                where matchesWholeString(
+                    relativePath.rangeString(start: index, end: componentCount),
+                    regex: nonASCIIFallback,
+                    instrumentation: &instrumentation
+                ) {
+                return true
+            }
+            return false
         case .glob(let glob, let nonASCIIFallback):
             if matchesGlobPathCandidate(
                 glob,
@@ -699,7 +778,7 @@ private final class Rule {
     }
 
     private static func isLiteral(_ pattern: String) -> Bool {
-        !pattern.contains("*") && !pattern.contains("?") && !pattern.contains("[")
+        !pattern.contains("*") && !pattern.contains("?") && !pattern.contains("[") && !pattern.contains("\\")
     }
 
     private static func regexPattern(for pattern: String) -> String {
@@ -710,7 +789,10 @@ private final class Rule {
             let character = pattern[index]
             let nextIndex = pattern.index(after: index)
 
-            if character == "/",
+            if character == "\\", nextIndex < pattern.endIndex {
+                output += NSRegularExpression.escapedPattern(for: String(pattern[nextIndex]))
+                index = pattern.index(after: nextIndex)
+            } else if character == "/",
                nextIndex < pattern.endIndex,
                pattern[nextIndex] == "*" {
                 let secondStar = pattern.index(after: nextIndex)
@@ -758,6 +840,16 @@ private final class Rule {
 
         while index < pattern.endIndex {
             let character = pattern[index]
+            if character == "\\" {
+                let nextIndex = pattern.index(after: index)
+                guard nextIndex < pattern.endIndex else {
+                    output.append(character)
+                    break
+                }
+                output.append(pattern[nextIndex])
+                index = pattern.index(after: nextIndex)
+                continue
+            }
             if character == "*" || character == "?" || character == "[" {
                 break
             }
@@ -778,7 +870,7 @@ private final class Rule {
         var output = "["
         var hasContent = false
         if pattern[index] == "!" || pattern[index] == "^" {
-            output += "^"
+            output += "^/"
             index = pattern.index(after: index)
         }
 
@@ -804,6 +896,8 @@ private final class Rule {
         switch character {
         case "\\":
             return "\\\\"
+        case "[":
+            return "\\["
         case "]":
             return "\\]"
         default:
@@ -814,12 +908,23 @@ private final class Rule {
     private static func pathsMayOverlapForDescendant(
         rulePrefix: String,
         directoryPath: String,
-        isAnchored: Bool
+        isAnchored: Bool,
+        hasPartialComponentPrefix: Bool
     ) -> Bool {
         guard !directoryPath.isEmpty else { return true }
-        if rulePrefix == directoryPath
-            || rulePrefix.hasPrefix(directoryPath + "/")
-            || directoryPath.hasPrefix(rulePrefix + "/") {
+        func overlaps(_ candidateDirectory: String) -> Bool {
+            if rulePrefix == candidateDirectory
+                || rulePrefix.hasPrefix(candidateDirectory + "/")
+                || candidateDirectory.hasPrefix(rulePrefix + "/") {
+                return true
+            }
+            if hasPartialComponentPrefix, candidateDirectory.hasPrefix(rulePrefix) {
+                return true
+            }
+            return false
+        }
+
+        if overlaps(directoryPath) {
             return true
         }
         guard !isAnchored else { return false }
@@ -827,15 +932,13 @@ private final class Rule {
         let components = directoryPath.split(separator: "/")
         return components.indices.contains { start in
             let suffix = components[start...].joined(separator: "/")
-            return rulePrefix == suffix
-                || rulePrefix.hasPrefix(suffix + "/")
-                || suffix.hasPrefix(rulePrefix + "/")
+            return overlaps(suffix)
         }
     }
 }
 
 private enum Matcher {
-    case literal(lowercasedValue: String, lowercasedComponents: [String])
+    case literal(lowercasedValue: String, lowercasedComponents: [String], nonASCIIFallback: NSRegularExpression)
     case glob(NativeGlobMatcher, nonASCIIFallback: NSRegularExpression)
     case regex(NSRegularExpression)
 }
@@ -852,7 +955,8 @@ private struct NativeGlobMatcher {
         guard
             pattern.unicodeScalars.allSatisfy(\.isASCII),
             !pattern.contains("?"),
-            !pattern.contains("[")
+            !pattern.contains("["),
+            !pattern.contains("\\")
         else {
             return nil
         }

@@ -900,7 +900,8 @@ public final class FileIndex: @unchecked Sendable {
     private struct PersistedMetadataOverlay {
         private static let magic: UInt64 = 0x314c41574d545441 // ATTMWAL1 little-endian bytes.
         private static let currentSchemaVersion: UInt32 = 1
-        private static let headerSize = 40
+        private static let headerSize = 48
+        private static let minimumEncodedRecordSize = 64
         private static let maximumStringByteCount = 16 * 1024 * 1024
 
         let baseSnapshotSchemaVersion: Int
@@ -962,7 +963,11 @@ public final class FileIndex: @unchecked Sendable {
             guard magic == Self.magic, version == Self.currentSchemaVersion else {
                 throw CocoaError(.fileReadCorruptFile)
             }
-            guard baseRecordCount <= UInt64(Int.max), replacementCount <= UInt64(Int.max) else {
+            guard
+                baseRecordCount <= UInt64(Int.max),
+                data.count >= Self.headerSize,
+                replacementCount <= UInt64((data.count - Self.headerSize) / Self.minimumEncodedRecordSize)
+            else {
                 throw CocoaError(.fileReadCorruptFile)
             }
 
@@ -1368,6 +1373,36 @@ public final class FileIndex: @unchecked Sendable {
             seenBaselineRows.remove(rowID)
         }
 
+        func recordObservedSubtree(at path: String) {
+            if let subtreeRows = baselineStore.rowIDs(inSubtreeAtPath: path) {
+                for rowID in subtreeRows {
+                    seenBaselineRows.insert(rowID)
+                }
+                return
+            }
+            if let rowID = baselineStore.rowID(forPath: path) {
+                seenBaselineRows.insert(rowID)
+                if baselineStore.hasContiguousSubtreeRanges {
+                    let end = min(baselineStore.subtreeEnd(at: rowID), baselineStore.count)
+                    for childRow in rowID..<end {
+                        seenBaselineRows.insert(childRow)
+                    }
+                    return
+                }
+                if !baselineStore.isDirectory(at: rowID) {
+                    return
+                }
+            } else if baselineStore.hasColumnarSidecars {
+                return
+            }
+            for rowID in 0..<baselineStore.count {
+                let existingPath = baselineStore.path(at: rowID)
+                if Self.contains(existingPath, in: path) {
+                    seenBaselineRows.insert(rowID)
+                }
+            }
+        }
+
         func activateDeferredRetriesIfNeeded() {
             guard activeEnumeration == nil,
                   pendingURLs.isEmpty,
@@ -1385,14 +1420,32 @@ public final class FileIndex: @unchecked Sendable {
         @discardableResult
         func supersedeSubtree(at path: String) -> Bool {
             guard path != rootPath,
-                  (rootPath == "/" ? path.hasPrefix("/") : path.hasPrefix(rootPath + "/")),
-                  !isSuperseded(path) else {
+                  (rootPath == "/" ? path.hasPrefix("/") : path.hasPrefix(rootPath + "/")) else {
                 return false
             }
 
-            supersededPrefixes.removeAll { Self.contains($0, in: path) }
-            supersededPrefixes.append(path)
-            supersededPrefixes.sort()
+            var lowerBound = 0
+            var upperBound = supersededPrefixes.count
+            while lowerBound < upperBound {
+                let middle = lowerBound + (upperBound - lowerBound) / 2
+                if !FileIndex.pathComponentLessThan(path, supersededPrefixes[middle]) {
+                    lowerBound = middle + 1
+                } else {
+                    upperBound = middle
+                }
+            }
+
+            if lowerBound > 0, Self.contains(path, in: supersededPrefixes[lowerBound - 1]) {
+                return false
+            }
+
+            var removeEnd = lowerBound
+            while removeEnd < supersededPrefixes.count,
+                  Self.contains(supersededPrefixes[removeEnd], in: path) {
+                removeEnd += 1
+            }
+
+            supersededPrefixes.replaceSubrange(lowerBound..<removeEnd, with: CollectionOfOne(path))
             return true
         }
 
@@ -1401,7 +1454,7 @@ public final class FileIndex: @unchecked Sendable {
             var upperBound = supersededPrefixes.count
             while lowerBound < upperBound {
                 let middle = lowerBound + (upperBound - lowerBound) / 2
-                if supersededPrefixes[middle] <= path {
+                if !FileIndex.pathComponentLessThan(path, supersededPrefixes[middle]) {
                     lowerBound = middle + 1
                 } else {
                     upperBound = middle
@@ -1467,8 +1520,13 @@ public final class FileIndex: @unchecked Sendable {
             // clean follow-up pass after the current traversal reaches its boundary.
             let progressCollidedWithFreshRequest = (directoryScanProgress == nil)
                 != (incoming.directoryScanProgress == nil)
-            let breaksRetryBackoff = incoming.priority == .interactive
+            let selfIsFreshInteractive = priority == .interactive
+                && retryAttempt == 0
+                && eligibleAt == nil
+            let incomingIsFreshInteractive = incoming.priority == .interactive
                 && incoming.retryAttempt == 0
+                && incoming.eligibleAt == nil
+            let breaksRetryBackoff = selfIsFreshInteractive || incomingIsFreshInteractive
             priority = IndexWorkPriority.merged(priority, incoming.priority)
             firstQueuedAt = min(firstQueuedAt, incoming.firstQueuedAt)
             if directoryScanProgress != nil, incoming.directoryScanProgress == nil {
@@ -1481,6 +1539,26 @@ public final class FileIndex: @unchecked Sendable {
                 )
                 FileIndex.mergeCompletionOwnership(
                     incoming.followUpCompletions,
+                    into: &followUpCompletions
+                )
+            } else if directoryScanProgress == nil, incoming.directoryScanProgress != nil {
+                let existingFollowUp = followUpCompletions
+                let existingCompletions = completions
+                let existingRecursive = recursivelyScansDirectory
+                let existingFollowUpRecursive = followUpRecursivelyScansDirectory
+                directoryScanProgress = incoming.directoryScanProgress
+                recursivelyScansDirectory = incoming.recursivelyScansDirectory
+                followUpRecursivelyScansDirectory = incoming.followUpRecursivelyScansDirectory
+                    || existingRecursive
+                    || existingFollowUpRecursive
+                completions = incoming.completions
+                followUpCompletions = incoming.followUpCompletions
+                FileIndex.mergeCompletionOwnership(
+                    existingCompletions,
+                    into: &followUpCompletions
+                )
+                FileIndex.mergeCompletionOwnership(
+                    existingFollowUp,
                     into: &followUpCompletions
                 )
             } else {
@@ -1500,9 +1578,6 @@ public final class FileIndex: @unchecked Sendable {
             requiresDirectoryRescanAfterProgress = requiresDirectoryRescanAfterProgress
                 || incoming.requiresDirectoryRescanAfterProgress
                 || progressCollidedWithFreshRequest
-            if directoryScanProgress == nil {
-                directoryScanProgress = incoming.directoryScanProgress
-            }
             retryAttempt = max(retryAttempt, incoming.retryAttempt)
             if breaksRetryBackoff {
                 eligibleAt = nil
@@ -1697,6 +1772,45 @@ public final class FileIndex: @unchecked Sendable {
             return isFirstObservation
         }
 
+        func preserveUnreadablePath(_ path: String, isDirectory: Bool) {
+            if isDirectory, let subtreeRows = baselineStore.rowIDs(inSubtreeAtPath: path) {
+                for rowID in subtreeRows {
+                    if observedBaselineRows.insert(rowID) {
+                        recordCount += 1
+                    }
+                }
+                return
+            }
+            if let rowID = baselineStore.rowID(forPath: path) {
+                if observedBaselineRows.insert(rowID) {
+                    recordCount += 1
+                }
+                if isDirectory {
+                    if baselineStore.hasContiguousSubtreeRanges {
+                        let end = min(baselineStore.subtreeEnd(at: rowID), baselineStore.count)
+                        for childRow in rowID..<end {
+                            if observedBaselineRows.insert(childRow) {
+                                recordCount += 1
+                            }
+                        }
+                        return
+                    }
+                } else {
+                    return
+                }
+            } else if baselineStore.hasColumnarSidecars {
+                return
+            }
+            guard isDirectory else { return }
+            for rowID in 0..<baselineStore.count {
+                let existingPath = baselineStore.path(at: rowID)
+                if FileIndex.path(existingPath, isWithin: path),
+                   observedBaselineRows.insert(rowID) {
+                    recordCount += 1
+                }
+            }
+        }
+
         func result() -> ReconciliationScanDelta {
             ReconciliationScanDelta(
                 observedBaselineRows: observedBaselineRows,
@@ -1803,6 +1917,7 @@ public final class FileIndex: @unchecked Sendable {
     private enum FileSystemRecordLookup {
         case record(FileSystemRecordCandidate)
         case missing
+        case inaccessible(error: Int32)
         case retry(error: Int32)
     }
 
@@ -2031,6 +2146,12 @@ public final class FileIndex: @unchecked Sendable {
             condition.unlock()
         }
 
+        func recordUnreadablePath(_ path: String, isDirectory: Bool) {
+            condition.lock()
+            reconciliationAccumulator?.preserveUnreadablePath(path, isDirectory: isDirectory)
+            condition.unlock()
+        }
+
         private func appendRecordWithoutLock(_ record: FileRecord) {
             if let builder {
                 let previousCount = builder.count
@@ -2076,41 +2197,54 @@ public final class FileIndex: @unchecked Sendable {
         func publishSnapshotIfNeeded(force: Bool) -> ScanProgress? {
             guard let builder else { return nil }
             condition.lock()
-            defer { condition.unlock() }
-
             let now = Date()
             let recordCount = builder.count
             guard snapshotSchedule.shouldCreateSnapshot(recordCount: recordCount, at: now, force: force) else {
+                condition.unlock()
                 return nil
             }
-            let store = builder.snapshot(includesPathIndex: false)
-            // Snapshot construction can exceed the publish interval for large trees.
-            // Start the interval after that work so waiting workers can scan first.
-            snapshotSchedule.didCreateSnapshot(recordCount: recordCount, completedAt: Date())
+            let captured = builder.captureSnapshot(includesPathIndex: false)
+            let visitedCount = visited
+            // Mark schedule immediately so another worker does not race to build
+            // a duplicate snapshot while this worker materializes outside the lock.
+            snapshotSchedule.didCreateSnapshot(recordCount: recordCount, completedAt: now)
             frontierMetrics.searchableSnapshotCount += 1
-            frontierMetrics.searchableSnapshotRowCount += UInt64(store.count)
-            return ScanProgress(store: store, visited: visited)
+            frontierMetrics.searchableSnapshotRowCount += UInt64(captured.count)
+            condition.unlock()
+
+            let store = captured.materialize()
+            condition.lock()
+            snapshotSchedule.didCreateSnapshot(recordCount: recordCount, completedAt: Date())
+            condition.unlock()
+            return ScanProgress(store: store, visited: visitedCount)
         }
 
         func checkpointIfNeeded(force: Bool) -> ScanCheckpointProgress? {
             guard let builder else { return nil }
             condition.lock()
-            defer { condition.unlock() }
-
             let now = Date()
             guard checkpointSchedule.shouldCreateCheckpoint(recordCount: builder.count, at: now, force: force) else {
+                condition.unlock()
                 return nil
             }
-            let store = builder.snapshot(includesPathIndex: false)
+            let captured = builder.captureSnapshot(includesPathIndex: false)
+            let visitedCount = visited
+            let pendingPaths = pendingDirectories.map(\.path)
+            let rawActive = Array(activeDirectories)
+            let rawCompleted = Array(completedDirectories)
+            let startedAt = operationStartedAt
             frontierMetrics.checkpointSnapshotCount += 1
-            frontierMetrics.checkpointSnapshotRowCount += UInt64(store.count)
+            frontierMetrics.checkpointSnapshotRowCount += UInt64(captured.count)
+            condition.unlock()
+
+            let store = captured.materialize()
             return ScanCheckpointProgress(
                 store: store,
-                visited: visited,
-                pendingDirectories: pendingDirectories.map(\.path),
-                activeDirectories: activeDirectories.sorted(),
-                completedDirectories: completedDirectories.sorted(),
-                operationStartedAt: operationStartedAt
+                visited: visitedCount,
+                pendingDirectories: pendingPaths,
+                activeDirectories: rawActive.sorted(),
+                completedDirectories: rawCompleted.sorted(),
+                operationStartedAt: startedAt
             )
         }
 
@@ -2158,6 +2292,8 @@ public final class FileIndex: @unchecked Sendable {
         private let sortOrderLock = NSLock()
         private var sortOrdersAscending: [SortColumn: [Int]]
         private var visibleSortOrdersAscending: [SortColumn: [Int]]
+        private var cachedDescendingOrders: [SortRankCacheKey: [Int]] = [:]
+        private var cachedDescendingOrderKeys: [SortRankCacheKey] = []
         private var sortRankCache: [SortRankCacheKey: [Int32]] = [:]
         private var sortRankCacheOrder: [SortRankCacheKey] = []
         let gramIndex: MappedIntPostingIndex?
@@ -2437,9 +2573,7 @@ public final class FileIndex: @unchecked Sendable {
                     store: store
                 )
                 if nameGramIndex != nil, componentGramIndex != nil {
-                    let persistedNameOrder = optimizedSortColumns.contains(.name)
-                        ? persistedStructures.sortOrdersAscending[.name]
-                        : nil
+                    let persistedNameOrder = persistedStructures.sortOrdersAscending[.name]
                     let sortedByName: [Int]
                     if let persistedNameOrder, persistedNameOrder.count == expectedModifiedCount {
                         sortedByName = persistedNameOrder
@@ -2513,7 +2647,11 @@ public final class FileIndex: @unchecked Sendable {
                 self.nameDescending = []
             } else if let nameAscending, nameAscending.count == expectedNameOrderCount {
                 self.nameAscending = nameAscending
-                self.nameDescending = Self.makeNameDescending(from: nameAscending, store: store)
+                if let nameDescending, nameDescending.count == expectedNameOrderCount {
+                    self.nameDescending = nameDescending
+                } else {
+                    self.nameDescending = Self.makeNameDescending(from: nameAscending, store: store)
+                }
             } else {
                 let sortedByName = Self.makeNameAscending(store: store)
                 self.nameAscending = sortedByName
@@ -2554,39 +2692,51 @@ public final class FileIndex: @unchecked Sendable {
 
         private init(
             reusingCore source: SearchSnapshot,
+            store: RecordStore? = nil,
             gramIndex: MappedIntPostingIndex?,
             pathGramShards: [PathGramShard],
-            pathGramExpectedRowCount: Int
+            pathGramExpectedRowCount: Int,
+            nameGramIndex: MappedIntPostingIndex? = nil,
+            replacesNameAndComponentGrams: Bool = false,
+            componentGramIndex: ComponentGramPostingIndex? = nil,
+            extensionIndex: [String: [Int32]]? = nil,
+            visibleCount: Int?? = nil,
+            sortOrdersAscending: [SortColumn: [Int]]? = nil
         ) {
             let sortState = source.sortOrderLock.withLock {
                 (
                     orders: source.sortOrdersAscending,
                     visibleOrders: source.visibleSortOrdersAscending,
+                    descendingOrders: source.cachedDescendingOrders,
+                    descendingOrderKeys: source.cachedDescendingOrderKeys,
                     rankCache: source.sortRankCache,
                     rankCacheOrder: source.sortRankCacheOrder
                 )
             }
-            store = source.store
+            let targetStore = store ?? source.store
+            self.store = targetStore
             modifiedDescending = source.modifiedDescending
             modifiedAscending = source.modifiedAscending
             nameAscending = source.nameAscending
             nameDescending = source.nameDescending
             visibleModifiedDescending = source.visibleModifiedDescending
             visibleModifiedAscending = source.visibleModifiedAscending
-            sortOrdersAscending = sortState.orders
+            self.sortOrdersAscending = sortOrdersAscending ?? sortState.orders
             visibleSortOrdersAscending = sortState.visibleOrders
+            cachedDescendingOrders = sortState.descendingOrders
+            cachedDescendingOrderKeys = sortState.descendingOrderKeys
             sortRankCache = sortState.rankCache
             sortRankCacheOrder = sortState.rankCacheOrder
             self.gramIndex = gramIndex
             self.pathGramShards = gramIndex == nil ? pathGramShards : []
-            self.pathGramExpectedRowCount = gramIndex == nil ? pathGramExpectedRowCount : source.store.count
-            nameGramIndex = source.nameGramIndex
-            componentGramIndex = source.componentGramIndex
+            self.pathGramExpectedRowCount = gramIndex == nil ? pathGramExpectedRowCount : targetStore.count
+            self.nameGramIndex = replacesNameAndComponentGrams ? nameGramIndex : source.nameGramIndex
+            self.componentGramIndex = replacesNameAndComponentGrams ? componentGramIndex : source.componentGramIndex
             resultPrefixCounts = source.resultPrefixCounts
             visibleResultPrefixCounts = source.visibleResultPrefixCounts
-            extensionIndex = source.extensionIndex
+            self.extensionIndex = extensionIndex ?? source.extensionIndex
             childLinks = source.childLinks
-            visibleCount = source.visibleCount
+            self.visibleCount = visibleCount ?? source.visibleCount
             hasSortedOrder = source.hasSortedOrder
             prefersDegradedSearch = source.prefersDegradedSearch
             diagnostics = Self.makeDiagnostics(
@@ -2594,9 +2744,9 @@ public final class FileIndex: @unchecked Sendable {
                 gramIndex: gramIndex,
                 pathGramShards: self.pathGramShards,
                 pathGramExpectedRowCount: self.pathGramExpectedRowCount,
-                nameGramIndex: nameGramIndex,
-                componentGramIndex: componentGramIndex,
-                extensionIndex: extensionIndex
+                nameGramIndex: self.nameGramIndex,
+                componentGramIndex: self.componentGramIndex,
+                extensionIndex: self.extensionIndex
             )
         }
 
@@ -2697,7 +2847,12 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         private func searchKeysMatch(rowID: Int, replacement: FileRecord) -> Bool {
+            guard store.isResultRow(at: rowID) else { return false }
             let existing = store.view(at: rowID)
+            guard existing.isDirectory == replacement.isDirectory else { return false }
+            if existing.isDirectory, existing.isHidden != replacement.isHidden {
+                return false
+            }
             return existing.path == replacement.path
                 && existing.name == replacement.name
                 && existing.directoryPath == replacement.directoryPath
@@ -2758,6 +2913,26 @@ public final class FileIndex: @unchecked Sendable {
                 ? Self.makeNameAndComponentGramIndexes(store: mappedStore)
                 : nil
 
+            if hasSortedOrder,
+               hasModifiedSortOrder,
+               modifiedDescending.count == expectedResultCount,
+               nameAscending.count == expectedResultCount,
+               nameDescending.count == expectedResultCount {
+                return SearchSnapshot(
+                    reusingCore: self,
+                    store: mappedStore,
+                    gramIndex: completePathGramIndex,
+                    pathGramShards: [],
+                    pathGramExpectedRowCount: completePathGramIndex == nil ? 0 : mappedStore.count,
+                    nameGramIndex: rebuiltGramIndexes?.name ?? nameGramIndex,
+                    replacesNameAndComponentGrams: rebuiltGramIndexes != nil,
+                    componentGramIndex: rebuiltGramIndexes?.component ?? componentGramIndex,
+                    extensionIndex: extensionData?.extensionIndex ?? extensionIndex,
+                    visibleCount: .some(extensionData?.visibleCount ?? visibleCount),
+                    sortOrdersAscending: validAdditionalOrders
+                )
+            }
+
             return SearchSnapshot(
                 store: mappedStore,
                 modifiedDescending: persistedModifiedDescending,
@@ -2781,21 +2956,13 @@ public final class FileIndex: @unchecked Sendable {
             guard nameGramIndex == nil || componentGramIndex == nil else { return self }
             let rebuiltGramIndexes = Self.makeNameAndComponentGramIndexes(store: store)
             return SearchSnapshot(
-                store: store,
-                modifiedDescending: modifiedDescending,
+                reusingCore: self,
                 gramIndex: gramIndex,
                 pathGramShards: pathGramShards,
                 pathGramExpectedRowCount: pathGramExpectedRowCount,
                 nameGramIndex: rebuiltGramIndexes.name,
-                componentGramIndex: rebuiltGramIndexes.component,
-                extensionIndex: extensionIndex,
-                childLinks: childLinks,
-                nameAscending: nameAscending,
-                nameDescending: nameDescending,
-                sortOrdersAscending: currentAdditionalSortOrdersAscending(),
-                visibleCount: visibleCount,
-                hasSortedOrder: hasSortedOrder,
-                prefersDegradedSearch: prefersDegradedSearch
+                replacesNameAndComponentGrams: true,
+                componentGramIndex: rebuiltGramIndexes.component
             )
         }
 
@@ -2803,21 +2970,12 @@ public final class FileIndex: @unchecked Sendable {
             guard extensionIndex.isEmpty || visibleCount == nil else { return self }
             let extensionData = Self.makeExtensionIndexAndVisibleCount(store: store)
             return SearchSnapshot(
-                store: store,
-                modifiedDescending: modifiedDescending,
+                reusingCore: self,
                 gramIndex: gramIndex,
                 pathGramShards: pathGramShards,
                 pathGramExpectedRowCount: pathGramExpectedRowCount,
-                nameGramIndex: nameGramIndex,
-                componentGramIndex: componentGramIndex,
                 extensionIndex: extensionIndex.isEmpty ? extensionData.extensionIndex : extensionIndex,
-                childLinks: childLinks,
-                nameAscending: nameAscending,
-                nameDescending: nameDescending,
-                sortOrdersAscending: currentAdditionalSortOrdersAscending(),
-                visibleCount: visibleCount ?? extensionData.visibleCount,
-                hasSortedOrder: hasSortedOrder,
-                prefersDegradedSearch: prefersDegradedSearch
+                visibleCount: .some(visibleCount ?? extensionData.visibleCount)
             )
         }
 
@@ -2986,10 +3144,10 @@ public final class FileIndex: @unchecked Sendable {
                 if includeHidden {
                     return sort.ascending
                         ? ascendingOrder
-                        : Self.makeAdditionalSortOrderDescending(
-                            from: ascendingOrder,
-                            store: store,
-                            column: sort.column
+                        : cachedDescendingOrder(
+                            for: sort.column,
+                            includeHidden: true,
+                            from: ascendingOrder
                         )
                 }
                 return visibleOrder(for: sort.column, ascendingOrder: ascendingOrder, ascending: sort.ascending)
@@ -3091,21 +3249,11 @@ public final class FileIndex: @unchecked Sendable {
 
             guard didAddOrder else { return self }
             return SearchSnapshot(
-                store: store,
-                modifiedDescending: modifiedDescending,
+                reusingCore: self,
                 gramIndex: gramIndex,
                 pathGramShards: pathGramShards,
                 pathGramExpectedRowCount: pathGramExpectedRowCount,
-                nameGramIndex: nameGramIndex,
-                componentGramIndex: componentGramIndex,
-                extensionIndex: extensionIndex,
-                childLinks: childLinks,
-                nameAscending: nameAscending,
-                nameDescending: nameDescending,
-                sortOrdersAscending: additionalOrders,
-                visibleCount: visibleCount,
-                hasSortedOrder: hasSortedOrder,
-                prefersDegradedSearch: prefersDegradedSearch
+                sortOrdersAscending: additionalOrders
             )
         }
 
@@ -3127,21 +3275,11 @@ public final class FileIndex: @unchecked Sendable {
             guard additionalOrders[column]?.count != resultCount else { return self }
             additionalOrders[column] = Self.makeSortOrderAscending(store: store, column: column)
             return SearchSnapshot(
-                store: store,
-                modifiedDescending: modifiedDescending,
+                reusingCore: self,
                 gramIndex: gramIndex,
                 pathGramShards: pathGramShards,
                 pathGramExpectedRowCount: pathGramExpectedRowCount,
-                nameGramIndex: nameGramIndex,
-                componentGramIndex: componentGramIndex,
-                extensionIndex: extensionIndex,
-                childLinks: childLinks,
-                nameAscending: nameAscending,
-                nameDescending: nameDescending,
-                sortOrdersAscending: additionalOrders,
-                visibleCount: visibleCount,
-                hasSortedOrder: hasSortedOrder,
-                prefersDegradedSearch: prefersDegradedSearch
+                sortOrdersAscending: additionalOrders
             )
         }
 
@@ -3149,28 +3287,55 @@ public final class FileIndex: @unchecked Sendable {
             sortOrderLock.withLock { sortOrdersAscending[column] }
         }
 
-        private func visibleOrder(for column: SortColumn, ascendingOrder: [Int], ascending: Bool) -> [Int] {
-            let visibleAscending = sortOrderLock.withLock { visibleSortOrdersAscending[column] }
-            if let visibleAscending {
-                return ascending
-                    ? visibleAscending
-                    : Self.makeAdditionalSortOrderDescending(
-                        from: visibleAscending,
-                        store: store,
-                        column: column
-                    )
+        private func cachedDescendingOrder(
+            for column: SortColumn,
+            includeHidden: Bool,
+            from ascendingOrder: [Int]
+        ) -> [Int] {
+            let key = SortRankCacheKey(column: column, ascending: false, includeHidden: includeHidden)
+            if let cached = sortOrderLock.withLock({ cachedDescendingOrders[key] }) {
+                return cached
             }
+            let computed = Self.makeAdditionalSortOrderDescending(
+                from: ascendingOrder,
+                store: store,
+                column: column
+            )
+            return sortOrderLock.withLock {
+                if let cached = cachedDescendingOrders[key] {
+                    return cached
+                }
+                cachedDescendingOrders[key] = computed
+                cachedDescendingOrderKeys.removeAll { $0 == key }
+                cachedDescendingOrderKeys.append(key)
+                while cachedDescendingOrderKeys.count > 3 {
+                    let evicted = cachedDescendingOrderKeys.removeFirst()
+                    cachedDescendingOrders[evicted] = nil
+                }
+                return computed
+            }
+        }
 
-            let computed = ascendingOrder.filter { store.isVisible(at: $0) }
-            sortOrderLock.withLock {
-                visibleSortOrdersAscending[column] = computed
+        private func visibleOrder(for column: SortColumn, ascendingOrder: [Int], ascending: Bool) -> [Int] {
+            let visibleAscending: [Int]
+            if let cached = sortOrderLock.withLock({ visibleSortOrdersAscending[column] }) {
+                visibleAscending = cached
+            } else {
+                let computed = ascendingOrder.filter { store.isVisible(at: $0) }
+                visibleAscending = sortOrderLock.withLock {
+                    if let existing = visibleSortOrdersAscending[column] {
+                        return existing
+                    }
+                    visibleSortOrdersAscending[column] = computed
+                    return computed
+                }
             }
             return ascending
-                ? computed
-                : Self.makeAdditionalSortOrderDescending(
-                    from: computed,
-                    store: store,
-                    column: column
+                ? visibleAscending
+                : cachedDescendingOrder(
+                    for: column,
+                    includeHidden: false,
+                    from: visibleAscending
                 )
         }
 
@@ -3409,12 +3574,34 @@ public final class FileIndex: @unchecked Sendable {
                 guard start >= 0, start < count, included[start] == 0 else {
                     return true
                 }
-                return visitSubtreeRows(startingAt: start, shouldCancel: shouldCancel) { rowID in
-                    guard included[rowID] == 0 else { return true }
+                if store.hasContiguousSubtreeRanges {
+                    let intervalEnd = min(store.subtreeEnd(at: start), count)
+                    var visited = 0
+                    for rowID in start..<intervalEnd {
+                        visited += 1
+                        if visited & 511 == 0, shouldCancel() { return false }
+                        guard included[rowID] == 0 else { continue }
+                        included[rowID] = 1
+                        candidates.append(Int32(rowID))
+                    }
+                    return true
+                }
+                var stack = [start]
+                var visited = 0
+                while let rowID = stack.popLast() {
+                    visited += 1
+                    if visited & 511 == 0, shouldCancel() { return false }
+                    if rowID != start, childLinks.nextSibling[rowID] >= 0 {
+                        stack.append(Int(childLinks.nextSibling[rowID]))
+                    }
+                    guard included[rowID] == 0 else { continue }
                     included[rowID] = 1
                     candidates.append(Int32(rowID))
-                    return true
-                } == true
+                    if childLinks.firstChild[rowID] >= 0 {
+                        stack.append(Int(childLinks.firstChild[rowID]))
+                    }
+                }
+                return true
             }
 
             for (offset, row) in directRows.enumerated() {
@@ -3834,17 +4021,15 @@ public final class FileIndex: @unchecked Sendable {
                 let row: Int
                 let modifiedTime: TimeInterval
                 let normalizedName: String
-                let path: String
             }
 
             var keys: [SortKey] = []
-            keys.reserveCapacity(store.count)
+            keys.reserveCapacity(store.storedResultCount ?? store.count)
             for row in 0..<store.count where store.isResultRow(at: row) {
                 keys.append(SortKey(
                     row: row,
                     modifiedTime: store.modifiedTime(at: row),
-                    normalizedName: store.normalizedName(at: row),
-                    path: store.path(at: row)
+                    normalizedName: store.normalizedName(at: row)
                 ))
             }
 
@@ -3855,7 +4040,7 @@ public final class FileIndex: @unchecked Sendable {
                 if $0.normalizedName != $1.normalizedName {
                     return $0.normalizedName < $1.normalizedName
                 }
-                return $0.path < $1.path
+                return store.path(at: $0.row) < store.path(at: $1.row)
             }
             return keys.map(\.row)
         }
@@ -3870,16 +4055,14 @@ public final class FileIndex: @unchecked Sendable {
             struct SortKey {
                 let row: Int
                 let normalizedName: String
-                let path: String
             }
 
             var keys: [SortKey] = []
-            keys.reserveCapacity(store.count)
+            keys.reserveCapacity(store.storedResultCount ?? store.count)
             for row in 0..<store.count where store.isResultRow(at: row) {
                 keys.append(SortKey(
                     row: row,
-                    normalizedName: store.normalizedName(at: row),
-                    path: store.path(at: row)
+                    normalizedName: store.normalizedName(at: row)
                 ))
             }
 
@@ -3887,7 +4070,7 @@ public final class FileIndex: @unchecked Sendable {
                 if $0.normalizedName != $1.normalizedName {
                     return $0.normalizedName < $1.normalizedName
                 }
-                return $0.path < $1.path
+                return store.path(at: $0.row) < store.path(at: $1.row)
             }
             return keys.map(\.row)
         }
@@ -4012,21 +4195,18 @@ public final class FileIndex: @unchecked Sendable {
                 let row: Int
                 let value: String
                 let normalizedName: String
-                let path: String
             }
 
             struct TimeSortKey {
                 let row: Int
                 let value: TimeInterval
                 let normalizedName: String
-                let path: String
             }
 
             struct SizeSortKey {
                 let row: Int
                 let value: UInt64
                 let normalizedName: String
-                let path: String
             }
 
             func stringOrder(_ value: (Int) -> String) -> [Int] {
@@ -4036,8 +4216,7 @@ public final class FileIndex: @unchecked Sendable {
                     keys.append(StringSortKey(
                         row: row,
                         value: value(row),
-                        normalizedName: store.normalizedName(at: row),
-                        path: store.path(at: row)
+                        normalizedName: store.normalizedName(at: row)
                     ))
                 }
                 keys.sort {
@@ -4047,7 +4226,7 @@ public final class FileIndex: @unchecked Sendable {
                     if $0.normalizedName != $1.normalizedName {
                         return $0.normalizedName < $1.normalizedName
                     }
-                    return $0.path < $1.path
+                    return store.path(at: $0.row) < store.path(at: $1.row)
                 }
                 return keys.map(\.row)
             }
@@ -4059,8 +4238,7 @@ public final class FileIndex: @unchecked Sendable {
                     keys.append(TimeSortKey(
                         row: row,
                         value: value(row),
-                        normalizedName: store.normalizedName(at: row),
-                        path: store.path(at: row)
+                        normalizedName: store.normalizedName(at: row)
                     ))
                 }
                 keys.sort {
@@ -4070,7 +4248,7 @@ public final class FileIndex: @unchecked Sendable {
                     if $0.normalizedName != $1.normalizedName {
                         return $0.normalizedName < $1.normalizedName
                     }
-                    return $0.path < $1.path
+                    return store.path(at: $0.row) < store.path(at: $1.row)
                 }
                 return keys.map(\.row)
             }
@@ -4082,8 +4260,7 @@ public final class FileIndex: @unchecked Sendable {
                     keys.append(SizeSortKey(
                         row: row,
                         value: store.sizeBytes(at: row),
-                        normalizedName: store.normalizedName(at: row),
-                        path: store.path(at: row)
+                        normalizedName: store.normalizedName(at: row)
                     ))
                 }
                 keys.sort {
@@ -4093,7 +4270,7 @@ public final class FileIndex: @unchecked Sendable {
                     if $0.normalizedName != $1.normalizedName {
                         return $0.normalizedName < $1.normalizedName
                     }
-                    return $0.path < $1.path
+                    return store.path(at: $0.row) < store.path(at: $1.row)
                 }
                 return keys.map(\.row)
             }
@@ -4535,6 +4712,9 @@ public final class FileIndex: @unchecked Sendable {
     private var activeIndexJobs = 0
     private var activeDeferredOptimizationRevision: UInt64?
     private var activePathGramBuildGeneration: UInt64?
+    private var inFlightPathGramBuildCount = 0
+    private var statsPublishSequence: UInt64 = 0
+    @MainActor private var deliveredStatsSequence: UInt64 = 0
     private var usageMetrics = IndexUsageMetrics()
     private var lastMaintenanceOperation: IndexMaintenanceOperationMetric?
     private var lastBackgroundMaintenanceSlice: IndexMaintenanceOperationMetric?
@@ -4925,7 +5105,13 @@ public final class FileIndex: @unchecked Sendable {
 
     public func clearPersistedIndexData() throws {
         let canClear = lock.withLock {
-            activeIndexJobs == 0 && !indexing && snapshotLoadState != .loading
+            activeIndexJobs == 0
+                && !indexing
+                && !reconciling
+                && !updating
+                && snapshotLoadState != .loading
+                && activePathGramBuildGeneration == nil
+                && inFlightPathGramBuildCount == 0
         }
         guard canClear else {
             throw ClearCachedIndexError.busy
@@ -4933,10 +5119,44 @@ public final class FileIndex: @unchecked Sendable {
 
         flushUsageMetrics()
 
+        var drainedPendingWorks: [PendingRefreshWork] = []
+        var drainedDurabilityCompletions: [PendingRefreshCompletion] = []
         try indexQueue.sync {
+            let checkpointBusy = checkpointPersistenceLock.withLock { checkpointWriteInFlight }
+            let stillCanClear = !checkpointBusy && lock.withLock {
+                activeIndexJobs == 0
+                    && !indexing
+                    && !reconciling
+                    && !updating
+                    && snapshotLoadState != .loading
+                    && activePathGramBuildGeneration == nil
+                    && inFlightPathGramBuildCount == 0
+            }
+            guard stillCanClear else {
+                throw ClearCachedIndexError.busy
+            }
+
             try removePersistedIndexFiles()
             invalidateStorageInsightsCache()
             lock.withLock {
+                generation &+= 1
+                persistRevision &+= 1
+                refreshDrainScheduleGeneration &+= 1
+                isRefreshDrainScheduled = false
+                scheduledRefreshDrainPriority = nil
+                scheduledRefreshDrainDeadline = nil
+                activePathGramBuildGeneration = nil
+                drainedPendingWorks = Array(pendingRefreshPaths.values)
+                pendingRefreshPaths.removeAll(keepingCapacity: false)
+                drainedDurabilityCompletions = pendingDurabilityCompletions
+                pendingDurabilityCompletions.removeAll(keepingCapacity: false)
+                clearSnapshotDurabilityPendingWithoutLock()
+                pendingReconciliationPaths.removeAll(keepingCapacity: false)
+                pendingReconciliationIncludesAllRoots = false
+                isReconciliationDrainScheduled = false
+                clearActiveReconciliationWithoutLock()
+                structuralDelta = nil
+                clearStructuralDeltaCompactionWithoutLock()
                 recordsByPath.removeAll(keepingCapacity: false)
                 clearOptimizedSearchFallbackWithoutLock()
                 searchSnapshot = .empty
@@ -4951,6 +5171,10 @@ public final class FileIndex: @unchecked Sendable {
                 lastCheckpointAt = nil
                 resumedFromCheckpoint = false
             }
+        }
+        Self.completeSupersededPendingRefreshWorks(drainedPendingWorks)
+        for completion in drainedDurabilityCompletions {
+            completion.completeOnePath()
         }
         publishStats()
     }
@@ -5062,58 +5286,68 @@ public final class FileIndex: @unchecked Sendable {
         activityPresentation requestedPresentation: IndexActivityPresentation = .foreground
     ) -> ReconciliationRequestResult {
         let reconcileStarted = Date()
-        let state = lock.withLock {
-            (
-                rootPaths: roots,
-                exclusions: exclusionRules
-            )
-        }
-        let allRootURLs = state.rootPaths.map { URL(fileURLWithPath: $0, isDirectory: true) }
-        let rootURLs: [URL]
-        if let requestedRootURLs {
-            rootURLs = Self.reconciliationScopeURLs(
-                for: requestedRootURLs.map { $0.standardizedFileURL.path },
-                within: state.rootPaths
-            )
-        } else {
-            rootURLs = allRootURLs
-        }
-        guard !rootURLs.isEmpty else { return .ignored }
-        guard allRootURLs.count <= Self.maximumIndexedRootCount else {
-            publishRootLimitFailure(count: allRootURLs.count)
-            return .ignored
-        }
-        let scopePaths = rootURLs.map(\.path)
-        let reconcilesAllRoots = Set(scopePaths) == Set(state.rootPaths)
-        DiagnosticLogger.shared.log(
-            category: "index",
-            event: "index.reconcileRequested",
-            fields: [
-                "reconcilesAllRoots": .publicBool(reconcilesAllRoots),
-                "activityPresentation": .publicString(requestedPresentation.rawValue),
-                "scopeCount": .publicInt(rootURLs.count)
-            ],
-            diagnosticFields: [
-                "scopes": .pathArray(scopePaths)
-            ]
-        )
+        let standardizedRequestedPaths = requestedRootURLs?.map { $0.standardizedFileURL.path }
 
-        var currentGeneration: UInt64?
-        let result = lock.withLock { () -> ReconciliationRequestResult in
+        enum ReconcilePlan {
+            case ignored
+            case exceededRootLimit(Int)
+            case nonStarted(
+                result: ReconciliationRequestResult,
+                scopePaths: [String],
+                reconcilesAllRoots: Bool
+            )
+            case started(
+                rootURLs: [URL],
+                allRootPaths: [String],
+                exclusions: FileExclusionRules,
+                scopePaths: [String],
+                reconcilesAllRoots: Bool,
+                generation: UInt64
+            )
+        }
+
+        let plan = lock.withLock { () -> ReconcilePlan in
+            let rootPaths = roots
+            let exclusions = exclusionRules
+            let allRootURLs = rootPaths.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            let rootURLs: [URL]
+            if let standardizedRequestedPaths {
+                rootURLs = Self.reconciliationScopeURLs(
+                    for: standardizedRequestedPaths,
+                    within: rootPaths
+                )
+            } else {
+                rootURLs = allRootURLs
+            }
+            guard !rootURLs.isEmpty else { return .ignored }
+            guard allRootURLs.count <= Self.maximumIndexedRootCount else {
+                return .exceededRootLimit(allRootURLs.count)
+            }
+            let scopePaths = rootURLs.map(\.path)
+            let reconcilesAllRoots = Set(scopePaths) == Set(rootPaths)
+
             guard !indexing else {
                 let uncoveredScopePaths = uncoveredReconciliationPathsWithoutLock(
                     scopePaths: scopePaths,
                     reconcilesAllRoots: reconcilesAllRoots
                 )
                 guard !uncoveredScopePaths.isEmpty else {
-                    return .coveredByActive
+                    return .nonStarted(
+                        result: .coveredByActive,
+                        scopePaths: scopePaths,
+                        reconcilesAllRoots: reconcilesAllRoots
+                    )
                 }
                 queuePendingReconciliationWithoutLock(
                     scopePaths: reconcilesAllRoots ? scopePaths : uncoveredScopePaths,
                     reconcilesAllRoots: reconcilesAllRoots,
                     activityPresentation: requestedPresentation
                 )
-                return .queued
+                return .nonStarted(
+                    result: .queued,
+                    scopePaths: scopePaths,
+                    reconcilesAllRoots: reconcilesAllRoots
+                )
             }
 
             generation &+= 1
@@ -5134,10 +5368,35 @@ public final class FileIndex: @unchecked Sendable {
             lastUpdated = Date()
             activeReconciliationPaths = Set(scopePaths)
             activeReconciliationIncludesAllRoots = reconcilesAllRoots
-            currentGeneration = generation
-            return .started
+            return .started(
+                rootURLs: rootURLs,
+                allRootPaths: rootPaths,
+                exclusions: exclusions,
+                scopePaths: scopePaths,
+                reconcilesAllRoots: reconcilesAllRoots,
+                generation: generation
+            )
         }
-        guard result == .started, let currentGeneration else {
+
+        switch plan {
+        case .ignored:
+            return .ignored
+        case .exceededRootLimit(let count):
+            publishRootLimitFailure(count: count)
+            return .ignored
+        case let .nonStarted(result, scopePaths, reconcilesAllRoots):
+            DiagnosticLogger.shared.log(
+                category: "index",
+                event: "index.reconcileRequested",
+                fields: [
+                    "reconcilesAllRoots": .publicBool(reconcilesAllRoots),
+                    "activityPresentation": .publicString(requestedPresentation.rawValue),
+                    "scopeCount": .publicInt(scopePaths.count)
+                ],
+                diagnosticFields: [
+                    "scopes": .pathArray(scopePaths)
+                ]
+            )
             let event = result == .coveredByActive ? "index.reconcileCoveredByActive" : "index.reconcileCoalesced"
             DiagnosticLogger.shared.log(
                 category: "index",
@@ -5152,20 +5411,33 @@ public final class FileIndex: @unchecked Sendable {
                 ]
             )
             return result
-        }
-        publishStats()
-
-        indexQueue.async { [weak self] in
-            self?.reconcile(
-                roots: rootURLs,
-                allRootPaths: state.rootPaths,
-                exclusions: state.exclusions,
-                generation: currentGeneration,
-                started: reconcileStarted,
-                activityPresentation: requestedPresentation
+        case let .started(rootURLs, allRootPaths, exclusions, scopePaths, reconcilesAllRoots, currentGeneration):
+            DiagnosticLogger.shared.log(
+                category: "index",
+                event: "index.reconcileRequested",
+                fields: [
+                    "reconcilesAllRoots": .publicBool(reconcilesAllRoots),
+                    "activityPresentation": .publicString(requestedPresentation.rawValue),
+                    "scopeCount": .publicInt(rootURLs.count)
+                ],
+                diagnosticFields: [
+                    "scopes": .pathArray(scopePaths)
+                ]
             )
+            publishStats()
+
+            indexQueue.async { [weak self] in
+                self?.reconcile(
+                    roots: rootURLs,
+                    allRootPaths: allRootPaths,
+                    exclusions: exclusions,
+                    generation: currentGeneration,
+                    started: reconcileStarted,
+                    activityPresentation: requestedPresentation
+                )
+            }
+            return .started
         }
-        return .started
     }
 
     public func update(
@@ -5490,7 +5762,7 @@ public final class FileIndex: @unchecked Sendable {
 
         return scopePaths.filter { scopePath in
             !activeReconciliationPaths.contains { activePath in
-                scopePath == activePath || scopePath.hasPrefix(activePath + "/")
+                Self.path(scopePath, isWithin: activePath)
             }
         }
     }
@@ -5748,7 +6020,7 @@ public final class FileIndex: @unchecked Sendable {
         canPromoteSortedOrder: Bool,
         optimizedSortColumns: Set<SortColumn>
     ) -> Bool {
-        guard canPromoteSortedOrder, parsedQuery.isEmpty, maxResults > 0 else {
+        guard canPromoteSortedOrder, parsedQuery.isEmpty, maxResults > 0, snapshot.resultCount > 0 else {
             return false
         }
         guard optimizedSortColumns.contains(request.sort.column) || request.sort.column == .relevance else {
@@ -5854,9 +6126,12 @@ public final class FileIndex: @unchecked Sendable {
 
         var refreshedResults: [SearchResult] = []
         refreshedResults.reserveCapacity(response.results.count)
+        var alreadyInResponse = Set<String>()
+        alreadyInResponse.reserveCapacity(response.results.count)
         var removedResultCount = 0
         var refreshedResultCount = 0
         for result in response.results {
+            alreadyInResponse.insert(result.record.path)
             guard pendingPathSet.contains(result.record.path) else {
                 refreshedResults.append(result)
                 continue
@@ -5869,7 +6144,7 @@ public final class FileIndex: @unchecked Sendable {
             ) {
             case .missing:
                 removedResultCount += 1
-            case .retry:
+            case .retry, .inaccessible:
                 refreshedResults.append(result)
             case .record(let materialized):
                 if let updated = verifiedResult(materialized, rootPath: result.rootPath) {
@@ -5882,15 +6157,32 @@ public final class FileIndex: @unchecked Sendable {
 
         var candidates: [SearchResult] = []
         let candidateLimit = Self.pendingRefreshSearchResultLimit
+        let metadataDependentSort: Bool = {
+            switch request.sort.column {
+            case .modified, .created, .size, .relevance:
+                return true
+            case .name, .path, .fileExtension, .kind, .volume, .root:
+                return false
+            }
+        }()
         for (offset, path) in pendingExactPaths.enumerated() {
             if offset.isMultiple(of: 64), shouldCancel() {
                 return nil
             }
-            guard currentSnapshot.store.rowID(forPath: path) == nil else { continue }
-
-            let rootPath = rootPaths.first {
-                RootAttributionMatcher.matches(path: path, rootPath: $0)
+            if let existingRow = currentSnapshot.store.rowID(forPath: path) {
+                if alreadyInResponse.contains(path) {
+                    continue
+                }
+                let isExistingResult = currentSnapshot.store.isResultRow(at: existingRow)
+                let wasVisible = request.includeHidden || currentSnapshot.isVisible(at: existingRow)
+                if isExistingResult && wasVisible && !metadataDependentSort {
+                    continue
+                }
             }
+
+            let rootPath = rootPaths
+                .filter { RootAttributionMatcher.matches(path: path, rootPath: $0) }
+                .max { $0.count < $1.count }
             // The cheap path-only prefilter cannot know whether a newly
             // created item is a directory. Verify its real kind after stat.
             let file = Self.pendingRefreshSearchCandidate(path: path, isDirectory: false)
@@ -5954,7 +6246,16 @@ public final class FileIndex: @unchecked Sendable {
         var addedResultCount = 0
         for result in pendingResults {
             if resultsByPath.updateValue(result, forKey: result.record.path) == nil {
-                addedResultCount += 1
+                let wasAlreadyCountedInSnapshot: Bool
+                if let existingRow = currentSnapshot.store.rowID(forPath: result.record.path) {
+                    wasAlreadyCountedInSnapshot = currentSnapshot.store.isResultRow(at: existingRow)
+                        && (request.includeHidden || currentSnapshot.isVisible(at: existingRow))
+                } else {
+                    wasAlreadyCountedInSnapshot = false
+                }
+                if !wasAlreadyCountedInSnapshot {
+                    addedResultCount += 1
+                }
             }
         }
         var results = Array(resultsByPath.values)
@@ -5970,20 +6271,20 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private static func pendingRefreshSearchCandidate(path: String, isDirectory: Bool) -> FileRecord {
-        let name = (path as NSString).lastPathComponent
+        let components = FileRecord.fastPathComponents(for: path)
         return FileRecord(
             id: FileRecord.stableID(for: path),
             path: path,
-            name: name,
-            directoryPath: (path as NSString).deletingLastPathComponent,
-            fileExtension: FuzzyMatcher.normalize((name as NSString).pathExtension),
+            name: components.name,
+            directoryPath: components.directoryPath,
+            fileExtension: FuzzyMatcher.normalize(components.pathExtension),
             sizeBytes: 0,
             modifiedTime: 0,
             createdTime: nil,
             isDirectory: isDirectory,
             isHidden: FileRecord.pathIsHidden(path),
             volumeName: "",
-            normalizedName: FuzzyMatcher.normalize(name),
+            normalizedName: FuzzyMatcher.normalize(components.name),
             normalizedPath: FuzzyMatcher.normalize(path)
         )
     }
@@ -6396,18 +6697,21 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
         var snapshot = snapshotData.snapshot
+        var currentSnapshot = snapshotData.currentSnapshot
+        var pendingExactPaths = snapshotData.pendingExactPaths
+        var rootPaths = snapshotData.rootPaths
         var snapshotRevision = snapshotData.revision
         // Keep allocations and preview budget multipliers bounded for Int.max
         // callers. An extra row distinguishes an unfilled limit from a full page.
-        let boundedMaxResults = min(max(maxResults, 0), snapshot.count + snapshotData.pendingExactPaths.count + 1)
+        var boundedMaxResults = min(max(maxResults, 0), snapshot.count + pendingExactPaths.count + 1)
 
         func finish(_ response: SearchResponse) -> SearchResponse? {
             guard !shouldCancel() else { return nil }
             guard let mergedResponse = mergingPendingExactRefreshes(
                 into: response,
-                pendingExactPaths: snapshotData.pendingExactPaths,
-                currentSnapshot: snapshotData.currentSnapshot,
-                rootPaths: snapshotData.rootPaths,
+                pendingExactPaths: pendingExactPaths,
+                currentSnapshot: currentSnapshot,
+                rootPaths: rootPaths,
                 request: request,
                 parsedQuery: parsedQuery,
                 maxResults: boundedMaxResults,
@@ -6506,14 +6810,27 @@ public final class FileIndex: @unchecked Sendable {
 
             if let installedRevision {
                 snapshot = promotedSnapshot
+                currentSnapshot = promotedSnapshot
                 snapshotRevision = installedRevision
+                boundedMaxResults = min(max(maxResults, 0), snapshot.count + pendingExactPaths.count + 1)
                 publishStats()
             } else {
                 let refreshedSnapshotData = lock.withLock {
-                    (snapshot: searchSnapshot, revision: searchSnapshotRevision)
+                    (
+                        snapshot: searchSnapshot,
+                        revision: searchSnapshotRevision,
+                        pendingExactPaths: pendingRefreshPaths.values.compactMap {
+                            $0.recursivelyScansDirectory ? nil : $0.path
+                        },
+                        rootPaths: roots
+                    )
                 }
                 snapshot = refreshedSnapshotData.snapshot
+                currentSnapshot = refreshedSnapshotData.snapshot
+                pendingExactPaths = refreshedSnapshotData.pendingExactPaths
+                rootPaths = refreshedSnapshotData.rootPaths
                 snapshotRevision = refreshedSnapshotData.revision
+                boundedMaxResults = min(max(maxResults, 0), snapshot.count + pendingExactPaths.count + 1)
             }
         }
 
@@ -6542,9 +6859,9 @@ public final class FileIndex: @unchecked Sendable {
             guard let onProgress, !shouldCancel(),
                   let refreshed = mergingPendingExactRefreshes(
                     into: response,
-                    pendingExactPaths: snapshotData.pendingExactPaths,
-                    currentSnapshot: snapshotData.currentSnapshot,
-                    rootPaths: snapshotData.rootPaths,
+                    pendingExactPaths: pendingExactPaths,
+                    currentSnapshot: currentSnapshot,
+                    rootPaths: rootPaths,
                     request: request,
                     parsedQuery: parsedQuery,
                     maxResults: boundedMaxResults,
@@ -6555,16 +6872,18 @@ public final class FileIndex: @unchecked Sendable {
 
         if let rankedLiterals {
             let settlesResults = rankedLiterals.totalMatches >= boundedMaxResults
-                && snapshotData.pendingExactPaths.isEmpty && allowsRankedCompletion
-            let response = rankedLiterals.response(
-                snapshot: snapshot,
-                started: started,
-                snapshotRevision: snapshotRevision,
-                completeness: settlesResults ? .topResultsComplete : .partial,
-                shouldCancel: shouldCancel
-            )
-            if settlesResults { return finish(response) }
-            if rankedLiterals.totalMatches > 0 { publishProgress(response) }
+                && pendingExactPaths.isEmpty && allowsRankedCompletion
+            if settlesResults || (onProgress != nil && rankedLiterals.totalMatches > 0) {
+                let response = rankedLiterals.response(
+                    snapshot: snapshot,
+                    started: started,
+                    snapshotRevision: snapshotRevision,
+                    completeness: settlesResults ? .topResultsComplete : .partial,
+                    shouldCancel: shouldCancel
+                )
+                if settlesResults { return finish(response) }
+                publishProgress(response)
+            }
         }
 
         var matches: [SearchMatch] = rankedLiterals?.matches ?? []
@@ -6663,6 +6982,9 @@ public final class FileIndex: @unchecked Sendable {
                     }
 
                     scannedRows += 1
+                    guard snapshot.store.isResultRow(at: index) else {
+                        continue
+                    }
                     guard request.includeHidden || snapshot.isVisible(at: index) else {
                         continue
                     }
@@ -7194,6 +7516,7 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         if (matches.isEmpty || matches.contains { snapshot.store.isDirectory(at: $0.rowID) }),
+           matches.count < maxResults,
            term.field != .name, !budget.isExhausted,
            let componentIndex = snapshot.componentGramIndex {
             let index: MappedIntPostingIndex
@@ -8027,7 +8350,7 @@ public final class FileIndex: @unchecked Sendable {
             }
         }
 
-        let depthPenalty = FuzzyMatcher.pathDepthPenalty(snapshot.store.path(at: rowID))
+        let depthPenalty = min(snapshot.store.pathSlashCount(at: rowID) * 4, 120)
         let hiddenPenalty = snapshot.store.isHidden(at: rowID) ? 35 : 0
         let finalScore = totalScore - depthPenalty - hiddenPenalty
         if parsedQuery.positive.isEmpty {
@@ -8081,7 +8404,7 @@ public final class FileIndex: @unchecked Sendable {
     ) -> MatchExplanation? {
         switch part {
         case .text(let field, let pattern, let mode):
-            if mode == .wildcard {
+            if mode == .wildcard || tokenContainsPathSeparator(pattern.token) {
                 return FuzzyMatcher.explain(
                     record: snapshot.view(at: rowID),
                     parsedQuery: FuzzyMatcher.ParsedQuery(
@@ -8090,7 +8413,7 @@ public final class FileIndex: @unchecked Sendable {
                     )
                 )
             }
-            let token = mode == .wildcard ? cheapWildcardLiteralToken(pattern.token) : pattern.token
+            let token = pattern.token
             guard !token.isEmpty else { return nil }
             if field != .path,
                let nameExplanation = cheapLiteralNameExplanation(
@@ -8378,7 +8701,7 @@ public final class FileIndex: @unchecked Sendable {
             }
         }
 
-        guard !shouldCancel() else { return nil }
+        guard !shouldCancel(), !matches.isEmpty else { return nil }
         let elapsed = Date().timeIntervalSince(started)
         return SearchResponse(
             results: materialize(matches, from: snapshot, shouldCancel: shouldCancel),
@@ -8440,7 +8763,7 @@ public final class FileIndex: @unchecked Sendable {
             }
         }
 
-        guard !shouldCancel() else { return nil }
+        guard !shouldCancel(), !matches.isEmpty else { return nil }
         let elapsed = Date().timeIntervalSince(started)
         var indexesUsed: Set<SearchIndexUse> = [.modifiedOrder]
         if !request.includeHidden {
@@ -9458,11 +9781,11 @@ public final class FileIndex: @unchecked Sendable {
         let shortFuzzy = mode == .fuzzy && tokenBytes.count <= 3
         let isPreview = request.mode == .interactivePreview
 
+        let usesShortFuzzyPathExpansion = field != .name && shortFuzzy && (!isPreview || field == .path)
         var intervals: [RowInterval] = []
         var directNameRows = Array(repeating: UInt8(0), count: snapshot.count)
         var directNameRowIDs: [Int] = []
         if field != .name {
-            let usesShortFuzzyPathExpansion = shortFuzzy && (!isPreview || field == .path)
             guard let pathIntervals = snapshot.componentPathIntervalSet(
                 containing: pattern.token,
                 tokenBytes: tokenBytes,
@@ -9522,7 +9845,7 @@ public final class FileIndex: @unchecked Sendable {
         let rowSet = RowIntervalSet.build(intervals)
         guard !rowSet.isEmpty else { return nil }
 
-        if let selected = nameSortedComponentPathIntervalMatches(
+        if !usesShortFuzzyPathExpansion, let selected = nameSortedComponentPathIntervalMatches(
             snapshot: snapshot,
             rowSet: rowSet,
             directNameRows: directNameRows,
@@ -9534,6 +9857,9 @@ public final class FileIndex: @unchecked Sendable {
             maxResults: maxResults,
             shouldCancel: shouldCancel
         ) {
+            if selected.matches.isEmpty {
+                return nil
+            }
             let elapsed = Date().timeIntervalSince(started)
             let candidateCount = rowSet.intervals.reduce(0) { $0 + max($1.end - $1.start, 0) }
             return SearchResponse(
@@ -9569,6 +9895,29 @@ public final class FileIndex: @unchecked Sendable {
             }
         }
 
+        func componentExplanation(at rowID: Int) -> MatchExplanation? {
+            if directNameRows[rowID] != 0, field != .path, let nameExplanation = cheapIndexedNameExplanation(
+                snapshot: snapshot,
+                rowID: rowID,
+                token: pattern.token,
+                mode: mode
+            ) {
+                return nameExplanation
+            }
+            if field != .name, let pathExplanation = cheapIndexedPathExplanation(
+                snapshot: snapshot,
+                rowID: rowID,
+                token: pattern.token,
+                mode: mode
+            ) {
+                return pathExplanation
+            }
+            if usesShortFuzzyPathExpansion || (directNameRows[rowID] != 0 && mode == .fuzzy) {
+                return FuzzyMatcher.explain(record: snapshot.view(at: rowID), parsedQuery: parsedQuery)
+            }
+            return nil
+        }
+
         for interval in rowSet.intervals {
             for rowID in interval.start..<interval.end {
                 if rowID & 511 == 0, shouldCancel() {
@@ -9577,22 +9926,7 @@ public final class FileIndex: @unchecked Sendable {
                 guard rowID >= 0, rowID < snapshot.count else { continue }
                 guard snapshot.store.isResultRow(at: rowID) else { continue }
                 guard request.includeHidden || snapshot.isVisible(at: rowID) else { continue }
-                let explanation: MatchExplanation
-                if directNameRows[rowID] != 0, field != .path, let nameExplanation = cheapIndexedNameExplanation(
-                        snapshot: snapshot,
-                        rowID: rowID,
-                        token: pattern.token,
-                        mode: mode
-                    ) {
-                    explanation = nameExplanation
-                } else if field != .name, let pathExplanation = cheapIndexedPathExplanation(
-                        snapshot: snapshot,
-                        rowID: rowID,
-                        token: pattern.token,
-                        mode: mode
-                    ) {
-                    explanation = pathExplanation
-                } else {
+                guard let explanation = componentExplanation(at: rowID) else {
                     continue
                 }
 
@@ -9628,22 +9962,7 @@ public final class FileIndex: @unchecked Sendable {
 
             for qualityCode in stride(from: qualityBuckets.count - 1, through: 0, by: -1) {
                 for rowID in qualityBuckets[qualityCode] {
-                    let explanation: MatchExplanation
-                    if directNameRows[rowID] != 0, field != .path, let nameExplanation = cheapIndexedNameExplanation(
-                        snapshot: snapshot,
-                        rowID: rowID,
-                        token: pattern.token,
-                        mode: mode
-                    ) {
-                        explanation = nameExplanation
-                    } else if let pathExplanation = cheapIndexedPathExplanation(
-                            snapshot: snapshot,
-                            rowID: rowID,
-                            token: pattern.token,
-                            mode: mode
-                        ) {
-                        explanation = pathExplanation
-                    } else {
+                    guard let explanation = componentExplanation(at: rowID) else {
                         continue
                     }
 
@@ -9661,6 +9980,8 @@ public final class FileIndex: @unchecked Sendable {
         } else {
             sortAndLimitMatches()
         }
+
+        guard !matches.isEmpty else { return nil }
 
         let elapsed = Date().timeIntervalSince(started)
         let candidateCount = rowSet.intervals.reduce(0) { $0 + max($1.end - $1.start, 0) }
@@ -10616,7 +10937,54 @@ public final class FileIndex: @unchecked Sendable {
             return nil
         }
 
-        var included = Array(repeating: UInt8(0), count: snapshot.count)
+        let useDirectSmallCandidatePath: Bool
+        if request.sort.column == .relevance {
+            useDirectSmallCandidatePath = candidates.count <= max(maxResults * 4, 4_096)
+        } else if maxResults == 0 {
+            useDirectSmallCandidatePath = candidates.count <= 4_096
+        } else {
+            useDirectSmallCandidatePath = candidates.count <= 4_096
+                && candidates.count * 4 < snapshot.count
+                && Int64(candidates.count) * Int64(candidates.count)
+                    < Int64(maxResults) * Int64(snapshot.count)
+        }
+        if useDirectSmallCandidatePath {
+            var seen = Set<Int>()
+            seen.reserveCapacity(candidates.count)
+            var matches: [SearchMatch] = []
+            matches.reserveCapacity(min(candidates.count, maxResults > 0 ? candidates.count : 0))
+            var total = 0
+            var scannedRows = 0
+            for (offset, candidate) in candidates.enumerated() {
+                if offset.isMultiple(of: 512), shouldCancel() {
+                    return nil
+                }
+                let rowID = Int(candidate)
+                guard rowID >= 0, rowID < snapshot.count else { continue }
+                guard snapshot.store.isResultRow(at: rowID) else { continue }
+                guard request.includeHidden || snapshot.isVisible(at: rowID) else { continue }
+                guard seen.insert(rowID).inserted else { continue }
+                total += 1
+                guard maxResults > 0 else { continue }
+                scannedRows += 1
+                guard let explanation = FuzzyMatcher.explain(record: snapshot.view(at: rowID), parsedQuery: parsedQuery) else {
+                    continue
+                }
+                matches.append(SearchMatch(rowID: rowID, score: explanation.score, match: explanation))
+            }
+            guard !shouldCancel() else { return nil }
+            if maxResults > 0 {
+                matches.sort {
+                    compare($0, $1, snapshot: snapshot, sort: request.sort, queryIsEmpty: false)
+                }
+                if matches.count > maxResults {
+                    matches.removeSubrange(maxResults..<matches.count)
+                }
+            }
+            return NameSortedSelection(matches: matches, total: total, scannedRowCount: scannedRows)
+        }
+
+        var included = PackedRowBitSet(bitCount: snapshot.count)
         var total = 0
         for (offset, candidate) in candidates.enumerated() {
             if offset.isMultiple(of: 512), shouldCancel() {
@@ -10627,8 +10995,7 @@ public final class FileIndex: @unchecked Sendable {
             guard rowID >= 0, rowID < snapshot.count else { continue }
             guard snapshot.store.isResultRow(at: rowID) else { continue }
             guard request.includeHidden || snapshot.isVisible(at: rowID) else { continue }
-            guard included[rowID] == 0 else { continue }
-            included[rowID] = 1
+            guard included.insert(rowID) else { continue }
             total += 1
         }
 
@@ -10649,7 +11016,7 @@ public final class FileIndex: @unchecked Sendable {
                 requiresFilledResults: request.mode == .interactivePreview,
                 shouldCancel: shouldCancel,
                 candidateContains: { rowID in
-                    included[rowID] != 0
+                    included.contains(rowID)
                 },
                 explanation: { rowID in
                     FuzzyMatcher.explain(record: snapshot.view(at: rowID), parsedQuery: parsedQuery)
@@ -10681,8 +11048,8 @@ public final class FileIndex: @unchecked Sendable {
 
             let rowID = Int(candidate)
             guard rowID >= 0, rowID < snapshot.count else { continue }
-            guard included[rowID] != 0 else { continue }
-            included[rowID] = 0
+            guard included.contains(rowID) else { continue }
+            included.remove(rowID)
             scannedRows += 1
             guard let explanation = FuzzyMatcher.explain(record: snapshot.view(at: rowID), parsedQuery: parsedQuery) else {
                 continue
@@ -10734,9 +11101,7 @@ public final class FileIndex: @unchecked Sendable {
     ) -> NameSortedSelection? {
         let ascending = request.sort.ascending
         if maxResults > 0, !snapshot.nameAscending.isEmpty {
-            var included = Array(repeating: UInt8(0), count: snapshot.count)
-            var explanations: [Int: MatchExplanation] = [:]
-            explanations.reserveCapacity(min(candidates.count, maxResults * 8))
+            var included = PackedRowBitSet(bitCount: snapshot.count)
             var total = 0
             for (offset, candidate) in candidates.enumerated() {
                 if offset.isMultiple(of: 512), shouldCancel() {
@@ -10747,12 +11112,11 @@ public final class FileIndex: @unchecked Sendable {
                 guard rowID >= 0, rowID < snapshot.count else { continue }
                 guard snapshot.store.isResultRow(at: rowID) else { continue }
                 guard request.includeHidden || snapshot.isVisible(at: rowID) else { continue }
-                guard included[rowID] == 0 else { continue }
-                guard let explanation = FuzzyMatcher.explain(record: snapshot.view(at: rowID), parsedQuery: parsedQuery) else {
+                guard !included.contains(rowID) else { continue }
+                guard FuzzyMatcher.score(record: snapshot.view(at: rowID), parsedQuery: parsedQuery) != nil else {
                     continue
                 }
-                included[rowID] = 1
-                explanations[rowID] = explanation
+                included.insert(rowID)
                 total += 1
             }
 
@@ -10767,8 +11131,8 @@ public final class FileIndex: @unchecked Sendable {
                 if offset.isMultiple(of: 512), shouldCancel() {
                     return nil
                 }
-                guard included[rowID] != 0 else { continue }
-                let explanation = explanations[rowID]
+                guard included.contains(rowID) else { continue }
+                let explanation = FuzzyMatcher.explain(record: snapshot.view(at: rowID), parsedQuery: parsedQuery)
                 matches.append(SearchMatch(rowID: rowID, score: explanation?.score ?? 0, match: explanation))
                 if matches.count == maxResults {
                     break
@@ -11200,6 +11564,13 @@ public final class FileIndex: @unchecked Sendable {
         record.isHidden || FileRecord.pathIsHidden(record.path)
     }
 
+    private static func isKindOnlyClause(_ clause: FuzzyMatcher.QueryClause) -> Bool {
+        !clause.alternatives.isEmpty && clause.alternatives.allSatisfy {
+            if case .kind = $0 { return true }
+            return false
+        }
+    }
+
     private static func candidateIndices(
         snapshot: SearchSnapshot,
         parsedQuery: FuzzyMatcher.ParsedQuery,
@@ -11207,13 +11578,19 @@ public final class FileIndex: @unchecked Sendable {
     ) -> [Int32]? {
         var candidates: [Int32]?
         var foundUsableClause = false
+        let hasSelectiveClause = parsedQuery.positive.contains { !isKindOnlyClause($0) }
 
         for clause in parsedQuery.positive {
+            guard !shouldCancel() else { return nil }
+            if hasSelectiveClause, isKindOnlyClause(clause) {
+                continue
+            }
             guard let clauseCandidates = candidateIndices(
                 snapshot: snapshot,
                 clause: clause,
                 shouldCancel: shouldCancel
             ) else {
+                if shouldCancel() { return nil }
                 continue
             }
 
@@ -11223,13 +11600,53 @@ public final class FileIndex: @unchecked Sendable {
             }
 
             if let current = candidates {
-                candidates = SortedPostingLists.intersection(current, clauseCandidates, shouldCancel: shouldCancel)
+                guard let intersected = SortedPostingLists.intersection(
+                    current,
+                    clauseCandidates,
+                    shouldCancel: shouldCancel
+                ) else {
+                    return nil
+                }
+                candidates = intersected
             } else {
                 candidates = clauseCandidates
             }
 
             if candidates?.isEmpty == true {
                 return []
+            }
+        }
+
+        if !foundUsableClause, hasSelectiveClause {
+            for clause in parsedQuery.positive where isKindOnlyClause(clause) {
+                guard !shouldCancel() else { return nil }
+                guard let clauseCandidates = candidateIndices(
+                    snapshot: snapshot,
+                    clause: clause,
+                    shouldCancel: shouldCancel
+                ) else {
+                    if shouldCancel() { return nil }
+                    continue
+                }
+                foundUsableClause = true
+                guard !clauseCandidates.isEmpty else {
+                    return []
+                }
+                if let current = candidates {
+                    guard let intersected = SortedPostingLists.intersection(
+                        current,
+                        clauseCandidates,
+                        shouldCancel: shouldCancel
+                    ) else {
+                        return nil
+                    }
+                    candidates = intersected
+                } else {
+                    candidates = clauseCandidates
+                }
+                if candidates?.isEmpty == true {
+                    return []
+                }
             }
         }
 
@@ -11421,6 +11838,7 @@ public final class FileIndex: @unchecked Sendable {
         var candidates: [Int32]?
 
         for fragment in fragments {
+            guard !shouldCancel() else { return nil }
             guard let fragmentCandidates = candidateIndices(
                 snapshot: snapshot,
                 fragment: fragment,
@@ -11435,11 +11853,14 @@ public final class FileIndex: @unchecked Sendable {
             }
 
             if let current = candidates {
-                candidates = SortedPostingLists.intersection(
+                guard let intersected = SortedPostingLists.intersection(
                     current,
                     fragmentCandidates,
                     shouldCancel: shouldCancel
-                )
+                ) else {
+                    return nil
+                }
+                candidates = intersected
             } else {
                 candidates = fragmentCandidates
             }
@@ -11713,7 +12134,7 @@ public final class FileIndex: @unchecked Sendable {
         let nonSeparatorBytes = tokenBytes.filter { !isQueryComponentSeparatorByte($0) }
         let distinctNonSeparatorBytes = distinctBytes(in: nonSeparatorBytes)
         guard !distinctNonSeparatorBytes.isEmpty else {
-            return exactCandidates
+            return nil
         }
 
         let allowedMissing = tokenBytes.count <= 5 ? 1 : 2
@@ -12011,7 +12432,23 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public func deleteSnapshot() {
-        lock.withLock {
+        let (drainedPendingWorks, drainedDurabilityCompletions) = lock.withLock {
+            () -> ([PendingRefreshWork], [PendingRefreshCompletion]) in
+            generation &+= 1
+            persistRevision &+= 1
+            refreshDrainScheduleGeneration &+= 1
+            isRefreshDrainScheduled = false
+            scheduledRefreshDrainPriority = nil
+            scheduledRefreshDrainDeadline = nil
+            activePathGramBuildGeneration = nil
+            let pendingWorks = Array(pendingRefreshPaths.values)
+            pendingRefreshPaths.removeAll(keepingCapacity: false)
+            let durabilityCompletions = pendingDurabilityCompletions
+            pendingDurabilityCompletions.removeAll(keepingCapacity: false)
+            clearSnapshotDurabilityPendingWithoutLock()
+            pendingReconciliationPaths.removeAll(keepingCapacity: false)
+            pendingReconciliationIncludesAllRoots = false
+            isReconciliationDrainScheduled = false
             recordsByPath.removeAll(keepingCapacity: true)
             clearOptimizedSearchFallbackWithoutLock()
             searchSnapshot = .empty
@@ -12022,6 +12459,8 @@ public final class FileIndex: @unchecked Sendable {
             updating = false
             activityPresentation = .foreground
             clearActiveReconciliationWithoutLock()
+            structuralDelta = nil
+            clearStructuralDeltaCompactionWithoutLock()
             phase = .idle
             discoveredCount = 0
             searchableCount = 0
@@ -12030,17 +12469,21 @@ public final class FileIndex: @unchecked Sendable {
             activeOperationStartedAt = nil
             lastCheckpointAt = nil
             resumedFromCheckpoint = false
-            persistRevision &+= 1
+            return (pendingWorks, durabilityCompletions)
         }
-        try? fileManager.removeItem(at: snapshotURL)
-        try? structuralDeltaStore.clear()
-        lock.withLock {
-            structuralDelta = nil
-            clearStructuralDeltaCompactionWithoutLock()
+        wakeBackgroundReconciliation()
+        Self.completeSupersededPendingRefreshWorks(drainedPendingWorks)
+        for completion in drainedDurabilityCompletions {
+            completion.completeOnePath()
+        }
+        snapshotPackageLock.withLock {
+            try? fileManager.removeItem(at: snapshotURL)
+            try? structuralDeltaStore.clear()
         }
         removeScanCheckpoint()
         cleanupObsoleteIndexFiles()
-        cleanupStaleTemporaryFiles()
+        cleanupStaleTemporaryFiles(olderThan: 0)
+        invalidateStorageInsightsCache()
         publishStats()
     }
 
@@ -12236,6 +12679,8 @@ public final class FileIndex: @unchecked Sendable {
                 reconcileIndexedRootsInBackground(activityPresentation: .foreground)
                 indexQueue.async { [weak self] in
                     guard let self else { return }
+                    let hasExternalHandler = self.lock.withLock { self.backgroundReconciliationHandler != nil }
+                    guard hasExternalHandler else { return }
                     let stats = self.currentStats()
                     guard stats.phase == .ready, stats.status.hasPrefix("Reconciled") else { return }
                     self.requestBackgroundReconciliation()
@@ -12254,6 +12699,7 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func rebuild(roots rootURLs: [URL], mode: RebuildMode, generation currentGeneration: UInt64, started: Date) {
+        guard isCurrentGeneration(currentGeneration) else { return }
         let maintenanceMeasurement = MaintenanceMeasurement(startedAt: started)
         let jobID = beginIndexJob("rebuild")
         defer { endIndexJob("rebuild", jobID: jobID) }
@@ -12369,6 +12815,7 @@ public final class FileIndex: @unchecked Sendable {
         started: Date,
         activityPresentation: IndexActivityPresentation
     ) {
+        guard isCurrentGeneration(currentGeneration) else { return }
         let maintenanceMeasurement = MaintenanceMeasurement(startedAt: started)
         let jobID = beginIndexJob("reconcile")
         defer { endIndexJob("reconcile", jobID: jobID) }
@@ -12487,6 +12934,7 @@ public final class FileIndex: @unchecked Sendable {
                 scannedRootPaths: scannedRootPaths,
                 scanDelta: reconciliationDelta,
                 generation: currentGeneration,
+                activityPresentation: activityPresentation,
                 completionStatusPrefix: activityPresentation == .backgroundCatchUp ? "Caught up" : "Reconciled",
                 operationStartedAt: started,
                 memoryTelemetryContext: telemetryContext
@@ -12522,6 +12970,7 @@ public final class FileIndex: @unchecked Sendable {
         scannedRootPaths: [String],
         scanDelta: ReconciliationScanDelta,
         generation currentGeneration: UInt64,
+        activityPresentation: IndexActivityPresentation,
         completionStatusPrefix: String,
         operationStartedAt: Date,
         memoryTelemetryContext: MemoryTelemetryContext
@@ -12546,20 +12995,24 @@ public final class FileIndex: @unchecked Sendable {
         if reconcilesAllRows {
             guard collectMissingRows(in: 0..<previousSnapshot.count) else { return false }
         } else {
+            var unresolvedScopes: [String] = []
             for scope in scannedRootPaths {
                 if let rows = previousSnapshot.store.rowIDs(inSubtreeAtPath: scope) {
                     guard collectMissingRows(in: rows) else { return false }
                     continue
                 }
-
+                unresolvedScopes.append(scope)
+            }
+            if !unresolvedScopes.isEmpty {
+                let unresolvedSet = Set(unresolvedScopes)
+                let includesRootSlash = unresolvedSet.contains("/")
                 for rowID in 0..<previousSnapshot.count {
                     if rowID.isMultiple(of: 4_096), !isCurrentGeneration(currentGeneration) {
                         return false
                     }
                     guard previousSnapshot.store.isResultRow(at: rowID) else { continue }
-                    let path = previousSnapshot.store.path(at: rowID)
-                    if (path == scope || path.hasPrefix(scope + "/")),
-                       !scanDelta.observedBaselineRows.contains(rowID) {
+                    guard !scanDelta.observedBaselineRows.contains(rowID) else { continue }
+                    if includesRootSlash || Self.path(previousSnapshot.store.path(at: rowID), matchesAnyPrefixIn: unresolvedSet) {
                         deletedRows.insert(rowID)
                     }
                 }
@@ -12664,7 +13117,13 @@ public final class FileIndex: @unchecked Sendable {
             durableCompositeState = indexedCompositeState
         case .unavailable:
             do {
-                durableSnapshot = try persistStandaloneReconciliationSnapshot(snapshot)
+                guard let persisted = try persistStandaloneReconciliationSnapshot(
+                    snapshot,
+                    generation: currentGeneration
+                ) else {
+                    return false
+                }
+                durableSnapshot = persisted
                 durableCompositeState = nil
             } catch {
                 failIndexing(
@@ -12737,8 +13196,9 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func persistStandaloneReconciliationSnapshot(
-        _ snapshot: SearchSnapshot
-    ) throws -> SearchSnapshot {
+        _ snapshot: SearchSnapshot,
+        generation currentGeneration: UInt64
+    ) throws -> SearchSnapshot? {
         let settings = lock.withLock {
             (
                 roots: roots,
@@ -12747,10 +13207,11 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
         var persistedSnapshot: SearchSnapshot?
-        _ = try persistMappedSnapshot(
+        let mappedStore = try persistMappedSnapshot(
             roots: settings.roots,
             exclusionPatterns: settings.exclusionPatterns,
-            store: snapshot.store
+            store: snapshot.store,
+            shouldInstall: { [self] in isCurrentGeneration(currentGeneration) }
         ) { mappedStore, packageURL in
             let rebasedSnapshot = snapshot.rebasedForMappedPersistence(
                 store: mappedStore,
@@ -12760,6 +13221,7 @@ public final class FileIndex: @unchecked Sendable {
             try persistSearchStructures(for: rebasedSnapshot, packageURL: packageURL)
             persistedSnapshot = rebasedSnapshot
         }
+        guard mappedStore != nil else { return nil }
         guard let persistedSnapshot else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -12864,6 +13326,8 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
+        var unreadableRootCount = 0
+        var readableRootCount = 0
         if checkpoint == nil {
             let rootVolumeNameCache = ScanVolumeNameCache()
             var rootInstrumentation = FileExclusionQuery.Instrumentation()
@@ -12872,10 +13336,13 @@ public final class FileIndex: @unchecked Sendable {
                 switch retryingFileSystemRecordLookup(for: root, volumeNameCache: rootVolumeNameCache) {
                 case .record(let candidate):
                     rootCandidate = candidate
+                    readableRootCount += 1
                 case .missing:
                     logSkippedRoot(root, reason: "missing")
                     continue
-                case .retry(let error):
+                case .inaccessible(let error), .retry(let error):
+                    unreadableRootCount += 1
+                    state.recordUnreadablePath(root.path, isDirectory: true)
                     logFullScanTraversalFailure(path: root.path, error: error)
                     logSkippedRoot(root, reason: "unreadable")
                     continue
@@ -12904,6 +13371,9 @@ public final class FileIndex: @unchecked Sendable {
                 }
             }
             exclusionInstrumentationAccumulator.add(rootInstrumentation)
+            if reconciliationBaselineStore == nil, !rootURLs.isEmpty, readableRootCount == 0, unreadableRootCount > 0 {
+                return nil
+            }
         }
 
         let workers = DispatchGroup()
@@ -13008,7 +13478,8 @@ public final class FileIndex: @unchecked Sendable {
                                     candidate = recordCandidate
                                 case .missing:
                                     return
-                                case .retry(let error):
+                                case .inaccessible(let error), .retry(let error):
+                                    state.recordUnreadablePath(child.path, isDirectory: child.hasDirectoryPath)
                                     self.logFullScanTraversalFailure(path: child.path, error: error)
                                     return
                                 }
@@ -13056,6 +13527,7 @@ public final class FileIndex: @unchecked Sendable {
                             state.markStopped()
                             break scanLoop
                         case .retry(let error):
+                            state.recordUnreadablePath(directory.path, isDirectory: true)
                             self.logFullScanTraversalFailure(path: directory.path, error: error)
                             break
                         }
@@ -13440,32 +13912,36 @@ public final class FileIndex: @unchecked Sendable {
                     activeIndexJobs: self.currentActiveIndexJobCount(),
                     context: memoryTelemetryContext
                 )
-                guard self.lock.withLock({
-                    self.generation == currentGeneration
-                        && self.searchSnapshotRevision == baseSnapshotRevision
-                }) else {
+                let didApply = try self.snapshotPackageLock.withLock { () -> Bool in
+                    guard self.lock.withLock({
+                        self.generation == currentGeneration
+                            && self.searchSnapshotRevision == baseSnapshotRevision
+                    }) else {
+                        return false
+                    }
+                    try self.atomicallyInstallItem(at: packageURL, to: self.snapshotURL)
+                    self.removePersistedMetadataOverlay()
+                    try? self.structuralDeltaStore.clear()
+                    return self.lock.withLock { () -> Bool in
+                        guard self.generation == currentGeneration,
+                              self.searchSnapshotRevision == baseSnapshotRevision else { return false }
+                        self.structuralDelta = nil
+                        self.clearStructuralDeltaCompactionWithoutLock()
+                        self.clearSnapshotDurabilityPendingWithoutLock()
+                        self.searchSnapshot = optimizedSnapshot
+                        self.searchSnapshotRevision &+= 1
+                        self.optimizedCount = optimizedSnapshot.isOptimizedForSearch ? optimizedSnapshot.resultCount : 0
+                        self.lastUpdated = Date()
+                        return true
+                    }
+                }
+                guard didApply else {
                     try? self.fileManager.removeItem(at: packageURL)
+                    self.markReadySnapshotDurabilityPendingIfNeeded()
                     logCancellation(reason: "staleBeforeInstall")
                     return
                 }
-                try self.replaceMappedSnapshotPackageOnDisk(packageURL)
-                let didApply = self.lock.withLock { () -> Bool in
-                    guard self.generation == currentGeneration,
-                          self.searchSnapshotRevision == baseSnapshotRevision else { return false }
-                    self.structuralDelta = nil
-                    self.clearStructuralDeltaCompactionWithoutLock()
-                    self.clearSnapshotDurabilityPendingWithoutLock()
-                    self.searchSnapshot = optimizedSnapshot
-                    self.searchSnapshotRevision &+= 1
-                    self.optimizedCount = optimizedSnapshot.isOptimizedForSearch ? optimizedSnapshot.resultCount : 0
-                    self.lastUpdated = Date()
-                    return true
-                }
-                guard didApply else {
-                    self.markReadySnapshotDurabilityPendingIfNeeded()
-                    logCancellation(reason: "staleAfterInstall")
-                    return
-                }
+                self.completePendingDurabilityCompletions()
                 self.finishMappedSnapshotInstallation()
                 MemoryTelemetry.log(
                     "rebuild.deferredOptimize.installMappedSnapshot.end",
@@ -13581,6 +14057,11 @@ public final class FileIndex: @unchecked Sendable {
 
         do {
             let packageURL = SnapshotLayout.temporaryPackageURL(in: supportDirectory)
+            defer {
+                if fileManager.fileExists(atPath: packageURL.path) {
+                    try? fileManager.removeItem(at: packageURL)
+                }
+            }
             let snapshotSettings = lock.withLock {
                 (
                     roots: roots,
@@ -13696,6 +14177,11 @@ public final class FileIndex: @unchecked Sendable {
 
         do {
             let packageURL = SnapshotLayout.temporaryPackageURL(in: supportDirectory)
+            defer {
+                if fileManager.fileExists(atPath: packageURL.path) {
+                    try? fileManager.removeItem(at: packageURL)
+                }
+            }
             let snapshotSettings = lock.withLock {
                 (
                     roots: roots,
@@ -13757,6 +14243,12 @@ public final class FileIndex: @unchecked Sendable {
         operationStartedAt: Date?,
         memoryTelemetryContext: MemoryTelemetryContext
     ) {
+        defer {
+            if fileManager.fileExists(atPath: pendingMappedPackageURL.path) {
+                try? fileManager.removeItem(at: pendingMappedPackageURL)
+            }
+        }
+        guard isCurrentGeneration(currentGeneration) else { return }
         var snapshot = SearchSnapshot(store: mappedStore, buildsSearchStructures: false)
         MemoryTelemetry.log(
             "optimize.mappedSnapshot.created",
@@ -13775,6 +14267,7 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
+        guard isCurrentGeneration(currentGeneration) else { return }
         MemoryTelemetry.log(
             "optimize.nameGrams.begin",
             records: Self.countOnlyMetrics(for: snapshot.store),
@@ -14035,32 +14528,35 @@ public final class FileIndex: @unchecked Sendable {
             generation: currentGeneration
         )
 
+        let didFinish: Bool
         do {
-            try persistSearchStructures(for: snapshot, packageURL: snapshotURL)
+            didFinish = try snapshotPackageLock.withLock { () -> Bool in
+                guard isCurrentGeneration(currentGeneration) else { return false }
+                try persistSearchStructures(for: snapshot, packageURL: snapshotURL)
+                return lock.withLock { () -> Bool in
+                    guard generation == currentGeneration else {
+                        return false
+                    }
+
+                    searchSnapshot = snapshot
+                    searchSnapshotRevision &+= 1
+                    indexing = false
+                    reconciling = false
+                    updating = false
+                    phase = .ready
+                    discoveredCount = snapshot.resultCount
+                    searchableCount = snapshot.resultCount
+                    optimizedCount = snapshot.resultCount
+                    status = "Loaded \(snapshot.resultCount) indexed files"
+                    lastUpdated = Date()
+                    activeOperationStartedAt = nil
+                    resumedFromCheckpoint = false
+                    return true
+                }
+            }
         } catch {
             failIndexing("Could not save optimized search index: \(error.localizedDescription)", generation: currentGeneration)
             return
-        }
-
-        let didFinish = lock.withLock { () -> Bool in
-            guard generation == currentGeneration else {
-                return false
-            }
-
-            searchSnapshot = snapshot
-            searchSnapshotRevision &+= 1
-            indexing = false
-            reconciling = false
-            updating = false
-            phase = .ready
-            discoveredCount = snapshot.resultCount
-            searchableCount = snapshot.resultCount
-            optimizedCount = snapshot.resultCount
-            status = "Loaded \(snapshot.resultCount) indexed files"
-            lastUpdated = Date()
-            activeOperationStartedAt = nil
-            resumedFromCheckpoint = false
-            return true
         }
 
         if didFinish {
@@ -14104,6 +14600,7 @@ public final class FileIndex: @unchecked Sendable {
                 return false
             }
             activePathGramBuildGeneration = currentGeneration
+            inFlightPathGramBuildCount += 1
             return true
         }
         guard didMarkActive else { return }
@@ -14116,6 +14613,7 @@ public final class FileIndex: @unchecked Sendable {
                     if self.activePathGramBuildGeneration == currentGeneration {
                         self.activePathGramBuildGeneration = nil
                     }
+                    self.inFlightPathGramBuildCount = max(self.inFlightPathGramBuildCount - 1, 0)
                 }
                 self.endIndexJob("pathGramBuild", jobID: jobID)
             }
@@ -14203,10 +14701,7 @@ public final class FileIndex: @unchecked Sendable {
             return
         }
 
-        let stagedURL = supportDirectory.appendingPathComponent(
-            "path-postings-\(UUID().uuidString).tmp",
-            isDirectory: false
-        )
+        let stagedURL = SnapshotLayout.temporaryPathPostingsURL(in: supportDirectory)
         defer { try? fileManager.removeItem(at: stagedURL) }
 
         let completeIndex: MappedIntPostingIndex
@@ -14232,41 +14727,39 @@ public final class FileIndex: @unchecked Sendable {
             return
         }
 
-        guard lock.withLock({
-            generation == currentGeneration
-                && searchSnapshot.store === snapshot.store
-                && searchSnapshot.gramIndex == nil
-        }) else {
-            try? fileManager.removeItem(at: stagedURL)
-            return
-        }
-
         var persistError: Error?
+        var didComplete = false
         do {
-            try snapshotPackageLock.withLock {
+            didComplete = try snapshotPackageLock.withLock { () -> Bool in
+                guard lock.withLock({
+                    generation == currentGeneration
+                        && searchSnapshot.store === snapshot.store
+                        && searchSnapshot.gramIndex == nil
+                }) else {
+                    return false
+                }
                 let destinationURL = packageURL.appendingPathComponent(
                     SnapshotLayout.FileName.pathPostings,
                     isDirectory: false
                 )
                 try atomicallyInstallItem(at: stagedURL, to: destinationURL)
+                return lock.withLock { () -> Bool in
+                    guard
+                        generation == currentGeneration,
+                        searchSnapshot.store === snapshot.store,
+                        searchSnapshot.gramIndex == nil
+                    else {
+                        return false
+                    }
+
+                    searchSnapshot = searchSnapshot.addingCompletePathGramIndex(completeIndex)
+                    searchSnapshotRevision &+= 1
+                    lastUpdated = Date()
+                    return true
+                }
             }
         } catch {
             persistError = error
-        }
-
-        let didComplete = persistError == nil && lock.withLock { () -> Bool in
-            guard
-                generation == currentGeneration,
-                searchSnapshot.store === snapshot.store,
-                searchSnapshot.gramIndex == nil
-            else {
-                return false
-            }
-
-            searchSnapshot = searchSnapshot.addingCompletePathGramIndex(completeIndex)
-            searchSnapshotRevision &+= 1
-            lastUpdated = Date()
-            return true
         }
 
         if let persistError {
@@ -14337,13 +14830,27 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func installMappedSnapshotPackage(_ packageURL: URL, generation currentGeneration: UInt64) -> Bool {
-        guard isCurrentGeneration(currentGeneration) else {
-            try? fileManager.removeItem(at: packageURL)
-            return false
-        }
-
         do {
-            try installMappedSnapshotPackage(packageURL)
+            let installed = try snapshotPackageLock.withLock { () -> Bool in
+                guard isCurrentGeneration(currentGeneration) else {
+                    return false
+                }
+                try atomicallyInstallItem(at: packageURL, to: snapshotURL)
+                removePersistedMetadataOverlay()
+                try? structuralDeltaStore.clear()
+                lock.withLock {
+                    structuralDelta = nil
+                    clearStructuralDeltaCompactionWithoutLock()
+                    clearSnapshotDurabilityPendingWithoutLock()
+                }
+                return true
+            }
+            guard installed else {
+                try? fileManager.removeItem(at: packageURL)
+                return false
+            }
+            completePendingDurabilityCompletions()
+            finishMappedSnapshotInstallation()
             return true
         } catch {
             failIndexing("Could not install compact index: \(error.localizedDescription)", generation: currentGeneration)
@@ -14358,15 +14865,16 @@ public final class FileIndex: @unchecked Sendable {
             clearStructuralDeltaCompactionWithoutLock()
             clearSnapshotDurabilityPendingWithoutLock()
         }
+        completePendingDurabilityCompletions()
         finishMappedSnapshotInstallation()
     }
 
     private func replaceMappedSnapshotPackageOnDisk(_ packageURL: URL) throws {
         try snapshotPackageLock.withLock {
             try atomicallyInstallItem(at: packageURL, to: snapshotURL)
+            removePersistedMetadataOverlay()
+            try? structuralDeltaStore.clear()
         }
-        removePersistedMetadataOverlay()
-        try? structuralDeltaStore.clear()
     }
 
     private func atomicallyInstallItem(at sourceURL: URL, to destinationURL: URL) throws {
@@ -14986,7 +15494,7 @@ public final class FileIndex: @unchecked Sendable {
         }
         let allWorks = works.filter {
             !$0.recursivelyScansDirectory || !ancestorsOfExactWork.contains($0.path)
-        }.sorted { $0.path < $1.path }
+        }.sorted { Self.pathComponentLessThan($0.path, $1.path) }
         var promotedAncestorPaths = Set<String>()
         var unblockedWorks: [PendingRefreshWork] = []
         unblockedWorks.reserveCapacity(min(allWorks.count, maximumCount))
@@ -15388,8 +15896,7 @@ public final class FileIndex: @unchecked Sendable {
                   !indexing,
                   !reconciling,
                   !updating,
-                  searchSnapshot.resultCount > 0,
-                  !searchSnapshot.isOptimizedForSearch else {
+                  searchSnapshot.resultCount > 0 else {
                 return false
             }
             hasUnpersistedSnapshotChanges = true
@@ -15611,7 +16118,7 @@ public final class FileIndex: @unchecked Sendable {
 
             for existingRow in 0..<previousSnapshot.count {
                 let existingPath = previousSnapshot.store.path(at: existingRow)
-                if (existingPath == path || existingPath.hasPrefix(path + "/")),
+                if Self.path(existingPath, isWithin: path),
                    !shouldKeep(existingPath) {
                     deletedRows.insert(existingRow)
                 }
@@ -15662,14 +16169,25 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         func requeueRequestsAfterGenerationChange() {
+            let carriedPaths = Set(
+                deferredRefreshes.map(\.path) + completedRefreshes.map(\.path)
+            )
+            let untouchedRequests = requests.filter { !carriedPaths.contains($0.path) }
+            let sanitizedWorks = (completedRefreshes + deferredRefreshes + untouchedRequests).map { work -> PendingRefreshWork in
+                var reset = work
+                reset.directoryScanProgress?.activeEnumeration?.close()
+                reset.directoryScanProgress = nil
+                if !reset.followUpCompletions.isEmpty {
+                    Self.mergeCompletionOwnership(reset.followUpCompletions, into: &reset.completions)
+                    reset.followUpCompletions.removeAll(keepingCapacity: false)
+                }
+                reset.recursivelyScansDirectory = reset.recursivelyScansDirectory || reset.followUpRecursivelyScansDirectory
+                reset.followUpRecursivelyScansDirectory = false
+                reset.requiresDirectoryRescanAfterProgress = false
+                return reset
+            }
             let collapseMetrics = lock.withLock {
-                let carriedPaths = Set(
-                    deferredRefreshes.map(\.path) + completedRefreshes.map(\.path)
-                )
-                let untouchedRequests = requests.filter { !carriedPaths.contains($0.path) }
-                return queuePendingRefreshWorksWithoutLock(
-                    completedRefreshes + deferredRefreshes + untouchedRequests
-                )
+                queuePendingRefreshWorksWithoutLock(sanitizedWorks)
             }
             logPendingRefreshCollapses(collapseMetrics)
             scheduleUpdateDrainIfNeeded(delay: .milliseconds(0))
@@ -15771,12 +16289,19 @@ public final class FileIndex: @unchecked Sendable {
                         instrumentation: &exclusionInstrumentation
                     )
                     guard decision != .prune else {
+                        if previousSnapshot.store.rowID(forPath: url.path) != nil
+                            || !previousSnapshot.store.hasColumnarSidecars {
+                            deletedPrefixes.append(url.path)
+                        }
                         coverFollowUpWithCurrentObservation(&request)
                         return
                     }
 
                     if decision.shouldIndex {
                         stageUpsertIfChanged(candidate.record)
+                    } else if let existingRow = previousSnapshot.store.rowID(forPath: candidate.path),
+                              previousSnapshot.store.isResultRow(at: existingRow) {
+                        deletedRows.insert(existingRow)
                     }
 
                     if request.recursivelyScansDirectory,
@@ -15919,11 +16444,21 @@ public final class FileIndex: @unchecked Sendable {
                             }
                         }
                     } else {
-                        if request.directoryScanProgress != nil, !candidate.isDirectory {
-                            // The former directory became a file or symlink while
-                            // its traversal was suspended. Replace the old subtree
-                            // and retain the current candidate as an upsert.
-                            deletedPrefixes.append(url.path)
+                        if !candidate.isDirectory {
+                            let wasDirectory: Bool
+                            if request.directoryScanProgress != nil {
+                                wasDirectory = true
+                            } else if let existingRow = previousSnapshot.store.rowID(forPath: url.path) {
+                                wasDirectory = previousSnapshot.store.isDirectory(at: existingRow)
+                            } else {
+                                wasDirectory = false
+                            }
+                            if wasDirectory {
+                                // The former directory became a file or symlink.
+                                // Replace the old subtree and retain the current
+                                // candidate as an upsert.
+                                deletedPrefixes.append(url.path)
+                            }
                         }
                         coverFollowUpWithCurrentObservation(&request)
                     }
@@ -15949,6 +16484,19 @@ public final class FileIndex: @unchecked Sendable {
                         return
                     }
                     deletedPrefixes.append(url.path)
+                    coverFollowUpWithCurrentObservation(&request)
+                case let .inaccessible(error):
+                    DiagnosticLogger.shared.log(
+                        level: .warning,
+                        category: "index",
+                        event: "index.updatePathInaccessible",
+                        fields: [
+                            "errorCode": .publicInt(Int(error))
+                        ],
+                        diagnosticFields: [
+                            "path": .path(url.path)
+                        ]
+                    )
                     coverFollowUpWithCurrentObservation(&request)
                 case let .retry(error):
                     request.markServiced(sequence: nextRefreshServiceSequence())
@@ -16002,10 +16550,11 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         if !unresolvedDeletedPrefixes.isEmpty {
+            let unresolvedSet = Set(unresolvedDeletedPrefixes)
+            let includesRootSlash = unresolvedSet.contains("/")
             for rowID in 0..<previousSnapshot.count {
                 guard !deletedRows.contains(rowID) else { continue }
-                let path = previousSnapshot.store.path(at: rowID)
-                if unresolvedDeletedPrefixes.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) {
+                if includesRootSlash || Self.path(previousSnapshot.store.path(at: rowID), matchesAnyPrefixIn: unresolvedSet) {
                     deletedRows.insert(rowID)
                 }
             }
@@ -16100,7 +16649,6 @@ public final class FileIndex: @unchecked Sendable {
                 recordsByPath.removeAll(keepingCapacity: false)
                 lastUpdated = Date()
                 activeOperationStartedAt = nil
-                completedRefreshBatches &+= 1
                 return true
             }
             if !didApply {
@@ -16158,6 +16706,9 @@ public final class FileIndex: @unchecked Sendable {
                     priority: finalUpdatePriority
                 )
                 completionReady = true
+            }
+            lock.withLock {
+                completedRefreshBatches &+= 1
             }
             MemoryTelemetry.log(
                 "update.metadataApplied",
@@ -16253,7 +16804,6 @@ public final class FileIndex: @unchecked Sendable {
             recordsByPath.removeAll(keepingCapacity: false)
             lastUpdated = Date()
             activeOperationStartedAt = nil
-            completedRefreshBatches &+= 1
             return true
         }
         if !didApply {
@@ -16297,6 +16847,9 @@ public final class FileIndex: @unchecked Sendable {
                 priority: .background
             )
             completionReady = !requiresDurableCompletion
+        }
+        lock.withLock {
+            completedRefreshBatches &+= 1
         }
         MemoryTelemetry.log(
             "update.overlayApplied",
@@ -16535,11 +17088,27 @@ public final class FileIndex: @unchecked Sendable {
                     }
 
                     // A partial directory listing is not complete coverage. Drop
-                    // every child from that attempt and retry the directory later.
+                    // every child from that attempt; retry transient errors, but
+                    // never wedge forever on permanent permission/path errors.
                     cursor.close()
                     progress.activeEnumeration = nil
-                    progress.deferForRetry(cursor.directory)
-                    encounteredRetryError = true
+                    if readError == ENOENT || readError == ENOTDIR {
+                        progress.recordMissingPath(cursor.directoryPath)
+                        progress.unpublishedRecords.removeValue(forKey: cursor.directoryPath)
+                        records.removeValue(forKey: cursor.directoryPath)
+                    } else if Self.isPermanentFileSystemError(readError) {
+                        progress.recordObservedSubtree(at: cursor.directoryPath)
+                        DiagnosticLogger.shared.log(
+                            level: .warning,
+                            category: "index",
+                            event: "index.updateDirectoryReadInaccessible",
+                            fields: ["errorCode": .publicInt(Int(readError))],
+                            diagnosticFields: ["path": .path(cursor.directoryPath)]
+                        )
+                    } else {
+                        progress.deferForRetry(cursor.directory)
+                        encounteredRetryError = true
+                    }
                     continue
                 }
 
@@ -16580,6 +17149,16 @@ public final class FileIndex: @unchecked Sendable {
                 progress.recordMissingPath(missingPath)
                 progress.unpublishedRecords.removeValue(forKey: missingPath)
                 continue
+            case let .inaccessible(error):
+                progress.recordObservedSubtree(at: url.path)
+                DiagnosticLogger.shared.log(
+                    level: .warning,
+                    category: "index",
+                    event: "index.updateChildLookupInaccessible",
+                    fields: ["errorCode": .publicInt(Int(error))],
+                    diagnosticFields: ["path": .path(url.path)]
+                )
+                continue
             case .retry:
                 progress.deferForRetry(url)
                 encounteredRetryError = true
@@ -16612,16 +17191,32 @@ public final class FileIndex: @unchecked Sendable {
             }
 #endif
 
-            guard let stream = openDirectoryStream(candidate.url) else {
-                progress.deferForRetry(candidate.url)
-                encounteredRetryError = true
-                continue
+            switch openDirectoryStream(candidate.url) {
+            case let .success(stream):
+                progress.activeEnumeration = DirectoryUpdateEnumerationCursor(
+                    directory: candidate.url,
+                    stream: stream
+                )
+                checksDeadlineBeforeNextEntry = true
+            case let .failure(error):
+                if error == ENOENT || error == ENOTDIR {
+                    progress.recordMissingPath(candidate.path)
+                    progress.unpublishedRecords.removeValue(forKey: candidate.path)
+                    records.removeValue(forKey: candidate.path)
+                } else if Self.isPermanentFileSystemError(error) {
+                    progress.recordObservedSubtree(at: candidate.path)
+                    DiagnosticLogger.shared.log(
+                        level: .warning,
+                        category: "index",
+                        event: "index.updateDirectoryOpenInaccessible",
+                        fields: ["errorCode": .publicInt(Int(error))],
+                        diagnosticFields: ["path": .path(candidate.path)]
+                    )
+                } else {
+                    progress.deferForRetry(candidate.url)
+                    encounteredRetryError = true
+                }
             }
-            progress.activeEnumeration = DirectoryUpdateEnumerationCursor(
-                directory: candidate.url,
-                stream: stream
-            )
-            checksDeadlineBeforeNextEntry = true
         }
 
         guard progress.deferredRetryURLs.isEmpty else {
@@ -16646,27 +17241,35 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func consumeDirectoryUpdateEnumerationFailureForTesting(at path: String) -> Bool {
-        guard let remaining = directoryUpdateEnumerationFailuresForTesting[path], remaining > 0 else {
-            return false
+        lock.withLock {
+            guard let remaining = directoryUpdateEnumerationFailuresForTesting[path], remaining > 0 else {
+                return false
+            }
+            if remaining == 1 {
+                directoryUpdateEnumerationFailuresForTesting.removeValue(forKey: path)
+            } else {
+                directoryUpdateEnumerationFailuresForTesting[path] = remaining - 1
+            }
+            return true
         }
-        if remaining == 1 {
-            directoryUpdateEnumerationFailuresForTesting.removeValue(forKey: path)
-        } else {
-            directoryUpdateEnumerationFailuresForTesting[path] = remaining - 1
-        }
-        return true
     }
 
     private func consumeFileSystemLookupFailureForTesting(at path: String) -> Int32? {
-        guard let failure = fileSystemLookupFailuresForTesting[path], failure.remaining > 0 else {
-            return nil
+        lock.withLock {
+            guard let failure = fileSystemLookupFailuresForTesting[path], failure.remaining > 0 else {
+                return nil
+            }
+            if failure.remaining == 1 {
+                fileSystemLookupFailuresForTesting.removeValue(forKey: path)
+            } else {
+                fileSystemLookupFailuresForTesting[path] = (failure.error, failure.remaining - 1)
+            }
+            return failure.error
         }
-        if failure.remaining == 1 {
-            fileSystemLookupFailuresForTesting.removeValue(forKey: path)
-        } else {
-            fileSystemLookupFailuresForTesting[path] = (failure.error, failure.remaining - 1)
-        }
-        return failure.error
+    }
+
+    private static func isPermanentFileSystemError(_ error: Int32) -> Bool {
+        error == EACCES || error == EPERM || error == ENAMETOOLONG || error == ELOOP
     }
 
     private func enumerateShallowChildURLs(
@@ -16675,12 +17278,15 @@ public final class FileIndex: @unchecked Sendable {
         _ body: (URL) -> Bool
     ) -> ShallowDirectoryEnumerationResult {
         for attempt in 0..<Self.fullScanRetryLimit {
-            guard let stream = openDirectoryStream(directory) else {
-                let error = errno == 0 ? EIO : errno
+            let stream: UnsafeMutablePointer<DIR>
+            switch openDirectoryStream(directory) {
+            case let .success(opened):
+                stream = opened
+            case let .failure(error):
                 if error == ENOENT || error == ENOTDIR {
                     return .completed
                 }
-                if attempt + 1 == Self.fullScanRetryLimit {
+                if Self.isPermanentFileSystemError(error) || attempt + 1 == Self.fullScanRetryLimit {
                     return .retry(error: error)
                 }
                 continue
@@ -16711,7 +17317,9 @@ public final class FileIndex: @unchecked Sendable {
             }
             closedir(stream)
 
-            if case .retry = result, attempt + 1 < Self.fullScanRetryLimit {
+            if case let .retry(error) = result,
+               !Self.isPermanentFileSystemError(error),
+               attempt + 1 < Self.fullScanRetryLimit {
                 continue
             }
             return result
@@ -16728,7 +17336,7 @@ public final class FileIndex: @unchecked Sendable {
         for _ in 0..<Self.fullScanRetryLimit {
             let result = fileSystemRecordLookup(for: url, volumeNameCache: volumeNameCache)
             switch result {
-            case .record, .missing:
+            case .record, .missing, .inaccessible:
                 return result
             case .retry:
                 lastResult = result
@@ -16757,7 +17365,9 @@ public final class FileIndex: @unchecked Sendable {
         let path = url.path
 #if DEBUG
         if let error = consumeFileSystemLookupFailureForTesting(at: path) {
-            return .retry(error: error)
+            return Self.isPermanentFileSystemError(error)
+                ? .inaccessible(error: error)
+                : .retry(error: error)
         }
 #endif
         var statBlock = stat()
@@ -16765,8 +17375,11 @@ public final class FileIndex: @unchecked Sendable {
         let result = path.withCString { lstat($0, &statBlock) }
         guard result == 0 else {
             let error = errno
-            return error == ENOENT || error == ENOTDIR
-                ? .missing
+            if error == ENOENT || error == ENOTDIR {
+                return .missing
+            }
+            return Self.isPermanentFileSystemError(error)
+                ? .inaccessible(error: error)
                 : .retry(error: error)
         }
 
@@ -16935,7 +17548,9 @@ public final class FileIndex: @unchecked Sendable {
         let deltaState = lock.withLock { structuralDelta }
         guard let deltaState else { return }
 
-        let deltaBytes = Self.allocatedFileSize(of: structuralDeltaStore.url)
+        let deltaBytes = structuralDeltaStore.onDiskURLs.reduce(UInt64(0)) {
+            $0 &+ Self.allocatedFileSize(of: $1)
+        }
         let requirements = Self.structuralDeltaCompactionRequirements(
             baseRecordCount: deltaState.baseIdentity.recordCount,
             changeCount: deltaState.changeCount,
@@ -17039,7 +17654,12 @@ public final class FileIndex: @unchecked Sendable {
                     && structuralDeltaCompactionScheduledAt != nil,
                 structuralDelta != nil,
                 activeDeferredOptimizationRevision != nil
-                    || activePathGramBuildGeneration != nil,
+                    || activePathGramBuildGeneration != nil
+                    || inFlightPathGramBuildCount > 0
+                    || indexing
+                    || reconciling
+                    || updating
+                    || snapshotLoadState == .loading,
                 structuralDeltaCompactionWriterConflictWarningDeadline
             )
         }
@@ -17379,12 +17999,14 @@ public final class FileIndex: @unchecked Sendable {
                 replacingStore.metadataBaseStoreKind == .mapped,
                 replacingStore.metadataReplacementCount <= metadataOverlayPersistLimit()
             {
-                try persistMetadataOverlay(
+                let didPersistOverlay = try persistMetadataOverlay(
                     replacingStore: replacingStore,
                     snapshot: snapshotData.snapshot,
+                    generation: persistenceGeneration,
                     started: started,
                     priority: priority
                 )
+                guard didPersistOverlay else { return false }
                 recordMaintenance(maintenanceMeasurement.operation(
                     kind: .metadataOverlayPersist,
                     priority: priority,
@@ -17395,10 +18017,12 @@ public final class FileIndex: @unchecked Sendable {
             }
 
             var persistedSnapshot: SearchSnapshot?
-            _ = try persistMappedSnapshot(
+            let installedStore = try persistMappedSnapshot(
                 roots: snapshotData.roots,
                 exclusionPatterns: snapshotData.exclusionPatterns,
-                store: snapshotData.snapshot.store
+                store: snapshotData.snapshot.store,
+                shouldInstall: { [self] in isCurrentGeneration(persistenceGeneration) },
+                drainsDurabilityCompletions: false
             ) { mappedStore, packageURL in
                 let existingPathGramIndex = snapshotData.snapshot.store.kind == .mapped
                     ? snapshotData.snapshot.gramIndex
@@ -17411,6 +18035,7 @@ public final class FileIndex: @unchecked Sendable {
                 try persistSearchStructures(for: snapshot, packageURL: packageURL)
                 persistedSnapshot = snapshot
             }
+            guard installedStore != nil else { return false }
             guard let persistedSnapshot else {
                 throw CocoaError(.fileWriteUnknown)
             }
@@ -17436,8 +18061,11 @@ public final class FileIndex: @unchecked Sendable {
                 ]
             )
             var pathBuildRequest: (SearchSnapshot, UInt64, UInt64)?
-            if snapshotData.snapshot.store.kind == .overlay || snapshotData.snapshot.store.kind == .heapPaged {
-                lock.withLock {
+            if snapshotData.snapshot.store.kind == .overlay
+                || snapshotData.snapshot.store.kind == .heapPaged
+                || snapshotData.snapshot.store.kind == .mapped {
+                let didSwap = lock.withLock { () -> Bool in
+                    guard generation == persistenceGeneration else { return false }
                     searchSnapshot = persistedSnapshot
                     searchSnapshotRevision &+= 1
                     recordsByPath.removeAll(keepingCapacity: false)
@@ -17446,10 +18074,13 @@ public final class FileIndex: @unchecked Sendable {
                     optimizedCount = persistedSnapshot.isOptimizedForSearch ? persistedSnapshot.resultCount : 0
                     lastUpdated = Date()
                     if schedulesPathGramBuild, persistedSnapshot.gramIndex == nil {
-                        pathBuildRequest = (persistedSnapshot, generation, searchSnapshotRevision)
+                        pathBuildRequest = (persistedSnapshot, persistenceGeneration, searchSnapshotRevision)
                     }
+                    return true
                 }
-                publishStats()
+                if didSwap {
+                    publishStats()
+                }
             }
             if let pathBuildRequest {
                 startPathGramBuildIfNeeded(
@@ -17468,13 +18099,15 @@ public final class FileIndex: @unchecked Sendable {
             completePendingDurabilityCompletions()
             return true
         } catch {
-            lock.withLock {
+            let didMarkFailed = lock.withLock { () -> Bool in
+                guard generation == persistenceGeneration else { return false }
                 phase = .failed
                 indexing = false
                 reconciling = false
                 updating = false
                 status = "Could not persist index: \(error.localizedDescription)"
                 lastUpdated = Date()
+                return true
             }
             recordPersistFailure()
             DiagnosticLogger.shared.log(
@@ -17487,9 +18120,11 @@ public final class FileIndex: @unchecked Sendable {
                     "error": .errorText(error.localizedDescription)
                 ]
             )
-            publishStats()
-            if lock.withLock({ hasUnpersistedSnapshotChanges }) {
-                scheduleDurabilityRetry()
+            if didMarkFailed {
+                publishStats()
+                if lock.withLock({ hasUnpersistedSnapshotChanges }) {
+                    scheduleDurabilityRetry()
+                }
             }
             return false
         }
@@ -17531,36 +18166,44 @@ public final class FileIndex: @unchecked Sendable {
     private func persistMetadataOverlay(
         replacingStore: ReplacingRecordStore,
         snapshot: SearchSnapshot,
+        generation currentGeneration: UInt64,
         started: Date,
         priority: IndexMaintenancePriority
-    ) throws {
-        guard fileManager.fileExists(atPath: snapshotURL.path) else {
-            throw CocoaError(.fileNoSuchFile)
-        }
-
+    ) throws -> Bool {
         let replacements = replacingStore.metadataReplacementRecords
-        guard !replacements.isEmpty else {
-            removePersistedMetadataOverlay()
-            return
-        }
+        let didWrite = try snapshotPackageLock.withLock { () -> Bool in
+            guard isCurrentGeneration(currentGeneration) else { return false }
+            guard fileManager.fileExists(atPath: snapshotURL.path) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
 
-        let baseIdentity = try metadataOverlayBaseIdentity()
-        guard
-            baseIdentity.schemaVersion == snapshot.store.schemaVersion,
-            baseIdentity.recordCount == snapshot.store.count
-        else {
-            throw CocoaError(.fileWriteUnknown)
-        }
+            guard !replacements.isEmpty else {
+                removePersistedMetadataOverlay()
+                return true
+            }
 
-        let overlay = PersistedMetadataOverlay(
-            baseSnapshotSchemaVersion: baseIdentity.schemaVersion,
-            baseRecordCount: baseIdentity.recordCount,
-            baseSavedAt: baseIdentity.savedAt,
-            replacements: replacements
-        )
-        let data = try overlay.encodedData()
-        try data.write(to: metadataOverlayURL(), options: .atomic)
+            let baseIdentity = try metadataOverlayBaseIdentity()
+            guard
+                baseIdentity.schemaVersion == snapshot.store.schemaVersion,
+                baseIdentity.recordCount == snapshot.store.count
+            else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+
+            let overlay = PersistedMetadataOverlay(
+                baseSnapshotSchemaVersion: baseIdentity.schemaVersion,
+                baseRecordCount: baseIdentity.recordCount,
+                baseSavedAt: baseIdentity.savedAt,
+                replacements: replacements
+            )
+            let data = try overlay.encodedData()
+            try data.write(to: metadataOverlayURL(), options: .atomic)
+            return true
+        }
+        guard didWrite else { return false }
         invalidateStorageInsightsCache()
+
+        guard !replacements.isEmpty else { return true }
 
         MemoryTelemetry.log(
             "metadataOverlay.persist.finished",
@@ -17586,6 +18229,7 @@ public final class FileIndex: @unchecked Sendable {
             delay: metadataOverlayCheckpointDelay(),
             priority: priority
         )
+        return true
     }
 
     private func metadataOverlayBaseIdentity() throws -> (schemaVersion: Int, recordCount: Int, savedAt: Date) {
@@ -17608,48 +18252,60 @@ public final class FileIndex: @unchecked Sendable {
 
         let started = Date()
         do {
-            let persistedBase = try metadataOverlayBaseIdentity()
-            let baseIdentity = StructuralDeltaBaseIdentity(
-                schemaVersion: persistedBase.schemaVersion,
-                recordCount: persistedBase.recordCount,
-                savedAt: persistedBase.savedAt
-            )
-            let activeStructuralDelta = lock.withLock { structuralDelta }
-            if let activeStructuralDelta {
-                guard activeStructuralDelta.baseIdentity.matches(baseIdentity) else {
-                    return .failed
+            let outcome: (result: StructuralDeltaPersistenceResult, delta: StructuralDelta?) = try snapshotPackageLock.withLock {
+                guard !lock.withLock({ hasUnpersistedSnapshotChanges }) else {
+                    return (.unavailable, nil)
                 }
-            } else {
-                let directlyUsesPersistedBase = previousSnapshot.store.kind == .mapped
-                    || ((previousSnapshot.store as? ReplacingRecordStore)?.metadataBaseStoreKind == .mapped)
-                guard
-                    directlyUsesPersistedBase,
-                    previousSnapshot.store.schemaVersion == baseIdentity.schemaVersion,
-                    previousSnapshot.store.count == baseIdentity.recordCount
-                else {
-                    return .unavailable
+                guard fileManager.fileExists(atPath: snapshotURL.path) else {
+                    return (.unavailable, nil)
                 }
-            }
+                let persistedBase = try metadataOverlayBaseIdentity()
+                let baseIdentity = StructuralDeltaBaseIdentity(
+                    schemaVersion: persistedBase.schemaVersion,
+                    recordCount: persistedBase.recordCount,
+                    savedAt: persistedBase.savedAt
+                )
+                let activeStructuralDelta = lock.withLock { structuralDelta }
+                if let activeStructuralDelta {
+                    guard activeStructuralDelta.baseIdentity.matches(baseIdentity) else {
+                        return (.failed, nil)
+                    }
+                } else {
+                    let directlyUsesPersistedBase = previousSnapshot.store.kind == .mapped
+                        || ((previousSnapshot.store as? ReplacingRecordStore)?.metadataBaseStoreKind == .mapped)
+                    guard
+                        directlyUsesPersistedBase,
+                        previousSnapshot.store.schemaVersion == baseIdentity.schemaVersion,
+                        previousSnapshot.store.count == baseIdentity.recordCount
+                    else {
+                        return (.unavailable, nil)
+                    }
+                }
 
-            var changes: [StructuralDeltaChange] = []
-            if activeStructuralDelta == nil,
-               let replacingStore = previousSnapshot.store as? ReplacingRecordStore,
-               replacingStore.metadataBaseStoreKind == .mapped {
-                changes.append(contentsOf: replacingStore.metadataReplacementRecords.map {
-                    StructuralDeltaChange.upsert($0)
+                var changes: [StructuralDeltaChange] = []
+                if activeStructuralDelta == nil,
+                   let replacingStore = previousSnapshot.store as? ReplacingRecordStore,
+                   replacingStore.metadataBaseStoreKind == .mapped {
+                    changes.append(contentsOf: replacingStore.metadataReplacementRecords.map {
+                        StructuralDeltaChange.upsert($0)
+                    })
+                }
+                changes.append(contentsOf: tombstonedPaths.map {
+                    StructuralDeltaChange.tombstone(path: $0)
                 })
-            }
-            changes.append(contentsOf: tombstonedPaths.map {
-                StructuralDeltaChange.tombstone(path: $0)
-            })
-            changes.append(contentsOf: upserts.map { StructuralDeltaChange.upsert($0) })
+                changes.append(contentsOf: upserts.map { StructuralDeltaChange.upsert($0) })
 
-            let delta = try structuralDeltaStore.append(
-                baseIdentity: baseIdentity,
-                changes: changes
-            )
-            lock.withLock { structuralDelta = delta }
-            removePersistedMetadataOverlay()
+                let delta = try structuralDeltaStore.append(
+                    baseIdentity: baseIdentity,
+                    changes: changes
+                )
+                lock.withLock { structuralDelta = delta }
+                removePersistedMetadataOverlay()
+                return (.saved, delta)
+            }
+            guard outcome.result == .saved, let delta = outcome.delta else {
+                return outcome.result
+            }
             invalidateStorageInsightsCache()
             DiagnosticLogger.shared.log(
                 category: "index",
@@ -17916,7 +18572,12 @@ public final class FileIndex: @unchecked Sendable {
         rowID: Int,
         replacement: FileRecord
     ) -> Bool {
-        store.path(at: rowID) == replacement.path
+        guard store.isResultRow(at: rowID) else { return false }
+        guard store.isDirectory(at: rowID) == replacement.isDirectory else { return false }
+        if store.isDirectory(at: rowID), store.isHidden(at: rowID) != replacement.isHidden {
+            return false
+        }
+        return store.path(at: rowID) == replacement.path
             && store.name(at: rowID) == replacement.name
             && store.directoryPath(at: rowID) == replacement.directoryPath
             && store.fileExtension(at: rowID) == replacement.fileExtension
@@ -17942,8 +18603,10 @@ public final class FileIndex: @unchecked Sendable {
         roots: [String],
         exclusionPatterns: [String],
         store: RecordStore,
+        shouldInstall: () -> Bool = { true },
+        drainsDurabilityCompletions: Bool = true,
         preparePackageBeforeInstall: (MappedRecordStore, URL) throws -> Void = { _, _ in }
-    ) throws -> MappedRecordStore {
+    ) throws -> MappedRecordStore? {
         cleanupStaleTemporaryFiles()
         let temporaryURL = SnapshotLayout.temporaryPackageURL(in: supportDirectory)
         defer {
@@ -17966,15 +18629,21 @@ public final class FileIndex: @unchecked Sendable {
         let mappedStore = try MappedRecordStore(packageURL: temporaryURL, schemaVersion: SnapshotLayout.schemaVersion)
         try preparePackageBeforeInstall(mappedStore, temporaryURL)
 
-        try snapshotPackageLock.withLock {
+        let didInstall = try snapshotPackageLock.withLock { () -> Bool in
+            guard shouldInstall() else { return false }
             try atomicallyInstallItem(at: temporaryURL, to: snapshotURL)
+            removePersistedMetadataOverlay()
+            try? structuralDeltaStore.clear()
+            lock.withLock {
+                structuralDelta = nil
+                clearStructuralDeltaCompactionWithoutLock()
+                clearSnapshotDurabilityPendingWithoutLock()
+            }
+            return true
         }
-        removePersistedMetadataOverlay()
-        try? structuralDeltaStore.clear()
-        lock.withLock {
-            structuralDelta = nil
-            clearStructuralDeltaCompactionWithoutLock()
-            clearSnapshotDurabilityPendingWithoutLock()
+        guard didInstall else { return nil }
+        if drainsDurabilityCompletions {
+            completePendingDurabilityCompletions()
         }
         removeScanCheckpoint()
         cleanupObsoleteIndexFiles()
@@ -18008,7 +18677,7 @@ public final class FileIndex: @unchecked Sendable {
             guard let fileName = Self.sortOrderFileName(for: column) else { continue }
             let sortOrderURL = packageURL.appendingPathComponent(fileName, isDirectory: false)
             if
-                enabledSortColumns.contains(column),
+                (column == .name || enabledSortColumns.contains(column)),
                 let order = snapshot.persistedSortOrderAscending(for: column),
                 order.count == snapshot.resultCount
             {
@@ -18081,7 +18750,10 @@ public final class FileIndex: @unchecked Sendable {
 
             do {
                 try MappedRecordStore.writePackage(
-                    records: progress.store.allRecords(),
+                    recordSource: RecordPackageRecordSource(
+                        estimatedRecordCount: progress.store.storedResultCount ?? progress.store.count,
+                        enumerateRecords: progress.store.forEachResultRecord
+                    ),
                     roots: roots,
                     exclusionPatterns: exclusionPatterns,
                     packageURL: temporaryURL,
@@ -18113,6 +18785,7 @@ public final class FileIndex: @unchecked Sendable {
                     options: .atomic
                 )
 
+                guard shouldPersistScanCheckpoint(generation: currentGeneration, requiresActiveScan: requiresActiveScan) else { return }
                 try atomicallyInstallItem(at: temporaryURL, to: checkpointURL)
                 cleanupStaleTemporaryFiles()
 
@@ -18185,17 +18858,21 @@ public final class FileIndex: @unchecked Sendable {
             return
         }
 
+        let jobID = beginIndexJob("checkpoint")
         checkpointQueue.async { [weak self] in
             guard let self else { return }
+            defer {
+                self.checkpointPersistenceLock.withLock {
+                    self.checkpointWriteInFlight = false
+                }
+                self.endIndexJob("checkpoint", jobID: jobID)
+            }
             self.persistScanCheckpoint(
                 progress,
                 roots: roots,
                 exclusionPatterns: exclusionPatterns,
                 generation: currentGeneration
             )
-            self.checkpointPersistenceLock.withLock {
-                self.checkpointWriteInFlight = false
-            }
         }
     }
 
@@ -18425,8 +19102,10 @@ public final class FileIndex: @unchecked Sendable {
             componentGramIndex = nil
         }
         let enabledSortColumns = lock.withLock { optimizedSortColumns }
+        var columnsToLoad = enabledSortColumns
+        columnsToLoad.insert(.name)
         var sortOrdersAscending: [SortColumn: [Int]] = [:]
-        for column in enabledSortColumns where column != .modified {
+        for column in columnsToLoad where column != .modified {
             guard let fileName = Self.sortOrderFileName(for: column) else { continue }
             guard let order = CompactSearchStructureFiles.loadModifiedOrder(
                 from: packageURL.appendingPathComponent(fileName, isDirectory: false),
@@ -19167,7 +19846,7 @@ public final class FileIndex: @unchecked Sendable {
 
     func failNextDirectoryUpdateEnumerationsForTesting(path rawPath: String, count: Int = 1) {
         let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
-        indexQueue.sync {
+        lock.withLock {
             directoryUpdateEnumerationFailuresForTesting[path] = max(count, 0)
         }
     }
@@ -19178,7 +19857,7 @@ public final class FileIndex: @unchecked Sendable {
         count: Int = 1
     ) {
         let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
-        indexQueue.sync {
+        lock.withLock {
             fileSystemLookupFailuresForTesting[path] = (error, max(count, 0))
         }
     }
@@ -19263,7 +19942,9 @@ public final class FileIndex: @unchecked Sendable {
 
     private func publishStats() {
         let update = lock.withLock {
-            (
+            statsPublishSequence &+= 1
+            return (
+                sequence: statsPublishSequence,
                 stats: IndexStats(
                     indexedCount: searchSnapshot.resultCount,
                     isIndexing: indexing,
@@ -19290,8 +19971,12 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         let stats = update.stats
+        let sequence = update.sequence
         if update.statsHandler != nil || update.stateSnapshotHandler != nil {
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard sequence > self.deliveredStatsSequence else { return }
+                self.deliveredStatsSequence = sequence
                 update.statsHandler?(stats)
                 update.stateSnapshotHandler?(stats, update.rootPaths, update.exclusionPatterns)
             }
@@ -19549,23 +20234,30 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func removeScanCheckpoint() {
-        guard fileManager.fileExists(atPath: checkpointURL.path) else { return }
-        if (try? fileManager.removeItem(at: checkpointURL)) != nil {
+        let removed = checkpointPersistenceLock.withLock { () -> Bool in
+            guard fileManager.fileExists(atPath: checkpointURL.path) else { return false }
+            return (try? fileManager.removeItem(at: checkpointURL)) != nil
+        }
+        if removed {
             recordTempCleanup(count: 1)
         }
     }
 
     private func removePersistedIndexFiles() throws {
-        if fileManager.fileExists(atPath: snapshotURL.path) {
-            try fileManager.removeItem(at: snapshotURL)
+        try snapshotPackageLock.withLock {
+            if fileManager.fileExists(atPath: snapshotURL.path) {
+                try fileManager.removeItem(at: snapshotURL)
+            }
+            try structuralDeltaStore.clear()
+            lock.withLock {
+                structuralDelta = nil
+                clearStructuralDeltaCompactionWithoutLock()
+            }
         }
-        if fileManager.fileExists(atPath: checkpointURL.path) {
-            try fileManager.removeItem(at: checkpointURL)
-        }
-        try structuralDeltaStore.clear()
-        lock.withLock {
-            structuralDelta = nil
-            clearStructuralDeltaCompactionWithoutLock()
+        try checkpointPersistenceLock.withLock {
+            if fileManager.fileExists(atPath: checkpointURL.path) {
+                try fileManager.removeItem(at: checkpointURL)
+            }
         }
 
         guard
@@ -19863,13 +20555,45 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
+    private static func path(_ path: String, isWithin prefix: String) -> Bool {
+        path == prefix || (prefix == "/" ? path.hasPrefix("/") : path.hasPrefix(prefix + "/"))
+    }
+
+    private static func path(_ path: String, matchesAnyPrefixIn prefixes: Set<String>) -> Bool {
+        if prefixes.contains(path) {
+            return true
+        }
+        var current = parentPath(of: path)
+        while let candidate = current {
+            if prefixes.contains(candidate) {
+                return true
+            }
+            current = parentPath(of: candidate)
+        }
+        return false
+    }
+
+    private static func pathComponentLessThan(_ lhs: String, _ rhs: String) -> Bool {
+        var left = lhs.utf8.makeIterator()
+        var right = rhs.utf8.makeIterator()
+        while let leftByte = left.next() {
+            guard let rightByte = right.next() else { return false }
+            if leftByte != rightByte {
+                if leftByte == 0x2F { return true }
+                if rightByte == 0x2F { return false }
+                return leftByte < rightByte
+            }
+        }
+        return right.next() != nil
+    }
+
     private static func reconciliationScopeURLs(for requestedPaths: [String], within rootPaths: [String]) -> [URL] {
         let allowedPaths = requestedPaths.filter { requestedPath in
-            rootPaths.contains { requestedPath == $0 || requestedPath.hasPrefix($0 + "/") }
+            rootPaths.contains { Self.path(requestedPath, isWithin: $0) }
         }
         var collapsed: [String] = []
         for path in allowedPaths.sorted(by: { $0.count < $1.count }) {
-            guard !collapsed.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) else {
+            guard !collapsed.contains(where: { Self.path(path, isWithin: $0) }) else {
                 continue
             }
             collapsed.append(path)
@@ -19878,7 +20602,7 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private static func path(_ path: String, isContainedIn rootPaths: [String]) -> Bool {
-        rootPaths.contains { path == $0 || path.hasPrefix($0 + "/") }
+        rootPaths.contains { Self.path(path, isWithin: $0) }
     }
 
     private func makeExclusionQuery(
@@ -19931,23 +20655,34 @@ public final class FileIndex: @unchecked Sendable {
         guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
             return false
         }
-        guard let stream = openDirectoryStream(url) else { return false }
+        guard case let .success(stream) = openDirectoryStream(url) else { return false }
         defer { closedir(stream) }
         errno = 0
         _ = readdir(stream)
         return errno == 0
     }
 
-    private func openDirectoryStream(_ directory: URL) -> UnsafeMutablePointer<DIR>? {
-        directory.withUnsafeFileSystemRepresentation { representation -> UnsafeMutablePointer<DIR>? in
-            guard let representation else { return nil }
+    private enum DirectoryStreamOpenResult {
+        case success(UnsafeMutablePointer<DIR>)
+        case failure(Int32)
+    }
+
+    private func openDirectoryStream(_ directory: URL) -> DirectoryStreamOpenResult {
+        directory.withUnsafeFileSystemRepresentation { representation -> DirectoryStreamOpenResult in
+            guard let representation else { return .failure(EINVAL) }
+            errno = 0
             let descriptor = open(representation, O_RDONLY | O_DIRECTORY | O_NONBLOCK | O_CLOEXEC)
-            guard descriptor >= 0 else { return nil }
-            guard let stream = fdopendir(descriptor) else {
-                close(descriptor)
-                return nil
+            guard descriptor >= 0 else {
+                let openError = errno
+                return .failure(openError == 0 ? EIO : openError)
             }
-            return stream
+            errno = 0
+            guard let stream = fdopendir(descriptor) else {
+                let dirError = errno
+                close(descriptor)
+                return .failure(dirError == 0 ? EIO : dirError)
+            }
+            return .success(stream)
         }
     }
 
@@ -20068,14 +20803,92 @@ public final class FileIndex: @unchecked Sendable {
 }
 
 private extension FileRecord {
+    static func fastPathComponents(for path: String) -> (name: String, directoryPath: String, pathExtension: String) {
+        let utf8 = path.utf8
+        guard !utf8.isEmpty else {
+            return ("", "", "")
+        }
+
+        // Trim trailing slashes (except root "/"), matching NSString path helpers.
+        var trimmedEnd = utf8.endIndex
+        while trimmedEnd > utf8.startIndex {
+            let previous = utf8.index(before: trimmedEnd)
+            if utf8[previous] == 0x2F {
+                if previous == utf8.startIndex {
+                    return ("/", "/", "")
+                }
+                trimmedEnd = previous
+            } else {
+                break
+            }
+        }
+
+        var lastSlash: String.UTF8View.Index?
+        var cursor = trimmedEnd
+        while cursor > utf8.startIndex {
+            cursor = utf8.index(before: cursor)
+            if utf8[cursor] == 0x2F {
+                lastSlash = cursor
+                break
+            }
+        }
+
+        let nameStart: String.UTF8View.Index
+        let directoryPath: String
+        if let lastSlash {
+            nameStart = utf8.index(after: lastSlash)
+            if lastSlash == utf8.startIndex {
+                directoryPath = "/"
+            } else {
+                // Trim any redundant consecutive slashes before the component.
+                var dirEnd = lastSlash
+                while dirEnd > utf8.startIndex {
+                    let prev = utf8.index(before: dirEnd)
+                    if utf8[prev] == 0x2F, prev > utf8.startIndex {
+                        dirEnd = prev
+                    } else {
+                        break
+                    }
+                }
+                directoryPath = String(path[..<dirEnd])
+            }
+        } else {
+            nameStart = utf8.startIndex
+            directoryPath = ""
+        }
+
+        let name = nameStart < trimmedEnd ? String(path[nameStart..<trimmedEnd]) : path
+
+        // Extract pathExtension matching (name as NSString).pathExtension:
+        // last '.' strictly after the first byte (leading '.' dotfiles have no extension),
+        // and non-empty suffix after '.'.
+        var pathExtension = ""
+        var dotCursor = trimmedEnd
+        while dotCursor > nameStart {
+            dotCursor = utf8.index(before: dotCursor)
+            if utf8[dotCursor] == 0x2E {
+                if dotCursor > nameStart {
+                    let extStart = utf8.index(after: dotCursor)
+                    if extStart < trimmedEnd {
+                        pathExtension = String(path[extStart..<trimmedEnd])
+                    }
+                }
+                break
+            }
+        }
+
+        return (name, directoryPath, pathExtension)
+    }
+
     static func fileIndexStatDerived(
         path: String,
         statBlock: stat,
         isDirectory: Bool,
         volumeName: String
     ) -> FileRecord {
-        let name = (path as NSString).lastPathComponent.isEmpty ? path : (path as NSString).lastPathComponent
-        let directoryPath = (path as NSString).deletingLastPathComponent
+        let components = fastPathComponents(for: path)
+        let name = components.name.isEmpty ? path : components.name
+        let directoryPath = components.directoryPath
         let size = statBlock.st_size > 0 ? UInt64(statBlock.st_size) : 0
         let modifiedTime = timeIntervalSinceReferenceDate(statBlock.st_mtimespec)
         let createdTime = statBlock.st_birthtimespec.tv_sec > 0
@@ -20089,7 +20902,7 @@ private extension FileRecord {
             path: path,
             name: name,
             directoryPath: directoryPath,
-            fileExtension: FuzzyMatcher.normalize((name as NSString).pathExtension),
+            fileExtension: FuzzyMatcher.normalize(components.pathExtension),
             sizeBytes: isDirectory ? 0 : size,
             modifiedTime: modifiedTime,
             createdTime: createdTime,

@@ -300,6 +300,7 @@ public final class DiagnosticLogger: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "att.diagnostic-log", qos: .utility)
     private let stateLock = NSLock()
+    private let queueEncoder = DiagnosticLogger.makeEncoder()
 
     private var configuration: Configuration?
     private var pendingEventCount = 0
@@ -378,38 +379,40 @@ public final class DiagnosticLogger: @unchecked Sendable {
         fields: [String: DiagnosticLogFieldValue] = [:],
         diagnosticFields: [String: DiagnosticLogFieldValue] = [:]
     ) {
-        let configuredMinimumLevel = stateLock.withLock { minimumLevel }
-        let recordsEvent = level.isRecorded(withMinimumLevel: configuredMinimumLevel)
-        let capturesRecentDiagnosticContext = configuredMinimumLevel == .info
-            && (level == .diagnostic || (recordsEvent && !diagnosticFields.isEmpty))
-        guard recordsEvent || capturesRecentDiagnosticContext else {
-            return
-        }
-        let enrichedFields = fields.merging(diagnosticFields) { _, diagnosticField in diagnosticField }
-        let fieldsToRecord: [String: DiagnosticLogFieldValue]
-        if configuredMinimumLevel.includesDiagnosticFields() {
-            fieldsToRecord = enrichedFields
-        } else {
-            fieldsToRecord = fields
-        }
-        let shouldEnqueue = stateLock.withLock { () -> Bool in
-            guard configuration != nil else { return false }
+        let intake = stateLock.withLock { () -> (
+            minimumLevel: DiagnosticLogLevel,
+            shouldEnqueue: Bool,
+            recordsEvent: Bool,
+            capturesRecentDiagnosticContext: Bool
+        ) in
+            let configuredMinimumLevel = minimumLevel
+            let recordsEvent = level.isRecorded(withMinimumLevel: configuredMinimumLevel)
+            let capturesRecentDiagnosticContext = configuredMinimumLevel == .info
+                && (level == .diagnostic || (recordsEvent && !diagnosticFields.isEmpty))
+            guard recordsEvent || capturesRecentDiagnosticContext, configuration != nil else {
+                return (configuredMinimumLevel, false, recordsEvent, capturesRecentDiagnosticContext)
+            }
             if pendingEventCount >= Self.maxPendingEvents, level.canDropUnderBackpressure {
                 droppedLowSeverityEvents &+= 1
-                return false
+                return (configuredMinimumLevel, false, recordsEvent, capturesRecentDiagnosticContext)
             }
             pendingEventCount += 1
-            return true
+            return (configuredMinimumLevel, true, recordsEvent, capturesRecentDiagnosticContext)
         }
 
-        guard shouldEnqueue else { return }
+        guard intake.shouldEnqueue else { return }
+        let recordsEvent = intake.recordsEvent
+        let capturesRecentDiagnosticContext = intake.capturesRecentDiagnosticContext
+        let enrichedFields = fields.merging(diagnosticFields) { _, diagnosticField in diagnosticField }
+        let fieldsToRecord = intake.minimumLevel.includesDiagnosticFields() ? enrichedFields : fields
 
         queue.async { [weak self] in
             guard let self else { return }
-            stateLock.withLock {
+            let configuration = stateLock.withLock { () -> Configuration? in
                 pendingEventCount = max(0, pendingEventCount - 1)
+                return self.configuration
             }
-            guard let configuration = stateLock.withLock({ self.configuration }) else { return }
+            guard let configuration else { return }
 
             if let droppedSummary = takeDroppedSummary(configuration: configuration) {
                 append(droppedSummary, configuration: configuration)
@@ -425,7 +428,7 @@ public final class DiagnosticLogger: @unchecked Sendable {
             )
             if capturesRecentDiagnosticContext {
                 let persistedFields = recordsEvent
-                    ? logEvent.capped(maxStringLength: Self.maxStringLength, maxArrayValues: Self.maxArrayValues).fields
+                    ? persistedEventForEncoding(logEvent)?.event.fields
                     : nil
                 appendRecentDiagnosticContext(
                     RecentDiagnosticContext(
@@ -466,31 +469,63 @@ public final class DiagnosticLogger: @unchecked Sendable {
     }
 
     public func clearLogs() throws {
-        flush()
         try queue.sync {
-            guard let configuration = stateLock.withLock({ self.configuration }) else { return }
+            cancelFlushTimer()
             buffer.removeAll(keepingCapacity: false)
             recentDiagnosticContext.removeAll(keepingCapacity: false)
             currentLogFileURL = nil
             currentLogFileBytes = 0
+            let configuration = stateLock.withLock { () -> Configuration? in
+                droppedLowSeverityEvents = 0
+                return self.configuration
+            }
+            guard let configuration else { return }
             for url in logFileURLs(configuration: configuration) {
                 try configuration.fileManager.removeItem(at: url)
             }
         }
     }
 
+    struct ExportSnapshot: Sendable {
+        let files: [URL]
+        let recentDiagnosticContext: [RecentDiagnosticContext]
+        let configurationSummary: (directoryURL: URL, maxTotalBytes: UInt64, maxAge: TimeInterval)?
+    }
+
+    func captureExportSnapshot() -> ExportSnapshot {
+        queue.sync {
+            guard let configuration = stateLock.withLock({ self.configuration }) else {
+                return ExportSnapshot(files: [], recentDiagnosticContext: [], configurationSummary: nil)
+            }
+            cancelFlushTimer()
+            flushBuffer(configuration)
+            pruneRecentDiagnosticContext(now: configuration.clock())
+            return ExportSnapshot(
+                files: logFileURLs(configuration: configuration),
+                recentDiagnosticContext: recentDiagnosticContext,
+                configurationSummary: (
+                    configuration.directoryURL,
+                    configuration.maxTotalBytes,
+                    configuration.maxAge
+                )
+            )
+        }
+    }
+
     func currentLogFileURLs() -> [URL] {
-        flush()
-        return queue.sync {
+        queue.sync {
             guard let configuration = stateLock.withLock({ self.configuration }) else { return [] }
+            cancelFlushTimer()
+            flushBuffer(configuration)
             return logFileURLs(configuration: configuration)
         }
     }
 
     func currentRecentDiagnosticContext() -> [RecentDiagnosticContext] {
-        flush()
-        return queue.sync {
+        queue.sync {
             guard let configuration = stateLock.withLock({ self.configuration }) else { return [] }
+            cancelFlushTimer()
+            flushBuffer(configuration)
             pruneRecentDiagnosticContext(now: configuration.clock())
             return recentDiagnosticContext
         }
@@ -510,10 +545,11 @@ public final class DiagnosticLogger: @unchecked Sendable {
         let elapsedSinceLastFlush = configuration.clock().timeIntervalSince(lastFlushDate)
         let delay = max(Self.flushInterval - elapsedSinceLastFlush, 0)
         timer.schedule(deadline: .now() + delay, leeway: .milliseconds(200))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            flushTimer = nil
-            flushBuffer(configuration)
+        timer.setEventHandler { [weak self, weak timer] in
+            guard let self, let timer, self.flushTimer === timer else { return }
+            self.flushTimer = nil
+            guard let currentConfiguration = self.stateLock.withLock({ self.configuration }) else { return }
+            self.flushBuffer(currentConfiguration)
         }
         timer.resume()
         flushTimer = timer
@@ -561,27 +597,53 @@ public final class DiagnosticLogger: @unchecked Sendable {
 
     private func flushBuffer(_ configuration: Configuration) {
         guard !buffer.isEmpty else {
-            pruneLogs(configuration)
             return
         }
 
         let events = buffer
         buffer.removeAll(keepingCapacity: true)
 
-        for event in events {
-            guard let line = encodedLine(for: event) else { continue }
-            write(line, configuration: configuration)
+        var activeHandle: FileHandle?
+        var activeFileURL: URL?
+        defer {
+            try? activeHandle?.close()
         }
+
+        for event in events {
+            guard let encoded = persistedEventForEncoding(event) else { continue }
+            let line = encoded.data
+            do {
+                let targetURL = try writableLogFileURL(
+                    forAdditionalBytes: UInt64(line.count),
+                    configuration: configuration
+                )
+                if activeFileURL != targetURL {
+                    try? activeHandle?.close()
+                    let handle = try FileHandle(forWritingTo: targetURL)
+                    try handle.seekToEnd()
+                    activeHandle = handle
+                    activeFileURL = targetURL
+                }
+                try activeHandle?.write(contentsOf: line)
+                currentLogFileBytes &+= UInt64(line.count)
+            } catch {
+                try? activeHandle?.close()
+                activeHandle = nil
+                activeFileURL = nil
+            }
+        }
+
+        try? activeHandle?.close()
+        activeHandle = nil
+        activeFileURL = nil
 
         lastFlushDate = configuration.clock()
         pruneLogs(configuration)
     }
 
-    private func encodedLine(for event: DiagnosticLogEvent) -> Data? {
-        let encoder = Self.makeEncoder()
-
+    private func persistedEventForEncoding(_ event: DiagnosticLogEvent) -> (event: DiagnosticLogEvent, data: Data)? {
         func encode(_ candidate: DiagnosticLogEvent) -> Data? {
-            guard var data = try? encoder.encode(candidate) else { return nil }
+            guard var data = try? queueEncoder.encode(candidate) else { return nil }
             data.append(0x0A)
             return data
         }
@@ -591,7 +653,7 @@ public final class DiagnosticLogger: @unchecked Sendable {
             maxArrayValues: Self.maxArrayValues
         )
         if let data = encode(capped), data.count <= Self.maxLineBytes {
-            return data
+            return (capped, data)
         }
 
         let reduced = event.capped(
@@ -599,7 +661,7 @@ public final class DiagnosticLogger: @unchecked Sendable {
             maxArrayValues: Self.reducedMaxArrayValues
         )
         if let data = encode(reduced), data.count <= Self.maxLineBytes {
-            return data
+            return (reduced, data)
         }
 
         let fallback = DiagnosticLogEvent(
@@ -613,22 +675,8 @@ public final class DiagnosticLogger: @unchecked Sendable {
                 "fieldCount": .publicInt(event.fields.count)
             ]
         )
-        return encode(fallback)
-    }
-
-    private func write(_ line: Data, configuration: Configuration) {
-        do {
-            let fileURL = try writableLogFileURL(forAdditionalBytes: UInt64(line.count), configuration: configuration)
-            let handle = try FileHandle(forWritingTo: fileURL)
-            defer {
-                try? handle.close()
-            }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: line)
-            currentLogFileBytes &+= UInt64(line.count)
-        } catch {
-            // Logging must never disturb the app's foreground work.
-        }
+        guard let data = encode(fallback) else { return nil }
+        return (fallback, data)
     }
 
     private func writableLogFileURL(forAdditionalBytes bytes: UInt64, configuration: Configuration) throws -> URL {
@@ -645,15 +693,21 @@ public final class DiagnosticLogger: @unchecked Sendable {
             return currentLogFileURL
         }
 
+        if !configuration.fileManager.fileExists(atPath: configuration.directoryURL.path) {
+            prepareLogDirectory(configuration)
+        }
+
         let fileURL = configuration.directoryURL
             .appendingPathComponent("\(Self.logFilePrefix)\(Self.fileTimestamp(configuration.clock()))-\(UUID().uuidString).\(Self.logFileExtension)")
 
         if !configuration.fileManager.fileExists(atPath: fileURL.path) {
-            configuration.fileManager.createFile(
+            guard configuration.fileManager.createFile(
                 atPath: fileURL.path,
                 contents: nil,
                 attributes: [.posixPermissions: NSNumber(value: Int16(0o600))]
-            )
+            ) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
         }
         try configuration.fileManager.setAttributes(
             [.posixPermissions: NSNumber(value: Int16(0o600))],
@@ -683,12 +737,22 @@ public final class DiagnosticLogger: @unchecked Sendable {
     private func pruneLogs(_ configuration: Configuration) {
         let now = configuration.clock()
         var files = logFileRecords(configuration: configuration)
+        var remaining: [LogFileRecord] = []
+        remaining.reserveCapacity(files.count)
 
-        for file in files where now.timeIntervalSince(file.modifiedAt) > configuration.maxAge {
-            try? configuration.fileManager.removeItem(at: file.url)
+        for file in files {
+            if now.timeIntervalSince(file.modifiedAt) > configuration.maxAge {
+                try? configuration.fileManager.removeItem(at: file.url)
+                if file.url == currentLogFileURL {
+                    currentLogFileURL = nil
+                    currentLogFileBytes = 0
+                }
+            } else {
+                remaining.append(file)
+            }
         }
+        files = remaining
 
-        files = logFileRecords(configuration: configuration)
         var totalBytes = files.reduce(UInt64(0)) { $0 &+ $1.bytes }
         for file in files where totalBytes > configuration.maxTotalBytes {
             try? configuration.fileManager.removeItem(at: file.url)
@@ -762,7 +826,7 @@ public final class DiagnosticLogger: @unchecked Sendable {
         return 0
     }
 
-    private static func makeEncoder() -> JSONEncoder {
+    static func makeEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         encoder.outputFormatting = [.sortedKeys]
@@ -775,8 +839,8 @@ public final class DiagnosticLogger: @unchecked Sendable {
         return decoder
     }
 
-    static func encodeLine(_ event: DiagnosticLogEvent) throws -> Data {
-        var data = try makeEncoder().encode(event)
+    static func encodeLine(_ event: DiagnosticLogEvent, using encoder: JSONEncoder = makeEncoder()) throws -> Data {
+        var data = try encoder.encode(event)
         data.append(0x0A)
         return data
     }
@@ -792,11 +856,23 @@ public final class DiagnosticLogger: @unchecked Sendable {
 }
 
 public final class DiagnosticLogAnonymizer: @unchecked Sendable {
-    private let salt: String
+    private static let maxCacheEntries = 16_384
+    private static let uppercaseAlphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    private static let lowercaseAlphabet = Array("abcdefghijklmnopqrstuvwxyz")
+    private static let digitAlphabet = Array("0123456789")
+    private static let symbolAlphabet = Array("!#$%&+;<=>@^~")
+
+    private let saltHash: UInt64
+    private let lock = NSLock()
     private var cache: [String: String] = [:]
 
     public init(salt: String = UUID().uuidString) {
-        self.salt = salt
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in salt.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        self.saltHash = hash
     }
 
     public func anonymized(_ event: DiagnosticLogEvent) -> DiagnosticLogEvent {
@@ -839,22 +915,34 @@ public final class DiagnosticLogAnonymizer: @unchecked Sendable {
 
     private func anonymizedString(_ value: String, privacy: DiagnosticLogFieldPrivacy) -> String {
         let cacheKey = "\(privacy.rawValue)\u{1F}\(value)"
-        if let cached = cache[cacheKey] {
+        if let cached = lock.withLock({ cache[cacheKey] }) {
             return cached
         }
 
-        let replacement = String(
-            value.enumerated().map { offset, character in
-                replacementCharacter(for: character, original: value, offset: offset, privacy: privacy)
+        let baseHash = baseHashForString(value)
+        var output: [Character] = []
+        output.reserveCapacity(value.count)
+        for (offset, character) in value.enumerated() {
+            output.append(replacementCharacter(
+                for: character,
+                baseHash: baseHash,
+                offset: offset,
+                privacy: privacy
+            ))
+        }
+        let replacement = String(output)
+        lock.withLock {
+            if cache.count >= Self.maxCacheEntries {
+                cache.removeAll(keepingCapacity: true)
             }
-        )
-        cache[cacheKey] = replacement
+            cache[cacheKey] = replacement
+        }
         return replacement
     }
 
     private func replacementCharacter(
         for character: Character,
-        original: String,
+        baseHash: UInt64,
         offset: Int,
         privacy: DiagnosticLogFieldPrivacy
     ) -> Character {
@@ -863,15 +951,15 @@ public final class DiagnosticLogAnonymizer: @unchecked Sendable {
         }
 
         if character.isNumber {
-            let digit = deterministicByte(original: original, offset: offset) % 10
-            return Character(String(digit))
+            let index = Int(deterministicByte(baseHash: baseHash, offset: offset) % 10)
+            return Self.digitAlphabet[index]
         }
 
         if character.isLetter {
-            let alphabet = character.isUppercaseLetter
-                ? Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-                : Array("abcdefghijklmnopqrstuvwxyz")
-            let index = Int(deterministicByte(original: original, offset: offset) % UInt64(alphabet.count))
+            let alphabet = character.isUppercase
+                ? Self.uppercaseAlphabet
+                : Self.lowercaseAlphabet
+            let index = Int(deterministicByte(baseHash: baseHash, offset: offset) % UInt64(alphabet.count))
             return alphabet[index]
         }
 
@@ -879,9 +967,8 @@ public final class DiagnosticLogAnonymizer: @unchecked Sendable {
             return character
         }
 
-        let symbols = Array("!#$%&+;<=>@^~")
-        let index = Int(deterministicByte(original: original, offset: offset) % UInt64(symbols.count))
-        return symbols[index]
+        let index = Int(deterministicByte(baseHash: baseHash, offset: offset) % UInt64(Self.symbolAlphabet.count))
+        return Self.symbolAlphabet[index]
     }
 
     private func shouldPreserve(_ character: Character, privacy: DiagnosticLogFieldPrivacy) -> Bool {
@@ -898,16 +985,17 @@ public final class DiagnosticLogAnonymizer: @unchecked Sendable {
         }
     }
 
-    private func deterministicByte(original: String, offset: Int) -> UInt64 {
-        var hash: UInt64 = 14_695_981_039_346_656_037
-        for byte in salt.utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 1_099_511_628_211
-        }
+    private func baseHashForString(_ original: String) -> UInt64 {
+        var hash = saltHash
         for byte in original.utf8 {
             hash ^= UInt64(byte)
             hash &*= 1_099_511_628_211
         }
+        return hash
+    }
+
+    private func deterministicByte(baseHash: UInt64, offset: Int) -> UInt64 {
+        var hash = baseHash
         hash ^= UInt64(offset &+ 0x9E37)
         hash &*= 1_099_511_628_211
         return hash
@@ -918,6 +1006,67 @@ public final class DiagnosticLogExporter: @unchecked Sendable {
     public enum ExportKind: String, Sendable {
         case raw
         case anonymized
+    }
+
+    private struct ContextLookupKey: Hashable {
+        let category: String
+        let event: String
+    }
+
+    private struct RecentContextIndex {
+        private var entries: [DiagnosticLogger.RecentDiagnosticContext?]
+        private var indicesByKey: [ContextLookupKey: [Int]]
+        private(set) var mergeableCount: Int
+        let oldestMergeableTimestamp: Date?
+
+        init(_ contexts: [DiagnosticLogger.RecentDiagnosticContext]) {
+            self.entries = contexts.map { Optional($0) }
+            var map: [ContextLookupKey: [Int]] = [:]
+            var mergeable = 0
+            var oldest: Date?
+            for (index, context) in contexts.enumerated() where context.persistedFields != nil {
+                let key = ContextLookupKey(category: context.event.category, event: context.event.event)
+                map[key, default: []].append(index)
+                mergeable += 1
+                if let currentOldest = oldest {
+                    if context.event.timestamp < currentOldest {
+                        oldest = context.event.timestamp
+                    }
+                } else {
+                    oldest = context.event.timestamp
+                }
+            }
+            self.indicesByKey = map
+            self.mergeableCount = mergeable
+            self.oldestMergeableTimestamp = oldest
+        }
+
+        mutating func takeMatching(_ event: DiagnosticLogEvent) -> DiagnosticLogEvent? {
+            guard mergeableCount > 0 else { return nil }
+            let key = ContextLookupKey(category: event.category, event: event.event)
+            guard var candidateIndices = indicesByKey[key], !candidateIndices.isEmpty else {
+                return nil
+            }
+            for (position, entryIndex) in candidateIndices.enumerated() {
+                guard let context = entries[entryIndex],
+                      let persistedFields = context.persistedFields,
+                      context.event.level == event.level,
+                      persistedFields == event.fields,
+                      abs(context.event.timestamp.timeIntervalSince(event.timestamp)) < 1.1 else {
+                    continue
+                }
+                entries[entryIndex] = nil
+                candidateIndices.remove(at: position)
+                indicesByKey[key] = candidateIndices
+                mergeableCount -= 1
+                return context.event
+            }
+            return nil
+        }
+
+        var remaining: [DiagnosticLogger.RecentDiagnosticContext] {
+            entries.compactMap { $0 }
+        }
     }
 
     private let logger: DiagnosticLogger
@@ -946,40 +1095,59 @@ public final class DiagnosticLogExporter: @unchecked Sendable {
     }
 
     private func export(kind: ExportKind, to destinationURL: URL) throws {
-        logger.flush()
-        let files = logger.currentLogFileURLs()
-        var recentDiagnosticContext = logger.currentRecentDiagnosticContext()
-        let configuration = logger.currentConfigurationSummary()
+        let exportSnapshot = logger.captureExportSnapshot()
+        let files = exportSnapshot.files
+        var contextIndex = RecentContextIndex(exportSnapshot.recentDiagnosticContext)
+        let configuration = exportSnapshot.configurationSummary
         let anonymizer = kind == .anonymized ? DiagnosticLogAnonymizer(salt: UUID().uuidString) : nil
-        let output = try OutputWriter(url: destinationURL, fileManager: fileManager)
+        let encoder = DiagnosticLogger.makeEncoder()
+        let decoder = DiagnosticLogger.makeDecoder()
+        let output = try OutputWriter(destinationURL: destinationURL, fileManager: fileManager)
 
         try writeMetadata(
             kind: kind,
             files: files,
-            recentDiagnosticContextCount: recentDiagnosticContext.count,
+            recentDiagnosticContextCount: exportSnapshot.recentDiagnosticContext.count,
             configuration: configuration,
             output: output,
-            anonymizer: anonymizer
+            anonymizer: anonymizer,
+            encoder: encoder
         )
 
         var malformedLines = 0
+        var prunedFiles = 0
         for file in files {
-            switch kind {
-            case .raw:
-                try writeRawLogFile(file, output: output, recentDiagnosticContext: &recentDiagnosticContext)
-            case .anonymized:
-                malformedLines += try writeAnonymizedLogFile(
-                    file,
-                    output: output,
-                    anonymizer: anonymizer,
-                    recentDiagnosticContext: &recentDiagnosticContext
-                )
+            do {
+                switch kind {
+                case .raw:
+                    try writeRawLogFile(
+                        file,
+                        output: output,
+                        contextIndex: &contextIndex,
+                        decoder: decoder,
+                        encoder: encoder
+                    )
+                case .anonymized:
+                    malformedLines += try writeAnonymizedLogFile(
+                        file,
+                        output: output,
+                        anonymizer: anonymizer,
+                        contextIndex: &contextIndex,
+                        decoder: decoder,
+                        encoder: encoder
+                    )
+                }
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                prunedFiles += 1
+            } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+                prunedFiles += 1
             }
         }
         try writeRemainingRecentDiagnosticContext(
-            recentDiagnosticContext,
+            contextIndex.remaining,
             output: output,
-            anonymizer: anonymizer
+            anonymizer: anonymizer,
+            encoder: encoder
         )
 
         if malformedLines > 0 {
@@ -992,8 +1160,21 @@ public final class DiagnosticLogExporter: @unchecked Sendable {
                     "malformedLineCount": .publicInt(malformedLines)
                 ]
             )
-            try output.writeLine(DiagnosticLogger.encodeLine(event))
+            try output.writeLine(DiagnosticLogger.encodeLine(event, using: encoder))
         }
+        if prunedFiles > 0 {
+            let event = DiagnosticLogEvent(
+                timestamp: clock(),
+                level: .warning,
+                category: "diagnosticLog",
+                event: "diagnosticLog.exportSkippedPrunedFiles",
+                fields: [
+                    "skippedFileCount": .publicInt(prunedFiles)
+                ]
+            )
+            try output.writeLine(DiagnosticLogger.encodeLine(event, using: encoder))
+        }
+        try output.commit()
     }
 
     private func writeMetadata(
@@ -1002,7 +1183,8 @@ public final class DiagnosticLogExporter: @unchecked Sendable {
         recentDiagnosticContextCount: Int,
         configuration: (directoryURL: URL, maxTotalBytes: UInt64, maxAge: TimeInterval)?,
         output: OutputWriter,
-        anonymizer: DiagnosticLogAnonymizer?
+        anonymizer: DiagnosticLogAnonymizer?,
+        encoder: JSONEncoder
     ) throws {
         var fields: [String: DiagnosticLogFieldValue] = [
             "exportKind": .publicString(kind.rawValue),
@@ -1025,47 +1207,42 @@ public final class DiagnosticLogExporter: @unchecked Sendable {
                 fields: fields
             ),
             output: output,
-            anonymizer: anonymizer
+            anonymizer: anonymizer,
+            encoder: encoder
         )
 
         if let snapshot = snapshotProvider() {
-            try writeEvent(snapshotEvent(snapshot), output: output, anonymizer: anonymizer)
+            try writeEvent(snapshotEvent(snapshot), output: output, anonymizer: anonymizer, encoder: encoder)
         }
     }
 
     private func writeEvent(
         _ event: DiagnosticLogEvent,
         output: OutputWriter,
-        anonymizer: DiagnosticLogAnonymizer?
+        anonymizer: DiagnosticLogAnonymizer?,
+        encoder: JSONEncoder
     ) throws {
         let event = anonymizer?.anonymized(event) ?? event
-        try output.writeLine(DiagnosticLogger.encodeLine(event))
+        try output.writeLine(DiagnosticLogger.encodeLine(event, using: encoder))
     }
 
     private func writeAnonymizedLogFile(
         _ file: URL,
         output: OutputWriter,
         anonymizer: DiagnosticLogAnonymizer?,
-        recentDiagnosticContext: inout [DiagnosticLogger.RecentDiagnosticContext]
+        contextIndex: inout RecentContextIndex,
+        decoder: JSONDecoder,
+        encoder: JSONEncoder
     ) throws -> Int {
         guard let anonymizer else { return 0 }
         let data = try Data(contentsOf: file)
-        let text = String(decoding: data, as: UTF8.self)
         var malformed = 0
 
-        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard let lineData = String(line).data(using: .utf8) else {
-                malformed += 1
-                continue
-            }
-
+        try forEachLine(in: data) { lineSlice in
             do {
-                let decodedEvent = try DiagnosticLogger.makeDecoder().decode(DiagnosticLogEvent.self, from: lineData)
-                let event = takeRecentDiagnosticContext(
-                    matching: decodedEvent,
-                    from: &recentDiagnosticContext
-                ) ?? decodedEvent
-                try output.writeLine(DiagnosticLogger.encodeLine(anonymizer.anonymized(event)))
+                let decodedEvent = try decoder.decode(DiagnosticLogEvent.self, from: lineSlice)
+                let event = contextIndex.takeMatching(decodedEvent) ?? decodedEvent
+                try output.writeLine(DiagnosticLogger.encodeLine(anonymizer.anonymized(event), using: encoder))
             } catch {
                 malformed += 1
             }
@@ -1077,59 +1254,62 @@ public final class DiagnosticLogExporter: @unchecked Sendable {
     private func writeRawLogFile(
         _ file: URL,
         output: OutputWriter,
-        recentDiagnosticContext: inout [DiagnosticLogger.RecentDiagnosticContext]
+        contextIndex: inout RecentContextIndex,
+        decoder: JSONDecoder,
+        encoder: JSONEncoder
     ) throws {
+        if contextIndex.mergeableCount == 0 {
+            try output.writeFileContents(file)
+            return
+        }
+
         let data = try Data(contentsOf: file)
-        let text = String(decoding: data, as: UTF8.self)
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            guard !line.isEmpty else { continue }
-            guard let lineData = String(line).data(using: .utf8) else { continue }
+        try forEachLine(in: data) { lineSlice in
             if
-                let decodedEvent = try? DiagnosticLogger.makeDecoder().decode(DiagnosticLogEvent.self, from: lineData),
-                let replacement = takeRecentDiagnosticContext(
-                    matching: decodedEvent,
-                    from: &recentDiagnosticContext
-                )
+                contextIndex.mergeableCount > 0,
+                let decodedEvent = try? decoder.decode(DiagnosticLogEvent.self, from: lineSlice),
+                let replacement = contextIndex.takeMatching(decodedEvent)
             {
-                try output.writeLine(DiagnosticLogger.encodeLine(replacement))
+                try output.writeLine(DiagnosticLogger.encodeLine(replacement, using: encoder))
             } else {
-                var rawLine = Data(lineData)
-                rawLine.append(0x0A)
-                try output.writeLine(rawLine)
+                try output.writeLineSliceWithNewline(lineSlice)
             }
+        }
+    }
+
+    private func forEachLine(in data: Data, _ body: (Data) throws -> Void) throws {
+        var lineStart = data.startIndex
+        let end = data.endIndex
+        while lineStart < end {
+            let lineEnd = data[lineStart..<end].firstIndex(of: 0x0A) ?? end
+            if lineEnd > lineStart {
+                try body(data[lineStart..<lineEnd])
+            }
+            lineStart = lineEnd < end ? data.index(after: lineEnd) : end
         }
     }
 
     private func writeRemainingRecentDiagnosticContext(
         _ recentDiagnosticContext: [DiagnosticLogger.RecentDiagnosticContext],
         output: OutputWriter,
-        anonymizer: DiagnosticLogAnonymizer?
+        anonymizer: DiagnosticLogAnonymizer?,
+        encoder: JSONEncoder
     ) throws {
         for context in recentDiagnosticContext.sorted(by: { $0.event.timestamp < $1.event.timestamp }) {
-            try writeEvent(context.event, output: output, anonymizer: anonymizer)
+            try writeEvent(context.event, output: output, anonymizer: anonymizer, encoder: encoder)
         }
-    }
-
-    private func takeRecentDiagnosticContext(
-        matching event: DiagnosticLogEvent,
-        from recentDiagnosticContext: inout [DiagnosticLogger.RecentDiagnosticContext]
-    ) -> DiagnosticLogEvent? {
-        guard let index = recentDiagnosticContext.firstIndex(where: { context in
-            guard let persistedFields = context.persistedFields else { return false }
-            return context.event.level == event.level
-                && context.event.category == event.category
-                && context.event.event == event.event
-                && persistedFields == event.fields
-                && abs(context.event.timestamp.timeIntervalSince(event.timestamp)) < 1.1
-        }) else {
-            return nil
-        }
-
-        return recentDiagnosticContext.remove(at: index).event
     }
 
     private func snapshotEvent(_ snapshot: IndexInsightsSnapshot) -> DiagnosticLogEvent {
-        DiagnosticLogEvent(
+        let statusField: DiagnosticLogFieldValue
+        let status = snapshot.health.status
+        if snapshot.health.phase == .failed || status.contains("/") || status.contains("Could not ") {
+            statusField = .errorText(status)
+        } else {
+            statusField = .publicString(status)
+        }
+
+        return DiagnosticLogEvent(
             timestamp: clock(),
             level: .info,
             category: "diagnosticLog",
@@ -1137,7 +1317,7 @@ public final class DiagnosticLogExporter: @unchecked Sendable {
             fields: [
                 "generatedAt": .publicString(ISO8601DateFormatter().string(from: snapshot.generatedAt)),
                 "indexPhase": .publicString(snapshot.health.phase.rawValue),
-                "indexStatus": .publicString(snapshot.health.status),
+                "indexStatus": statusField,
                 "schemaVersion": .publicInt(snapshot.health.schemaVersion),
                 "snapshotRevision": .publicUInt64(snapshot.health.snapshotRevision),
                 "resultCount": .publicInt(snapshot.health.resultCount),
@@ -1172,39 +1352,103 @@ public final class DiagnosticLogExporter: @unchecked Sendable {
     }
 
     private final class OutputWriter {
-        private let handle: FileHandle
+        private static let bufferCapacity = 64 * 1024
 
-        init(url: URL, fileManager: FileManager) throws {
-            if fileManager.fileExists(atPath: url.path) {
-                try fileManager.removeItem(at: url)
+        private let destinationURL: URL
+        private let stagingURL: URL
+        private let fileManager: FileManager
+        private var handle: FileHandle?
+        private var buffer = Data()
+        private var committed = false
+
+        init(destinationURL: URL, fileManager: FileManager) throws {
+            self.destinationURL = destinationURL
+            self.fileManager = fileManager
+            let parentDirectory = destinationURL.deletingLastPathComponent()
+            if !fileManager.fileExists(atPath: parentDirectory.path) {
+                try fileManager.createDirectory(at: parentDirectory, withIntermediateDirectories: true)
             }
-            fileManager.createFile(
-                atPath: url.path,
+            let stagingURL = parentDirectory.appendingPathComponent(
+                ".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp",
+                isDirectory: false
+            )
+            self.stagingURL = stagingURL
+            guard fileManager.createFile(
+                atPath: stagingURL.path,
                 contents: nil,
                 attributes: [.posixPermissions: NSNumber(value: Int16(0o600))]
-            )
+            ) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
             try fileManager.setAttributes(
                 [.posixPermissions: NSNumber(value: Int16(0o600))],
-                ofItemAtPath: url.path
+                ofItemAtPath: stagingURL.path
             )
-            handle = try FileHandle(forWritingTo: url)
+            handle = try FileHandle(forWritingTo: stagingURL)
+            buffer.reserveCapacity(Self.bufferCapacity)
         }
 
         deinit {
-            try? handle.close()
+            if let handle {
+                try? handle.close()
+            }
+            if !committed {
+                try? fileManager.removeItem(at: stagingURL)
+            }
         }
 
         func writeLine(_ data: Data) throws {
-            try handle.write(contentsOf: data)
+            if buffer.count + data.count > Self.bufferCapacity {
+                try flushBuffer()
+            }
+            if data.count > Self.bufferCapacity {
+                try handle?.write(contentsOf: data)
+            } else {
+                buffer.append(data)
+            }
+        }
+
+        func writeLineSliceWithNewline(_ slice: Data) throws {
+            if buffer.count + slice.count + 1 > Self.bufferCapacity {
+                try flushBuffer()
+            }
+            if slice.count + 1 > Self.bufferCapacity {
+                try handle?.write(contentsOf: slice)
+                try handle?.write(contentsOf: Data([0x0A]))
+            } else {
+                buffer.append(slice)
+                buffer.append(0x0A)
+            }
         }
 
         func writeFileContents(_ url: URL) throws {
             let data = try Data(contentsOf: url)
             guard !data.isEmpty else { return }
-            try handle.write(contentsOf: data)
+            try flushBuffer()
+            try handle?.write(contentsOf: data)
             if data.last != 0x0A {
-                try handle.write(contentsOf: Data([0x0A]))
+                buffer.append(0x0A)
             }
+        }
+
+        func commit() throws {
+            try flushBuffer()
+            if let openHandle = handle {
+                handle = nil
+                try openHandle.close()
+            }
+            _ = try fileManager.replaceItemAt(destinationURL, withItemAt: stagingURL)
+            try? fileManager.setAttributes(
+                [.posixPermissions: NSNumber(value: Int16(0o600))],
+                ofItemAtPath: destinationURL.path
+            )
+            committed = true
+        }
+
+        private func flushBuffer() throws {
+            guard !buffer.isEmpty else { return }
+            try handle?.write(contentsOf: buffer)
+            buffer.removeAll(keepingCapacity: true)
         }
     }
 }
@@ -1214,11 +1458,5 @@ private extension NSLock {
         lock()
         defer { unlock() }
         return try body()
-    }
-}
-
-private extension Character {
-    var isUppercaseLetter: Bool {
-        String(self).rangeOfCharacter(from: .uppercaseLetters) != nil
     }
 }

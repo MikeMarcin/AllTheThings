@@ -539,10 +539,32 @@ final class HotKeyRecorderView: NSView {
         layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self, event.type == .keyDown else {
+            return super.performKeyEquivalent(with: event)
+        }
+
+        return handleKeyEvent(event)
+    }
+
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == UInt16(kVK_Escape) {
+        if !handleKeyEvent(event) {
+            super.keyDown(with: event)
+        }
+    }
+
+    private func handleKeyEvent(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        if event.keyCode == UInt16(kVK_Escape), modifiers.isEmpty {
             onCancel?()
-            return
+            return true
+        }
+
+        if recordedHotKey != nil,
+           modifiers.isEmpty,
+           event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
+            return false
         }
 
         guard let hotKey = GlobalHotKey(event: event) else {
@@ -551,7 +573,7 @@ final class HotKeyRecorderView: NSView {
             titleLabel.textColor = .systemRed
             detailLabel.stringValue = "Use a non-modifier key with a modifier"
             onChange?(nil)
-            return
+            return true
         }
 
         recordedHotKey = hotKey
@@ -559,6 +581,7 @@ final class HotKeyRecorderView: NSView {
         titleLabel.textColor = .labelColor
         detailLabel.stringValue = "Ready to save"
         onChange?(hotKey)
+        return true
     }
 }
 

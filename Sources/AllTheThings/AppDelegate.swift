@@ -26,6 +26,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
     private var statusMenu: NSMenu?
     private var statusSearchField: NSSearchField?
     private var isStatusSearchMenuTracking = false
+    private var didSubmitStatusSearch = false
+    private var globalHotKeySuspensionCount = 0
+    private var didFinishLaunching = false
     private var didPresentGlobalHotKeyRegistrationError = false
     private var didPresentGlobalAppSearchHotKeyRegistrationError = false
 
@@ -78,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let launchedAsLoginItem = Self.launchedAsLoginItem()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
 
@@ -87,17 +91,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
                 return
             }
 
-            self.finishLaunching()
+            self.finishLaunching(launchedAsLoginItem: launchedAsLoginItem)
         }
     }
 
     @MainActor
-    private func finishLaunching() {
+    private func finishLaunching(launchedAsLoginItem: Bool) {
+        didFinishLaunching = true
         configureDiagnosticLogging()
         ReleaseUpdater.shared.performLaunchMaintenance()
         configureMainMenu()
         applyMenuBarIconSetting()
-        let launchedAsLoginItem = Self.launchedAsLoginItem()
         DiagnosticLogger.shared.log(
             category: "app",
             event: "app.launch",
@@ -200,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard didFinishLaunching else { return }
         DiagnosticLogger.shared.log(category: "app", event: "app.terminate")
         fileIndex.flushUsageMetrics()
         FSEventCursorStore.default.flushPendingUpdates()
@@ -273,7 +278,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
     }
 
     @MainActor
+    func suspendGlobalHotKeys() {
+        globalHotKeySuspensionCount += 1
+        guard globalHotKeySuspensionCount == 1 else { return }
+        try? globalHotKeyController?.configure(isEnabled: false, hotKey: .defaultSearch)
+        try? globalAppSearchHotKeyController?.configure(isEnabled: false, hotKey: .defaultAppSearch)
+    }
+
+    @MainActor
+    func resumeGlobalHotKeys() {
+        guard globalHotKeySuspensionCount > 0 else { return }
+        globalHotKeySuspensionCount -= 1
+        guard globalHotKeySuspensionCount == 0 else { return }
+        applyGlobalHotKeySettings(presentsErrors: false)
+        applyGlobalAppSearchHotKeySettings(presentsErrors: false)
+    }
+
+    @MainActor
     private func applyGlobalHotKeySettings(presentsErrors: Bool = false) {
+        guard globalHotKeySuspensionCount == 0 else { return }
         if AppSettings.globalSearchHotKeyNeedsConfirmation(defaults: defaults) {
             return
         }
@@ -294,6 +317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
 
     @MainActor
     private func applyGlobalAppSearchHotKeySettings(presentsErrors: Bool = false) {
+        guard globalHotKeySuspensionCount == 0 else { return }
         if AppSettings.globalAppSearchHotKeyNeedsConfirmation(defaults: defaults) {
             return
         }
@@ -1127,8 +1151,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusMenu, let field = statusSearchField else { return }
+        didSubmitStatusSearch = false
         field.stringValue = ""
         scheduleStatusSearchFieldFocus()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        let shouldClearPreview = !didSubmitStatusSearch
+        didSubmitStatusSearch = false
+        statusSearchField?.stringValue = ""
+        if shouldClearPreview {
+            Task { @MainActor [weak self] in
+                self?.windowController?.clearStatusSearchPreview()
+            }
+        }
     }
 
     @objc @MainActor private func focusStatusSearchFieldFromMenu() {
@@ -1173,6 +1210,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
         let query = sender.stringValue
         if query.isEmpty {
             if Self.isReturnKeyEvent(NSApp.currentEvent) {
+                didSubmitStatusSearch = true
+                statusMenu?.cancelTracking()
                 focusSearchFromHotKey()
             } else {
                 previewSearchWindowFromStatusSearch(query)
@@ -1191,6 +1230,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
 
     @MainActor
     private func openSearchWindowFromStatusSearch(_ query: String) {
+        didSubmitStatusSearch = true
         statusMenu?.cancelTracking()
         statusSearchField?.stringValue = ""
         _ = showPrimaryWindow(activate: true)

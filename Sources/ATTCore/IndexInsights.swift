@@ -1184,30 +1184,32 @@ extension IndexUsageMetrics {
     }
 
     mutating func recordFullRebuild(duration: TimeInterval, at date: Date = Date()) {
+        let safeDuration = duration.isFinite ? max(duration, 0) : 0
         if health.initialBuildDuration == nil {
-            health.initialBuildDuration = duration
+            health.initialBuildDuration = safeDuration
         }
         health.fullRebuilds &+= 1
-        health.lastRebuildDuration = duration
-        health.totalRebuildDuration += max(duration, 0)
+        health.lastRebuildDuration = safeDuration
+        health.totalRebuildDuration += safeDuration
 
         mutateDailyBucket(for: date) { bucket in
             bucket.health.fullRebuilds &+= 1
-            bucket.health.lastRebuildDuration = duration
-            bucket.health.totalRebuildDuration += max(duration, 0)
+            bucket.health.lastRebuildDuration = safeDuration
+            bucket.health.totalRebuildDuration += safeDuration
         }
         pruneDailyBuckets()
     }
 
     mutating func recordIncrementalRefresh(duration: TimeInterval, at date: Date = Date()) {
+        let safeDuration = duration.isFinite ? max(duration, 0) : 0
         health.incrementalRefreshBatches &+= 1
-        health.lastRefreshDuration = duration
-        health.totalRefreshDuration += max(duration, 0)
+        health.lastRefreshDuration = safeDuration
+        health.totalRefreshDuration += safeDuration
 
         mutateDailyBucket(for: date) { bucket in
             bucket.health.incrementalRefreshBatches &+= 1
-            bucket.health.lastRefreshDuration = duration
-            bucket.health.totalRefreshDuration += max(duration, 0)
+            bucket.health.lastRefreshDuration = safeDuration
+            bucket.health.totalRefreshDuration += safeDuration
         }
         pruneDailyBuckets()
     }
@@ -1291,7 +1293,7 @@ extension IndexUsageMetrics {
         wakeups: UInt64,
         mode: EnergyUsageMode
     ) -> Bool {
-        guard duration > 0, cpuTime >= 0 else { return false }
+        guard duration.isFinite, duration > 0, cpuTime.isFinite, cpuTime >= 0 else { return false }
         let sample = EnergyUsageIntervalSample(
             completedAt: completedAt,
             duration: duration,
@@ -1300,7 +1302,11 @@ extension IndexUsageMetrics {
             mode: mode
         )
 
+        let wasOutOfOrder = recentEnergySamples.last.map { completedAt < $0.completedAt } ?? false
         recentEnergySamples.append(sample)
+        if wasOutOfOrder {
+            recentEnergySamples.sort { $0.completedAt < $1.completedAt }
+        }
         recordEnergyRollup(sample)
         mutateDailyBucket(for: completedAt) { bucket in
             bucket.energy.record(sample)
@@ -1322,10 +1328,15 @@ extension IndexUsageMetrics {
 
         let rollupCutoff = referenceDate.addingTimeInterval(-Self.retainedEnergyRollupInterval)
         energyRollups.removeAll { $0.bucketStart < rollupCutoff }
-        energyRollups.sort { $0.bucketStart < $1.bucketStart }
     }
 
-    static func dayKey(for date: Date, calendar: Calendar = .current) -> String {
+    public static var defaultDayKeyCalendar: Calendar {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar
+    }
+
+    static func dayKey(for date: Date, calendar: Calendar = defaultDayKeyCalendar) -> String {
         let components = calendar.dateComponents([.year, .month, .day], from: date)
         let year = components.year ?? 0
         let month = components.month ?? 0
@@ -1333,41 +1344,33 @@ extension IndexUsageMetrics {
         return String(format: "%04d-%02d-%02d", year, month, day)
     }
 
-    private mutating func dailyBucket(for date: Date) -> DailyUsageBucket {
+    private mutating func mutateDailyBucket(for date: Date, _ body: (inout DailyUsageBucket) -> Void) {
         let day = Self.dayKey(for: date)
-        if let bucket = dailyBuckets.first(where: { $0.day == day }) {
-            return bucket
+        if let index = dailyBuckets.lastIndex(where: { $0.day == day }) {
+            body(&dailyBuckets[index])
+            return
         }
-        let bucket = DailyUsageBucket(day: day)
+        var bucket = DailyUsageBucket(day: day)
+        body(&bucket)
+        let needsSort = dailyBuckets.last.map { day < $0.day } ?? false
         dailyBuckets.append(bucket)
-        dailyBuckets.sort { $0.day < $1.day }
-        return bucket
-    }
-
-    private mutating func replaceDailyBucket(_ bucket: DailyUsageBucket) {
-        if let index = dailyBuckets.firstIndex(where: { $0.day == bucket.day }) {
-            dailyBuckets[index] = bucket
-        } else {
-            dailyBuckets.append(bucket)
+        if needsSort {
             dailyBuckets.sort { $0.day < $1.day }
         }
     }
 
-    private mutating func mutateDailyBucket(for date: Date, _ body: (inout DailyUsageBucket) -> Void) {
-        var bucket = dailyBucket(for: date)
-        body(&bucket)
-        replaceDailyBucket(bucket)
-    }
-
     private mutating func recordEnergyRollup(_ sample: EnergyUsageIntervalSample) {
         let bucketStart = Self.energyRollupStart(for: sample.completedAt)
-        if let index = energyRollups.firstIndex(where: { $0.bucketStart == bucketStart }) {
+        if let index = energyRollups.lastIndex(where: { $0.bucketStart == bucketStart }) {
             energyRollups[index].record(sample)
         } else {
             var rollup = EnergyUsageRollup(bucketStart: bucketStart)
             rollup.record(sample)
+            let needsSort = energyRollups.last.map { bucketStart < $0.bucketStart } ?? false
             energyRollups.append(rollup)
-            energyRollups.sort { $0.bucketStart < $1.bucketStart }
+            if needsSort {
+                energyRollups.sort { $0.bucketStart < $1.bucketStart }
+            }
         }
     }
 
@@ -1407,9 +1410,10 @@ extension IndexUsageMetrics {
     }
 
     fileprivate static func applyCompletedSearch(_ profile: SearchExecutionProfile, to counters: inout SearchUsageCounters) {
-        counters.completed &+= 1
         if profile.wasCancelled {
             counters.cancelled &+= 1
+        } else {
+            counters.completed &+= 1
         }
         if profile.wasStaleRetry {
             counters.staleRetries &+= 1

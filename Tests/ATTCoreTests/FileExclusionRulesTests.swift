@@ -580,6 +580,86 @@ struct FileExclusionRulesTests {
             #expect(queryDecision == fullDecision)
         }
     }
+
+    @Test("negated classes do not cross slashes and escaped brackets match literally")
+    func negatedClassesAndEscapedBracketsMatchGitignoreSemantics() {
+        let root = "/tmp/project"
+        let patterns = [
+            "a[!x]b",
+            "\\[draft\\].txt"
+        ]
+        let rules = FileExclusionRules(patterns: patterns)
+
+        #expect(rules.excludes(url: URL(fileURLWithPath: "\(root)/ayb"), roots: [root], isDirectory: false))
+        #expect(!rules.excludes(url: URL(fileURLWithPath: "\(root)/axb"), roots: [root], isDirectory: false))
+        #expect(!rules.excludes(url: URL(fileURLWithPath: "\(root)/a/b"), roots: [root], isDirectory: false))
+        #expect(rules.excludes(url: URL(fileURLWithPath: "\(root)/[draft].txt"), roots: [root], isDirectory: false))
+        #expect(!rules.excludes(url: URL(fileURLWithPath: "\(root)/d.txt"), roots: [root], isDirectory: false))
+        assertCompiledQueryParity(
+            patterns: patterns,
+            roots: [root],
+            samples: [
+                ("\(root)/ayb", false),
+                ("\(root)/axb", false),
+                ("\(root)/a/b", false),
+                ("\(root)/[draft].txt", false),
+                ("\(root)/d.txt", false)
+            ]
+        )
+    }
+
+    @Test("anchored and recursive negated rules preserve pruning precision")
+    func anchoredAndRecursiveNegatedRulesPreservePruningPrecision() {
+        let root = "/tmp/project"
+        let anchoredPatterns = [
+            "build/",
+            "!/build/keep.txt"
+        ]
+        let rules = FileExclusionRules(patterns: anchoredPatterns)
+
+        #expect(rules.decision(url: URL(fileURLWithPath: "\(root)/build", isDirectory: true), roots: [root], isDirectory: true) == .skipButDescend)
+        #expect(rules.decision(url: URL(fileURLWithPath: "\(root)/a/build", isDirectory: true), roots: [root], isDirectory: true) == .prune)
+        assertCompiledQueryParity(
+            patterns: anchoredPatterns,
+            roots: [root],
+            samples: [
+                ("\(root)/build", true),
+                ("\(root)/build/keep.txt", false),
+                ("\(root)/a/build", true)
+            ]
+        )
+
+        let deepPatterns = [
+            "build/",
+            "!**/keep.txt"
+        ]
+        let deepReincludeRules = FileExclusionRules(patterns: deepPatterns)
+        #expect(deepReincludeRules.decision(url: URL(fileURLWithPath: "\(root)/a/build", isDirectory: true), roots: [root], isDirectory: true) == .skipButDescend)
+        assertCompiledQueryParity(
+            patterns: deepPatterns,
+            roots: [root],
+            samples: [
+                ("\(root)/a/build", true),
+                ("\(root)/a/build/keep.txt", false)
+            ]
+        )
+
+        let recursiveReincludePatterns = [
+            "build/",
+            "!build/**"
+        ]
+        let recursiveRules = FileExclusionRules(patterns: recursiveReincludePatterns)
+        #expect(recursiveRules.decision(url: URL(fileURLWithPath: "\(root)/build", isDirectory: true), roots: [root], isDirectory: true) == .skipButDescend)
+        #expect(recursiveRules.decision(url: URL(fileURLWithPath: "\(root)/build/sub/file.txt", isDirectory: false), roots: [root], isDirectory: false) == .index)
+        assertCompiledQueryParity(
+            patterns: recursiveReincludePatterns,
+            roots: [root],
+            samples: [
+                ("\(root)/build", true),
+                ("\(root)/build/sub/file.txt", false)
+            ]
+        )
+    }
 }
 
 private final class ConcurrentMismatchRecorder: @unchecked Sendable {

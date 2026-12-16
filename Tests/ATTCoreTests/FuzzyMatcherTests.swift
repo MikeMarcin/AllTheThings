@@ -281,6 +281,32 @@ struct FuzzyMatcherTests {
         #expect(FuzzyMatcher.score(record: source, query: "package !path:node_modules") != nil)
     }
 
+    @Test("supports alternation with field prefixes and root directory matching")
+    func alternationAndRootDirectoryMatching() throws {
+        let rootFile = try #require(makeRecord(name: "README.md", directory: "/"))
+        let nestedFile = try #require(makeRecord(name: "README.md", directory: "/tmp/project"))
+
+        #expect(FuzzyMatcher.score(record: rootFile, query: "ext:md|txt") != nil)
+        #expect(FuzzyMatcher.score(record: rootFile, query: "ext:rs|txt") == nil)
+        #expect(FuzzyMatcher.score(record: rootFile, query: "/README.md") != nil)
+        #expect(FuzzyMatcher.score(record: nestedFile, query: "dir:/tmp/project") != nil)
+    }
+
+    @Test("maps highlight spans safely across length-changing case folds")
+    func highlightSpansStayInBoundsAcrossLengthChangingCaseFolds() throws {
+        let record = try #require(makeRecord(name: "StraßeReport.txt", directory: "/tmp/project"))
+        let explanation = try #require(FuzzyMatcher.explain(record: record, query: "report"))
+        let nameUTF16Count = record.name.utf16.count
+        let nameSpans = explanation.spans.filter { $0.field == .name }
+
+        #expect(!nameSpans.isEmpty)
+        for span in nameSpans {
+            #expect(span.location >= 0)
+            #expect(span.length > 0)
+            #expect(span.location + span.length <= nameUTF16Count)
+        }
+    }
+
     private func makeRecord(name: String, directory: String = "/tmp/project", isDirectory: Bool = false) -> FileRecord? {
         let url = URL(fileURLWithPath: directory).appendingPathComponent(name)
         let normalizedName = FuzzyMatcher.normalize(name)

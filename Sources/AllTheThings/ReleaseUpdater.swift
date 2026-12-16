@@ -70,6 +70,7 @@ final class ReleaseUpdater {
         case missingBundleIdentifier(URL)
         case mismatchedBundleIdentifier(expected: String, actual: String)
         case downloadedAppIsNotNewer(downloaded: String, current: String)
+        case invalidURL(URL)
         case downloadFailed(Int)
         case commandFailed(command: String, status: Int32, output: String)
         case codeSignatureInvalid(URL, OSStatus)
@@ -94,6 +95,8 @@ final class ReleaseUpdater {
                 return "The downloaded app has bundle identifier \(actual), but expected \(expected)."
             case let .downloadedAppIsNotNewer(downloaded, current):
                 return "The downloaded app is version \(downloaded), which is not newer than \(current)."
+            case .invalidURL(let url):
+                return "The update URL is not valid: \(url.absoluteString)."
             case .downloadFailed(let statusCode):
                 return "The update download failed with HTTP \(statusCode)."
             case let .commandFailed(command, status, output):
@@ -181,32 +184,91 @@ final class ReleaseUpdater {
     }
 
     private struct ReleaseVersion: Comparable {
+        enum PrereleaseIdentifier: Comparable {
+            case numeric(Int)
+            case alphanumeric(String)
+
+            static func < (lhs: PrereleaseIdentifier, rhs: PrereleaseIdentifier) -> Bool {
+                switch (lhs, rhs) {
+                case let (.numeric(left), .numeric(right)):
+                    return left < right
+                case let (.alphanumeric(left), .alphanumeric(right)):
+                    return left < right
+                case (.numeric, .alphanumeric):
+                    return true
+                case (.alphanumeric, .numeric):
+                    return false
+                }
+            }
+        }
+
         let components: [Int]
+        let prerelease: [PrereleaseIdentifier]
 
         init?(_ rawValue: String) {
             var text = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.lowercased().hasPrefix("v") {
+            if text.first == "v" || text.first == "V" {
                 text.removeFirst()
             }
+            if let buildPlusIndex = text.firstIndex(of: "+") {
+                text = String(text[..<buildPlusIndex])
+            }
+            guard !text.isEmpty else { return nil }
 
+            let corePart: Substring
+            let prereleasePart: Substring?
+            if let dashIndex = text.firstIndex(of: "-") {
+                corePart = text[..<dashIndex]
+                let rest = text[text.index(after: dashIndex)...]
+                guard !rest.isEmpty else { return nil }
+                prereleasePart = rest
+            } else {
+                corePart = text[...]
+                prereleasePart = nil
+            }
+
+            let rawCoreComponents = corePart.split(separator: ".", omittingEmptySubsequences: false)
+            guard !rawCoreComponents.isEmpty else { return nil }
             var parsedComponents: [Int] = []
-            for part in text.split(separator: ".") {
-                let digits = part.prefix { character in
-                    character.wholeNumberValue != nil
+            parsedComponents.reserveCapacity(rawCoreComponents.count)
+            for part in rawCoreComponents {
+                guard !part.isEmpty,
+                      part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                      let value = Int(part) else {
+                    return nil
                 }
-
-                guard !digits.isEmpty, let value = Int(digits) else {
-                    break
-                }
-
                 parsedComponents.append(value)
             }
 
-            guard !parsedComponents.isEmpty else {
-                return nil
+            var parsedPrerelease: [PrereleaseIdentifier] = []
+            if let prereleasePart {
+                let identifiers = prereleasePart.split(separator: ".", omittingEmptySubsequences: false)
+                guard !identifiers.isEmpty else { return nil }
+                for identifier in identifiers {
+                    guard !identifier.isEmpty else { return nil }
+                    if identifier.allSatisfy({ $0.isASCII && $0.isNumber }),
+                       let numericValue = Int(identifier) {
+                        parsedPrerelease.append(.numeric(numericValue))
+                    } else {
+                        parsedPrerelease.append(.alphanumeric(String(identifier)))
+                    }
+                }
             }
 
             components = parsedComponents
+            prerelease = parsedPrerelease
+        }
+
+        static func == (lhs: ReleaseVersion, rhs: ReleaseVersion) -> Bool {
+            let count = max(lhs.components.count, rhs.components.count)
+            for index in 0..<count {
+                let left = index < lhs.components.count ? lhs.components[index] : 0
+                let right = index < rhs.components.count ? rhs.components[index] : 0
+                if left != right {
+                    return false
+                }
+            }
+            return lhs.prerelease == rhs.prerelease
         }
 
         static func < (lhs: ReleaseVersion, rhs: ReleaseVersion) -> Bool {
@@ -220,7 +282,22 @@ final class ReleaseUpdater {
                 }
             }
 
-            return false
+            switch (lhs.prerelease.isEmpty, rhs.prerelease.isEmpty) {
+            case (true, true):
+                return false
+            case (false, true):
+                return true
+            case (true, false):
+                return false
+            case (false, false):
+                let commonCount = min(lhs.prerelease.count, rhs.prerelease.count)
+                for index in 0..<commonCount {
+                    if lhs.prerelease[index] != rhs.prerelease[index] {
+                        return lhs.prerelease[index] < rhs.prerelease[index]
+                    }
+                }
+                return lhs.prerelease.count < rhs.prerelease.count
+            }
         }
     }
 
@@ -522,13 +599,20 @@ final class ReleaseUpdater {
         )
     }
 
-    private nonisolated static func releaseIsNewer(_ releaseTag: String, than currentVersion: String) -> Bool {
-        if let releaseVersion = ReleaseVersion(releaseTag),
-           let current = ReleaseVersion(currentVersion) {
-            return releaseVersion > current
+    nonisolated static func releaseIsNewer(_ releaseTag: String, than currentVersion: String) -> Bool {
+        guard let releaseVersion = ReleaseVersion(releaseTag),
+              let current = ReleaseVersion(currentVersion) else {
+            return false
         }
+        return releaseVersion > current
+    }
 
-        return releaseTag != currentVersion && releaseTag != "v\(currentVersion)"
+    nonisolated static func isValidHTTPSURL(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "https" && !(url.host?.isEmpty ?? true)
+    }
+
+    private func openReleasePage(_ url: URL) {
+        NSWorkspace.shared.open(Self.isValidHTTPSURL(url) ? url : Self.releasesURL)
     }
 
     private func currentBundleVersion() -> String {
@@ -549,7 +633,7 @@ final class ReleaseUpdater {
             alert.addButton(withTitle: "Later")
             present(alert, presentingWindow: presentingWindow) { [weak self] response in
                 if response == .alertFirstButtonReturn {
-                    NSWorkspace.shared.open(release.htmlURL)
+                    self?.openReleasePage(release.htmlURL)
                 } else {
                     self?.defaults.set(release.tagName, forKey: DefaultsKey.skippedReleaseTag)
                 }
@@ -566,7 +650,7 @@ final class ReleaseUpdater {
             case .alertFirstButtonReturn:
                 self?.install(release: release, asset: asset, presentingWindow: presentingWindow)
             case .alertSecondButtonReturn:
-                NSWorkspace.shared.open(release.htmlURL)
+                self?.openReleasePage(release.htmlURL)
             default:
                 self?.defaults.set(release.tagName, forKey: DefaultsKey.skippedReleaseTag)
             }
@@ -574,8 +658,11 @@ final class ReleaseUpdater {
     }
 
     private func install(release: GitHubRelease, asset: GitHubAsset, presentingWindow: NSWindow?) {
+        if activeInstall != nil {
+            progressWindowController?.window?.makeKeyAndOrderFront(nil)
+            return
+        }
         activeCheck?.cancel()
-        activeInstall?.cancel()
 
         let progressController = UpdateProgressWindowController()
         progressController.show(attachedTo: presentingWindow)
@@ -699,6 +786,7 @@ final class ReleaseUpdater {
             defaults.synchronize()
             progressWindowController?.closeProgress()
             progressWindowController = nil
+            FSEventCursorStore.default.flushPendingUpdates()
             DiagnosticLogger.shared.flush()
             Darwin.exit(EXIT_SUCCESS)
         } catch {
@@ -746,6 +834,10 @@ final class ReleaseUpdater {
         asset: GitHubAsset,
         using downloadHandler: (URLRequest) async throws -> (URL, URLResponse)
     ) async throws -> DownloadedAsset {
+        guard isValidHTTPSURL(asset.browserDownloadURL) else {
+            throw UpdateError.invalidURL(asset.browserDownloadURL)
+        }
+
         let fileManager = FileManager.default
         let workDirectory = fileManager.temporaryDirectory
             .appendingPathComponent("\(appName)-Update-\(UUID().uuidString)", isDirectory: true)
@@ -756,6 +848,12 @@ final class ReleaseUpdater {
             request.setValue("AllTheThings update installer", forHTTPHeaderField: "User-Agent")
 
             let (temporaryURL, response) = try await downloadHandler(request)
+            var movedTemporaryFile = false
+            defer {
+                if !movedTemporaryFile {
+                    try? fileManager.removeItem(at: temporaryURL)
+                }
+            }
             if let httpResponse = response as? HTTPURLResponse,
                !(200..<300).contains(httpResponse.statusCode) {
                 throw UpdateError.downloadFailed(httpResponse.statusCode)
@@ -764,6 +862,7 @@ final class ReleaseUpdater {
             let destination = workDirectory.appendingPathComponent(sanitizedFileName(asset.name), isDirectory: false)
             try? fileManager.removeItem(at: destination)
             try fileManager.moveItem(at: temporaryURL, to: destination)
+            movedTemporaryFile = true
 
             return DownloadedAsset(archiveURL: destination, workDirectory: workDirectory)
         } catch {
@@ -854,7 +953,7 @@ final class ReleaseUpdater {
             }
         }
 
-        let mountedAppURL = try findAppBundle(in: mountPoint)
+        let mountedAppURL = try findAppBundle(in: mountedImage.mountPoint)
         let copiedAppURL = payloadDirectory.appendingPathComponent(mountedAppURL.lastPathComponent, isDirectory: true)
         _ = try runCommand("/usr/bin/ditto", arguments: [
             mountedAppURL.path,
@@ -906,7 +1005,9 @@ final class ReleaseUpdater {
     private nonisolated static func validateCodeSignature(candidateURL: URL, currentAppURL: URL) throws {
         let candidateCode = try staticCode(for: candidateURL)
         let currentCode = try staticCode(for: currentAppURL)
-        let strictFlags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures)
+        let strictFlags = SecCSFlags(
+            rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode
+        )
 
         var requirement: SecRequirement?
         var status = SecCodeCopyDesignatedRequirement(currentCode, SecCSFlags(), &requirement)
@@ -1017,6 +1118,7 @@ final class ReleaseUpdater {
 
             if (( installed == 0 )); then
                 /bin/rm -rf "${app_path}"
+                /bin/rm -rf "${new_app}"
                 if [[ -d "${backup_path}" ]]; then
                     /bin/mv "${backup_path}" "${app_path}"
                     /usr/bin/open "${app_path}" || true
@@ -1056,7 +1158,9 @@ final class ReleaseUpdater {
     }
 
     private nonisolated static func findAppBundle(in directory: URL) throws -> URL {
-        let resourceKeys: [URLResourceKey] = [.isDirectoryKey]
+        let canonicalRoot = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        let rootPrefix = canonicalRoot == "/" ? "/" : canonicalRoot + "/"
+        let resourceKeys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
         guard let enumerator = FileManager.default.enumerator(
             at: directory,
             includingPropertiesForKeys: resourceKeys,
@@ -1065,7 +1169,15 @@ final class ReleaseUpdater {
             throw UpdateError.appBundleNotFound
         }
 
-        for case let url as URL in enumerator where url.pathExtension == "app" {
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys: Set(resourceKeys))
+            if values?.isSymbolicLink == true {
+                enumerator.skipDescendants()
+                continue
+            }
+            guard url.pathExtension == "app", values?.isDirectory == true else { continue }
+            let canonicalCandidate = url.resolvingSymlinksInPath().standardizedFileURL.path
+            guard canonicalCandidate.hasPrefix(rootPrefix) else { continue }
             return url
         }
 
@@ -1174,9 +1286,15 @@ final class ReleaseUpdater {
         fromAttachPlist plist: String,
         fallbackMountPoint: URL
     ) -> MountedDiskImage {
+        let canonicalFallbackPath = fallbackMountPoint.resolvingSymlinksInPath().standardizedFileURL.path
         let entities = propertyListDictionary(from: plist)?["system-entities"] as? [[String: Any]] ?? []
         let mountedEntity = entities.first { entity in
-            (entity["mount-point"] as? String) == fallbackMountPoint.path
+            guard let mountPath = entity["mount-point"] as? String else { return false }
+            return mountPath == fallbackMountPoint.path
+                || URL(fileURLWithPath: mountPath, isDirectory: true)
+                    .resolvingSymlinksInPath()
+                    .standardizedFileURL
+                    .path == canonicalFallbackPath
         } ?? entities.first { $0["mount-point"] != nil }
         let mountPoint = (mountedEntity?["mount-point"] as? String)
             .map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -1260,31 +1378,63 @@ final class ReleaseUpdater {
         fileManager: FileManager = .default,
         now: Date = Date()
     ) {
-        guard let result = try? runCommandResult("/usr/bin/hdiutil", arguments: ["info", "-plist"]) else {
+        var activeCanonicalMountPaths = Set<String>()
+        if let result = try? runCommandResult("/usr/bin/hdiutil", arguments: ["info", "-plist"]) {
+            var handledTargets = Set<String>()
+            for image in mountedDiskImages(fromInfoPlist: result.standardOutput) {
+                let canonicalMountPath = image.mountPoint.resolvingSymlinksInPath().standardizedFileURL.path
+                guard handledTargets.insert(image.detachTarget).inserted else {
+                    activeCanonicalMountPaths.insert(canonicalMountPath)
+                    continue
+                }
+                guard let workDirectory = staleUpdateWorkDirectory(
+                    for: image.mountPoint,
+                    fileManager: fileManager,
+                    now: now
+                ) else {
+                    activeCanonicalMountPaths.insert(canonicalMountPath)
+                    continue
+                }
+                guard detachDiskImageBestEffort(image), !isMounted(image.mountPoint) else {
+                    activeCanonicalMountPaths.insert(canonicalMountPath)
+                    continue
+                }
+
+                try? fileManager.removeItem(at: workDirectory)
+                DiagnosticLogger.shared.log(
+                    category: "updates",
+                    event: "updates.staleDiskImageDetached",
+                    diagnosticFields: [
+                        "mountPoint": .path(image.mountPoint.path)
+                    ]
+                )
+            }
+        }
+
+        let temporaryDirectory = fileManager.temporaryDirectory.standardizedFileURL
+        guard let children = try? fileManager.contentsOfDirectory(
+            at: temporaryDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey, .creationDateKey, .contentModificationDateKey],
+            options: []
+        ) else {
             return
         }
 
-        var handledTargets = Set<String>()
-        for image in mountedDiskImages(fromInfoPlist: result.standardOutput) {
-            guard handledTargets.insert(image.detachTarget).inserted else { continue }
-            guard let workDirectory = staleUpdateWorkDirectory(
-                for: image.mountPoint,
-                fileManager: fileManager,
-                now: now
-            ) else {
+        let prefix = "\(appName)-Update-"
+        for candidate in children where candidate.lastPathComponent.hasPrefix(prefix) {
+            let values = try? candidate.resourceValues(forKeys: [.isDirectoryKey, .creationDateKey, .contentModificationDateKey])
+            guard values?.isDirectory == true else { continue }
+            let lastTouched = [values?.creationDate, values?.contentModificationDate].compactMap { $0 }.max()
+            guard let lastTouched, now.timeIntervalSince(lastTouched) >= staleUpdateMinimumAge else {
                 continue
             }
-            guard detachDiskImageBestEffort(image) else { continue }
-            guard !isMounted(image.mountPoint) else { continue }
-
-            try? fileManager.removeItem(at: workDirectory)
-            DiagnosticLogger.shared.log(
-                category: "updates",
-                event: "updates.staleDiskImageDetached",
-                diagnosticFields: [
-                    "mountPoint": .path(image.mountPoint.path)
-                ]
-            )
+            let canonicalCandidate = candidate.resolvingSymlinksInPath().standardizedFileURL.path
+            let candidatePrefix = canonicalCandidate + "/"
+            let hasActiveMount = activeCanonicalMountPaths.contains {
+                $0 == canonicalCandidate || $0.hasPrefix(candidatePrefix)
+            }
+            guard !hasActiveMount else { continue }
+            try? fileManager.removeItem(at: candidate)
         }
     }
 
@@ -1294,13 +1444,14 @@ final class ReleaseUpdater {
         now: Date
     ) -> URL? {
         let temporaryDirectory = fileManager.temporaryDirectory.standardizedFileURL
-        let path = mountPoint.standardizedFileURL.path
-        let temporaryPrefix = temporaryDirectory.path.hasSuffix("/")
-            ? temporaryDirectory.path
-            : temporaryDirectory.path + "/"
-        guard !path.hasPrefix("/Volumes/"), path.hasPrefix(temporaryPrefix) else { return nil }
+        let canonicalTemporaryDirectory = temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalPath = mountPoint.resolvingSymlinksInPath().standardizedFileURL.path
+        let temporaryPrefix = canonicalTemporaryDirectory.path.hasSuffix("/")
+            ? canonicalTemporaryDirectory.path
+            : canonicalTemporaryDirectory.path + "/"
+        guard !canonicalPath.hasPrefix("/Volumes/"), canonicalPath.hasPrefix(temporaryPrefix) else { return nil }
 
-        let relativePath = String(path.dropFirst(temporaryPrefix.count))
+        let relativePath = String(canonicalPath.dropFirst(temporaryPrefix.count))
         guard let directoryName = relativePath.split(separator: "/").first,
               directoryName.hasPrefix("\(appName)-Update-") else {
             return nil
@@ -1320,8 +1471,9 @@ final class ReleaseUpdater {
         guard let result = try? runCommandResult("/usr/bin/hdiutil", arguments: ["info", "-plist"]) else {
             return true
         }
+        let targetPath = mountPoint.resolvingSymlinksInPath().standardizedFileURL.path
         return mountedDiskImages(fromInfoPlist: result.standardOutput).contains {
-            $0.mountPoint.standardizedFileURL == mountPoint.standardizedFileURL
+            $0.mountPoint.resolvingSymlinksInPath().standardizedFileURL.path == targetPath
         }
     }
 
@@ -1362,29 +1514,71 @@ final class ReleaseUpdater {
         let errorPipe = Pipe()
         let outputBuffer = CommandOutputBuffer()
         let errorBuffer = CommandOutputBuffer()
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = outputPipe
         process.standardError = errorPipe
 
-        outputPipe.fileHandleForReading.readabilityHandler = { handle in
-            outputBuffer.append(handle.availableData)
+        let drainGroup = DispatchGroup()
+        let outputHandle = outputPipe.fileHandleForReading
+        let errorHandle = errorPipe.fileHandleForReading
+
+        drainGroup.enter()
+        outputHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                if outputBuffer.markFinished() {
+                    drainGroup.leave()
+                }
+            } else {
+                outputBuffer.append(chunk)
+            }
         }
-        errorPipe.fileHandleForReading.readabilityHandler = { handle in
-            errorBuffer.append(handle.availableData)
+        drainGroup.enter()
+        errorHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                if errorBuffer.markFinished() {
+                    drainGroup.leave()
+                }
+            } else {
+                errorBuffer.append(chunk)
+            }
         }
 
         do {
             try process.run()
         } catch {
-            outputPipe.fileHandleForReading.readabilityHandler = nil
-            errorPipe.fileHandleForReading.readabilityHandler = nil
+            outputHandle.readabilityHandler = nil
+            errorHandle.readabilityHandler = nil
+            if outputBuffer.markFinished() {
+                drainGroup.leave()
+            }
+            if errorBuffer.markFinished() {
+                drainGroup.leave()
+            }
+            try? outputHandle.close()
+            try? errorHandle.close()
+            try? outputPipe.fileHandleForWriting.close()
+            try? errorPipe.fileHandleForWriting.close()
             throw error
         }
+        try? outputPipe.fileHandleForWriting.close()
+        try? errorPipe.fileHandleForWriting.close()
         process.waitUntilExit()
 
-        outputPipe.fileHandleForReading.readabilityHandler = nil
-        errorPipe.fileHandleForReading.readabilityHandler = nil
-        outputBuffer.append(outputPipe.fileHandleForReading.readDataToEndOfFile())
-        errorBuffer.append(errorPipe.fileHandleForReading.readDataToEndOfFile())
+        _ = drainGroup.wait(timeout: .now() + 10)
+        outputHandle.readabilityHandler = nil
+        errorHandle.readabilityHandler = nil
+        if outputBuffer.markFinished() {
+            drainGroup.leave()
+        }
+        if errorBuffer.markFinished() {
+            drainGroup.leave()
+        }
+        try? outputHandle.close()
+        try? errorHandle.close()
 
         let output = outputBuffer.string()
         let error = errorBuffer.string()
@@ -1403,11 +1597,20 @@ final class ReleaseUpdater {
     private final class CommandOutputBuffer: @unchecked Sendable {
         private let lock = NSLock()
         private var data = Data()
+        private var finished = false
 
         func append(_ chunk: Data) {
             guard !chunk.isEmpty else { return }
             lock.withLock {
                 data.append(chunk)
+            }
+        }
+
+        func markFinished() -> Bool {
+            lock.withLock {
+                guard !finished else { return false }
+                finished = true
+                return true
             }
         }
 
@@ -1605,9 +1808,9 @@ final class ReleaseUpdater {
         alert.messageText = "Could not install update"
         alert.addButton(withTitle: "View Release")
         alert.addButton(withTitle: "OK")
-        present(alert, presentingWindow: presentingWindow) { response in
+        present(alert, presentingWindow: presentingWindow) { [weak self] response in
             if response == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(release.htmlURL)
+                self?.openReleasePage(release.htmlURL)
             }
         }
     }

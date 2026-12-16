@@ -1,6 +1,7 @@
 @testable import AllTheThings
 import AppKit
 import ATTCore
+import Carbon.HIToolbox
 import Foundation
 import Testing
 
@@ -165,6 +166,69 @@ struct SettingsWindowTests {
         field.stringValue = "-1"
         _ = field.sendAction(field.action, to: field.target)
         #expect(field.stringValue == "0")
+    }
+
+    @MainActor
+    @Test("hotkey recorder captures command shortcuts via performKeyEquivalent and ignores modified escape")
+    func hotkeyRecorderCapturesCommandShortcutsViaPerformKeyEquivalent() throws {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 140),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let recorder = HotKeyRecorderView()
+        window.contentView?.addSubview(recorder)
+        #expect(window.makeFirstResponder(recorder))
+
+        var cancelCount = 0
+        recorder.onCancel = { cancelCount += 1 }
+
+        let cmdShiftSpace = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: " ",
+            charactersIgnoringModifiers: " ",
+            isARepeat: false,
+            keyCode: UInt16(kVK_Space)
+        ))
+        #expect(recorder.performKeyEquivalent(with: cmdShiftSpace))
+        #expect(recorder.recordedHotKey == GlobalHotKey.defaultSearch)
+        #expect(cancelCount == 0)
+
+        let cmdEscape = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false,
+            keyCode: UInt16(kVK_Escape)
+        ))
+        #expect(recorder.performKeyEquivalent(with: cmdEscape))
+        #expect(cancelCount == 0)
+
+        let plainEscape = try #require(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: "\u{1b}",
+            charactersIgnoringModifiers: "\u{1b}",
+            isARepeat: false,
+            keyCode: UInt16(kVK_Escape)
+        ))
+        recorder.keyDown(with: plainEscape)
+        #expect(cancelCount == 1)
     }
 
     @MainActor
