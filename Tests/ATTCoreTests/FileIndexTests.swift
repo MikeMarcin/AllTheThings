@@ -2738,6 +2738,10 @@ struct FileIndexTests {
         }
     }
 
+    // Instrumented scans of thousands of files can outlast the short polling timeout.
+    // Keep this separate from the slice budgets and the wait for the small directory.
+    private static let largeScanTimeout: Duration = .seconds(60)
+
     @Test("background directory refresh resumes across bounded slices")
     func backgroundDirectoryRefreshResumesAcrossBoundedSlices() async throws {
         let fileManager = FileManager.default
@@ -2768,7 +2772,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil {
+        try await waitUntil(timeout: Self.largeScanTimeout) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.optimizedCount == diagnostics.indexedCount
@@ -2779,7 +2783,7 @@ struct FileIndexTests {
         let before = index.currentDiagnostics()
         index.update(paths: [folder.path], priority: .background)
 
-        try await waitUntil(timeout: .seconds(20)) {
+        try await waitUntil(timeout: Self.largeScanTimeout) {
             let diagnostics = index.currentDiagnostics()
             let response = index.search(SearchRequest(
                 query: "CreatedDuringCatchup",
@@ -2855,7 +2859,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: Self.largeScanTimeout) { !index.currentStats().isIndexing }
 
         let independentFile = independent.appendingPathComponent("Independent.swift")
         try "independent".write(to: independentFile, atomically: true, encoding: .utf8)
@@ -2884,7 +2888,7 @@ struct FileIndexTests {
         #expect(completionOrder.snapshot().first == "independent")
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: Self.largeScanTimeout) {
             oversizedCompletion.isMarked && index.currentDiagnostics().pendingRefreshPathCount == 0
         }
     }
@@ -6340,7 +6344,7 @@ struct FileIndexTests {
 
         let index = FileIndex(applicationName: "AllTheThingsTests-\(UUID().uuidString)", loadsSnapshotImmediately: false)
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: Self.largeScanTimeout) {
             let stats = index.currentStats()
             return !stats.isIndexing && stats.indexedCount >= 1_501
         }
@@ -6349,10 +6353,11 @@ struct FileIndexTests {
         index.onStatsChanged = { @MainActor @Sendable stats in
             recorder.append(stats)
         }
-        index.reconcileIndexedRootsInBackground(rootURLs: [root])
+        try #require(index.reconcileIndexedRootsInBackground(rootURLs: [root]) == .started)
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: Self.largeScanTimeout) {
             !index.currentStats().isIndexing
+                && recorder.snapshot().last?.status.hasPrefix("Reconciled") == true
         }
 
         let scanStats = recorder.snapshot().filter { $0.isIndexing && $0.phase == .scanning }
@@ -7611,6 +7616,7 @@ struct FileIndexTests {
     private func waitUntil(
         timeout: Duration = .seconds(5),
         pollInterval: Duration = .milliseconds(25),
+        sourceLocation: SourceLocation = #_sourceLocation,
         _ condition: () -> Bool
     ) async throws {
         let deadline = ContinuousClock.now + timeout
@@ -7622,7 +7628,7 @@ struct FileIndexTests {
             try await Task.sleep(for: pollInterval)
         }
 
-        Issue.record("Timed out waiting for condition")
+        Issue.record("Timed out waiting for condition", sourceLocation: sourceLocation)
     }
 
     private func searchPaths(in index: FileIndex, query: String, includeHidden: Bool = false) -> [String] {
