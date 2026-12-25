@@ -60,6 +60,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "${RUN_SANITIZERS}" == "0" && "${REQUIRE_SANITIZERS}" == "1" ]]; then
+    fail "--no-sanitizers and --require-sanitizers contradict each other."
+fi
+
 cd "${ROOT_DIR}"
 require_command rg
 require_command swift
@@ -192,7 +196,7 @@ fi
 
 if [[ "${#NOT_RUN[@]}" -gt 0 ]]; then
     printf -v not_run '%s, ' "${NOT_RUN[@]}"
-    log "INCOMPLETE: the checks that ran passed, but these did not run: ${not_run%, }"
+    log "INCOMPLETE: these checks did not run: ${not_run%, }"
 else
     log "Native safety checks passed"
 fi
