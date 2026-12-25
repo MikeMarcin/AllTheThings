@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RUN_FULL_SUITE=0
 REQUIRE_SANITIZERS=0
 RUN_SANITIZERS=1
+NOT_RUN=()
 
 usage() {
     cat <<'EOF'
@@ -93,6 +94,7 @@ run_sanitized_test() {
         if [[ "${REQUIRE_SANITIZERS}" == "1" ]]; then
             fail "${sanitizer} sanitizer runtime is blocked by platform policy."
         fi
+        NOT_RUN+=("${sanitizer} sanitizer")
         log "Skipping ${sanitizer} sanitizer: SwiftPM test helper cannot load the sanitizer runtime in this environment"
         return 0
     fi
@@ -137,6 +139,7 @@ run_sanitized_test_if_available() {
         fail "${sanitizer} sanitizer runtime is unavailable."
     fi
 
+    NOT_RUN+=("${sanitizer} sanitizer")
     log "Skipping ${sanitizer} sanitizer: runtime unavailable in this environment"
 }
 
@@ -183,7 +186,13 @@ if [[ "${RUN_SANITIZERS}" == "1" ]]; then
     run_sanitized_test_if_available address .build/safety-address 'FileIndexTests|FileExclusionRulesTests'
     run_sanitized_test_if_available thread .build/safety-thread 'FileIndexTests|FileExclusionRulesTests|FileSystemWatcherTests'
 else
+    NOT_RUN+=("address sanitizer" "thread sanitizer")
     log "Skipping sanitizer lanes"
 fi
 
-log "Native safety checks passed"
+if [[ "${#NOT_RUN[@]}" -gt 0 ]]; then
+    printf -v not_run '%s, ' "${NOT_RUN[@]}"
+    log "INCOMPLETE: the checks that ran passed, but these did not run: ${not_run%, }"
+else
+    log "Native safety checks passed"
+fi

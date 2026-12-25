@@ -71,7 +71,7 @@ tools/safety-check.sh
 
 The gate rejects previously crash-prone patterns such as `String(cString:)` in app sources, direct `dirent.d_name` / `dirent.d_type` tuple access, and Open With completion blocks that can accidentally touch UI state off-main. It also writes a reviewed high-risk pattern inventory to `build/native-safety-inventory.txt`, runs the focused indexing, exclusion-rule, and FSEvents suites, then reruns those crash-prone paths under Address Sanitizer and Thread Sanitizer when the local Xcode/macOS policy allows sanitizer runtimes to load.
 
-To require sanitizer runtime availability, use:
+When a sanitizer does not run, the gate ends with `INCOMPLETE` and names it instead of saying that the checks passed. It still exits 0. To fail instead, use:
 
 ```sh
 tools/safety-check.sh --require-sanitizers
