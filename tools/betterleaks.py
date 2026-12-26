@@ -20,12 +20,12 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY = ROOT / "tools/betterleaks.toml"
-VERSION = "1.9.0"
-# Official v1.9.0 checksums.txt and release-asset digest, checked 2026-10-19.
+VERSION = "1.10.1"
+# Official v1.10.1 checksums.txt and release-asset digest, checked 2026-12-25.
 # This project targets Apple Silicon macOS; other platforms are not installed.
-ARCHIVE = "betterleaks_1.9.0_darwin_arm64.tar.gz"
-ARCHIVE_SHA256 = "83dd7eaab13d44a1e8e347a17064cdef153a1478db473276d41b38d55613d3f2"
-BINARY_SHA256 = "70d2103c2915aababa0e1eea121bd3db0ff0da86bee40ddc6f5982181acaf6d0"
+ARCHIVE = "betterleaks_1.10.1_darwin_arm64.tar.gz"
+ARCHIVE_SHA256 = "ca91eb3b006f15478411f235b5e2712fb15cea74f6701ebadc2364efe0af1403"
+BINARY_SHA256 = "13ac5109fa85a590c7ba6e7f130311e0c60a2bf582c3aac073176c93b46621a8"
 CACHE = ROOT / ".cache/betterleaks" / VERSION / "darwin_arm64"
 BINARY = CACHE / "betterleaks"
 RECOVERY = "Run tools/betterleaks.sh setup. See docs/development/secret-scanning.md."
@@ -234,7 +234,7 @@ def snapshot(mode, directory):
         selected = [name for name in names.split(b"\0") if name]
     else:
         selected = list(entries)
-    # Scan the parent of tree/: v1.9.0 discovers ignore files at the source root
+    # Scan the parent of tree/: v1.10.1 discovers ignore files at the source root
     # even with an explicit ignore-path. The actual files remain scan inputs.
     target = directory / "input/tree"
     target.mkdir(parents=True)
@@ -294,6 +294,28 @@ def history_snapshot(directory):
             "--log-opts=--all --full-history --root -m --no-renames --text --no-ext-diff --no-textconv"], ""
 
 
+def unread_inputs(stderr):
+    """Return inputs the scanner skipped; None marks one it did not name.
+
+    The pinned scanner exits 0 after skipping an unreadable file or damaged
+    archive. Its warnings are the only sign, apart from the findings summary.
+    """
+    unread = []
+    for line in stderr.splitlines():
+        if re.fullmatch(rb"\S+ WRN leaks found: \d+", line):
+            continue
+        if not re.match(rb"\S+ WRN ", line):
+            raise Failure("BetterLeaks could not complete the scan (diagnostics withheld to protect secret values). "
+                          "Check file/object readability and tools/betterleaks.toml; " + RECOVERY)
+        match = re.search(rb' path=("(?:[^"\\]|\\.)*"|[^\s"]+)$', line)
+        try:
+            path = match[1].decode() if match else None
+            unread.append(json.loads(path) if path and path.startswith('"') else path)
+        except ValueError:
+            unread.append(None)
+    return unread
+
+
 def scan(mode):
     check_binary()  # Also required for an empty index; never silently skip setup.
     require(POLICY.is_file(), "Missing tools/betterleaks.toml. Restore the repository policy and retry.")
@@ -305,15 +327,16 @@ def scan(mode):
         result = run([str(BINARY), *args, "--config=" + str(POLICY),
                       "--gitleaks-ignore-path=" + str(directory / "empty.ignore"),
                       "--ignore-gitleaks-allow", "--validation=false", "--confidence=low",
-                      "--redact=100", "--no-banner", "--no-color", "--log-level=error",
+                      "--redact=100", "--no-banner", "--no-color", "--log-level=warn",
                       "--exit-code=10", "--max-target-megabytes=0",
                       "--max-decode-depth=5", "--max-archive-depth=8",
                       "--report-format=template", "--report-template=report.tmpl", "--report-path=-"],
-                     cwd=directory, env=environment())
+                     cwd=directory, env=dict(environment(), TMPDIR=str(directory)))
         # No raw diagnostics or full reports reach the console or a disk report.
-        require(result.returncode in (0, 10) and not result.stderr,
+        require(result.returncode in (0, 10),
                 "BetterLeaks could not complete the scan (diagnostics withheld to protect secret values). "
                 "Check file/object readability and tools/betterleaks.toml; " + RECOVERY)
+        unread = unread_inputs(result.stderr)
         try:
             findings = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
             for finding in findings:
@@ -331,6 +354,11 @@ def scan(mode):
                 json.dumps(name, ensure_ascii=True), finding["line"], finding["column"], finding["rule"],
                 " commit=" + finding["commit"] if finding["commit"] else ""))
         print("BetterLeaks: {} finding(s).".format(len(findings)))
+        if unread:
+            names = sorted({json.dumps(name[len(prefix):] if name.startswith(prefix) else name)
+                            for name in unread if name})
+            raise Failure("The scanner could not read {} input(s); the scan is incomplete.{}".format(
+                len(unread), " Paths: " + ", ".join(names[:20]) if names else ""))
         return 1 if findings else 0
 
 

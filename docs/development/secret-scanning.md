@@ -16,17 +16,17 @@ tools/betterleaks.sh install-hook
 ```
 
 Only `setup` downloads anything. It downloads the official stable
-[BetterLeaks v1.9.0 release](https://github.com/betterleaks/betterleaks/releases/tag/v1.9.0),
+[BetterLeaks v1.10.1 release](https://github.com/betterleaks/betterleaks/releases/tag/v1.10.1),
 verifies the archive's pinned SHA-256, extracts only the executable, verifies its
 pinned SHA-256 and actual `version` output, and installs it under
-`.cache/betterleaks/1.9.0/darwin_arm64/`. The existing `.cache/` ignore rule keeps
+`.cache/betterleaks/1.10.1/darwin_arm64/`. The existing `.cache/` ignore rule keeps
 the executable out of Git. No package manager, Go installation, or global Git
 configuration is needed.
 
-The selected archive is `betterleaks_1.9.0_darwin_arm64.tar.gz`; its SHA-256 is
-`83dd7eaab13d44a1e8e347a17064cdef153a1478db473276d41b38d55613d3f2`.
+The selected archive is `betterleaks_1.10.1_darwin_arm64.tar.gz`; its SHA-256 is
+`ca91eb3b006f15478411f235b5e2712fb15cea74f6701ebadc2364efe0af1403`.
 This was checked against the release's `checksums.txt` and GitHub release-asset
-digest on October 19, 2026. Both archive and executable hashes are recorded in
+digest on December 25, 2026. Both archive and executable hashes are recorded in
 [`tools/betterleaks.py`](../../tools/betterleaks.py). Every scan verifies the
 executable hash and version again. Setup is idempotent and refuses a conflicting
 executable or symlink instead of replacing it.
@@ -70,11 +70,12 @@ Scans never stage, reset, stash, rewrite history, or alter working files.
 
 Exit status is `0` for a completed clean scan, `1` for findings, and `2` for a
 tooling/scan failure. Git normally reports a failed pre-commit hook as commit
-exit status `1`. Findings show the file, line, column, rule ID and, for history,
-commit ID. Secret values, matched source excerpts, authors, commit messages, and
-credential metadata are not printed. Scanner reports contain locations only;
-there are no full JSON reports written to disk. Raw subprocess errors are
-withheld because they can contain source text or credentials.
+exit status `1`. A file the scanner cannot read, such as a damaged archive, is
+named and gives `2`. Findings show the file, line, column, rule ID and, for
+history, commit ID. Secret values, matched source excerpts, authors, commit
+messages, and credential metadata are not printed. Scanner reports contain
+locations only; there are no full JSON reports written to disk. Raw subprocess
+errors are withheld because they can contain source text or credentials.
 
 Full-file scans use private temporary snapshots, removed on completion or normal
 interrupt. Symlinks are scanned as their stored target text; their targets are
@@ -93,9 +94,9 @@ filenames. Upstream rule-specific heuristics and false-positive filters remain.
 All confidence levels are scanned. There are currently no project exceptions,
 baselines, or disabled rules.
 
-The v1.9.0 executable's `version`, `--help`, `git --help`, `dir --help`, native
+The v1.10.1 executable's `version`, `--help`, `git --help`, `dir --help`, native
 scan behavior, and
-[tagged implementation](https://github.com/betterleaks/betterleaks/blob/v1.9.0/cmd/root.go)
+[tagged implementation](https://github.com/betterleaks/betterleaks/blob/v1.10.1/cmd/root.go)
 were checked. In particular, `--gitleaks-ignore-path` **does not** prevent this
 release from also loading a target-local `.betterleaksignore` or `.gitleaksignore`.
 The integration therefore isolates the scan root instead of relying on that flag
@@ -115,7 +116,7 @@ are used. There is no automatic setup, update, fetch, or remote scanning.
 
 When upgrading, review the new release's actual CLI, rule inheritance, ignore
 discovery, redaction, and offline behavior before changing the hashes. The wrapper
-is specific to v1.9.0; do not substitute another binary or assume Gitleaks/v2
+is specific to v1.10.1; do not substitute another binary or assume Gitleaks/v2
 compatibility.
 
 ## Findings and troubleshooting
@@ -194,11 +195,13 @@ rules retain their own entropy, contextual, and false-positive heuristics.
 Binary formats, encoded content, encrypted files, Git LFS objects not present
 locally, and unsupported archives can conceal secrets. Decoding is limited to
 five levels and archive recursion to eight; there is no explicit file-size cap.
-No OCR or live validity check is performed. Untracked files, reflog-only or
-unreachable objects, remote-only refs, and commit messages are outside the stated
-coverage. Shallow history is visibly reported as limited; missing objects fail
-instead of being fetched. Submodule gitlinks are refused by file scans and must
-be scanned in their own repositories. History does not recurse into submodules.
-The hook can be bypassed by Git's `--no-verify` or a hook-path change, and the
-repository's wrapper/policy can be edited; this is a local developer guard, not
-an enforcement boundary against a contributor controlling their checkout.
+History scans read archives as raw bytes and do not open them, so a secret
+inside an archive that was later deleted is not found. No OCR or live validity
+check is performed. Untracked files, reflog-only or unreachable objects,
+remote-only refs, and commit messages are outside the stated coverage. Shallow
+history is visibly reported as limited; missing objects fail instead of being
+fetched. Submodule gitlinks are refused by file scans and must be scanned in
+their own repositories. History does not recurse into submodules. The hook can
+be bypassed by Git's `--no-verify` or a hook-path change, and the repository's
+wrapper/policy can be edited; this is a local developer guard, not an
+enforcement boundary against a contributor controlling their checkout.

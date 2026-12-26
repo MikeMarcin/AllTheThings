@@ -17,6 +17,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -320,8 +321,27 @@ def native_behavior(base):
     fingerprint = json.loads(result.stdout)["fingerprint"]
     (path / ".gitleaksignore").write_text(fingerprint + "\n")
     invoke(args + ["--ignore-gitleaks-allow"], path, env, protected=True)
-    # --gitleaks-ignore-path alone does NOT disable target-local ignores in v1.9.0.
-    print("PASS: native v1.9.0 allow-comment and target-ignore behavior verified", flush=True)
+    # --gitleaks-ignore-path alone does NOT disable target-local ignores in v1.10.1.
+    print("PASS: native v1.10.1 allow-comment and target-ignore behavior verified", flush=True)
+
+
+def unread_inputs(base):
+    repo = Repo(base, "unread inputs")
+    repo.seed()
+    archive = repo.path / "docs/sample.zip"
+    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
+        package.writestr("inner.txt", 'token = "' + token() + '"\n')
+    repo.git("add", ".")
+    for command in ("staged", "working"):
+        expect(b"docs/sample.zip" in repo.scan(command, 1).stdout, "Intact archive was not scanned")
+    archive.write_bytes(archive.read_bytes()[:-30])
+    repo.write("docs/found.md", 'token = "' + token() + '"\n')
+    repo.git("add", ".")
+    for command in ("staged", "working"):
+        result = repo.scan(command, 2)
+        expect(b"docs/sample.zip" in result.stderr, "Damaged archive was not identified")
+        expect(b"docs/found.md" in result.stdout, "Incomplete scan withheld its findings")
+    print("PASS: damaged archives make a scan incomplete, never clean", flush=True)
 
 
 def merge_and_index_edges(base):
@@ -399,6 +419,7 @@ def main():
         clean_and_index(base)
         failures_and_hooks(base)
         suppression_and_history(base)
+        unread_inputs(base)
         merge_and_index_edges(base)
     print("PASS: {} assertions against BetterLeaks {} on {} {} (Python {}).".format(
         CHECKS, scanner.VERSION, scanner.platform.system(), scanner.platform.machine(), sys.version.split()[0]))
