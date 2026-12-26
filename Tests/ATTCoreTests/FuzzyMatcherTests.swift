@@ -328,4 +328,46 @@ struct FuzzyMatcherTests {
             normalizedPath: normalizedPath
         )
     }
+
+    private func names(matching query: String, among names: [String]) -> [String] {
+        names.filter { name in
+            let record = FileRecord(
+                id: FileRecord.stableID(for: "/root/" + name),
+                path: "/root/" + name,
+                name: name,
+                directoryPath: "/root",
+                fileExtension: FuzzyMatcher.normalize((name as NSString).pathExtension),
+                sizeBytes: 0,
+                modifiedTime: 0,
+                createdTime: nil,
+                isDirectory: false,
+                isHidden: false,
+                volumeName: "",
+                normalizedName: FuzzyMatcher.normalize(name),
+                normalizedPath: FuzzyMatcher.normalize("/root/" + name)
+            )
+            return FuzzyMatcher.explain(record: record, query: query) != nil
+        }
+    }
+
+    @Test("a leading star pattern matches the whole name")
+    func leadingStarPatternsMatchWholeName() {
+        let all = ["x.js", "x.json", "x.js.map", "x.tar.gz", "x.tgz", ".gitignore", "a.gitignore"]
+        #expect(names(matching: "*.js", among: all) == ["x.js"])
+        #expect(names(matching: "*.js*", among: all) == ["x.js", "x.json", "x.js.map"])
+        #expect(names(matching: "*.tar*", among: all) == ["x.tar.gz"])
+        #expect(names(matching: "*.t?z", among: all) == ["x.tgz"])
+        #expect(names(matching: "*.gitignore", among: all) == [".gitignore", "a.gitignore"])
+    }
+
+    @Test("a term finds text that a combining mark extends")
+    func termsMatchInsideCombinedCharacters() {
+        let all = ["हिन्दी.txt", "ไม้.txt", "❤️ list.txt", "plain.txt"]
+        for quote in ["", "\""] {
+            #expect(names(matching: quote + "हिन्द" + quote, among: all) == ["हिन्दी.txt"])
+            #expect(names(matching: quote + "ไม" + quote, among: all) == ["ไม้.txt"])
+            #expect(names(matching: quote + "❤" + quote, among: all) == ["❤️ list.txt"])
+        }
+        #expect(names(matching: "-हिन्द", among: all) == ["ไม้.txt", "❤️ list.txt", "plain.txt"])
+    }
 }

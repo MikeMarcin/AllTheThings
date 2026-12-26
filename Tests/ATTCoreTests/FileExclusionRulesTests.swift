@@ -677,4 +677,20 @@ private final class ConcurrentMismatchRecorder: @unchecked Sendable {
         defer { lock.unlock() }
         storedMessages.append(message)
     }
+
+    @Test("accented patterns match either Unicode form of a path")
+    func accentedPatternsMatchEitherUnicodeForm() {
+        for pattern in ["Café/", "/Café/", "Caf\u{e9}*/", "docs/Café/**"] {
+            for patternForm in [pattern.precomposedStringWithCanonicalMapping, pattern.decomposedStringWithCanonicalMapping] {
+                let rules = FileExclusionRules(patterns: [patternForm])
+                let parent = pattern.hasPrefix("docs") ? "/root/docs/Café" : "/root/Café"
+                for path in [parent + "/menu.txt"].flatMap({
+                    [$0.precomposedStringWithCanonicalMapping, $0.decomposedStringWithCanonicalMapping]
+                }) {
+                    #expect(rules.decision(url: URL(fileURLWithPath: path), roots: ["/root"], isDirectory: false) == .prune)
+                    #expect(rules.makeQuery(roots: ["/root"]).decision(path: path, isDirectory: false) == .prune)
+                }
+            }
+        }
+    }
 }

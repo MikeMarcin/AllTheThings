@@ -54,6 +54,7 @@ enum SnapshotLayout {
         static let pathPostings = "pathPostings.bin"
         static let extensionPostings = "extensionPostings.bin"
         static let metadataOverlay = "metadataOverlay.bin"
+        static let residualDelta = "residualDelta.bin"
         static let scanState = "scan-state.json"
     }
 

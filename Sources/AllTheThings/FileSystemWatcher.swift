@@ -8,24 +8,23 @@ struct FileSystemEvent: Sendable {
     let eventID: FSEventStreamEventId
 
     init(path: String, flags: FSEventStreamEventFlags, eventID: FSEventStreamEventId) {
-        // FSEvents supplies canonical paths. Synthetic events used by repair and tests
-        // occasionally do not, so normalize those exceptional cases once at ingress.
-        if Self.requiresPathNormalization(path) {
-            self.path = URL(fileURLWithPath: path).standardizedFileURL.path
-        } else {
-            self.path = path
-        }
+        self.path = IndexedPathMapper.normalized(path)
         self.flags = flags
         self.eventID = eventID
     }
 
-    private static func requiresPathNormalization(_ path: String) -> Bool {
-        (path.count > 1 && path.hasSuffix("/"))
-            || path.contains("//")
-            || path.contains("/./")
-            || path.contains("/../")
-            || path.hasSuffix("/.")
-            || path.hasSuffix("/..")
+    /// Builds the events of one stream callback, spelled the way the index stores paths.
+    static func events(
+        paths: [String],
+        flags: UnsafeBufferPointer<FSEventStreamEventFlags>,
+        eventIDs: UnsafeBufferPointer<FSEventStreamEventId>,
+        pathMapper: IndexedPathMapper
+    ) -> [FileSystemEvent] {
+        zip(paths, zip(flags, eventIDs)).flatMap { path, details in
+            pathMapper.storedPaths(for: path).map {
+                FileSystemEvent(path: $0, flags: details.0, eventID: details.1)
+            }
+        }
     }
 
     var historyReplayCompleted: Bool {
@@ -873,7 +872,7 @@ enum FSEventLiveRefreshScopeRouter {
             return path
         }
 
-        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL.path
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
         guard pathIsWithinRoot(parent, root: rootPath) else {
             return rootPath
         }
@@ -902,7 +901,7 @@ enum FSEventReconciliationScopeRouter {
         var updatePaths: [String] = []
 
         for rawPath in paths {
-            let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+            let path = IndexedPathMapper.normalized(rawPath)
             guard seen.insert(path).inserted else { continue }
             if isDirectory(path) {
                 directoryPaths.append(path)
@@ -950,13 +949,18 @@ final class FileSystemWatcher {
     final class EventSink: @unchecked Sendable {
         static let maximumEventsPerDelivery = 2_048
 
+        let pathMapper: IndexedPathMapper
         private let lock = NSLock()
         private let eventHandler: @MainActor @Sendable ([FileSystemEvent]) -> Void
         private var pendingEventsByPath: [String: FileSystemEvent] = [:]
         private var isDeliveryScheduled = false
         private var isActive = true
 
-        init(eventHandler: @escaping @MainActor @Sendable ([FileSystemEvent]) -> Void) {
+        init(
+            pathMapper: IndexedPathMapper = IndexedPathMapper(rootPaths: []),
+            eventHandler: @escaping @MainActor @Sendable ([FileSystemEvent]) -> Void
+        ) {
+            self.pathMapper = pathMapper
             self.eventHandler = eventHandler
         }
 
@@ -1100,7 +1104,7 @@ final class FileSystemWatcher {
             }
             let preservedEvents = stopWithoutLock(preservePendingEvents: isSameRootReconfiguration)
 
-            let sink = EventSink(eventHandler: eventHandler)
+            let sink = EventSink(pathMapper: IndexedPathMapper(rootPaths: paths), eventHandler: eventHandler)
             var context = FSEventStreamContext(
                 version: 0,
                 info: Unmanaged.passUnretained(sink).toOpaque(),
@@ -1115,10 +1119,12 @@ final class FileSystemWatcher {
                 let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] ?? []
                 let flags = UnsafeBufferPointer(start: eventFlags, count: eventCount)
                 let ids = UnsafeBufferPointer(start: eventIDs, count: eventCount)
-                let events = paths.prefix(eventCount).enumerated().map { offset, path in
-                    FileSystemEvent(path: path, flags: flags[offset], eventID: ids[offset])
-                }
-                sink.deliver(events)
+                sink.deliver(FileSystemEvent.events(
+                    paths: paths,
+                    flags: flags,
+                    eventIDs: ids,
+                    pathMapper: sink.pathMapper
+                ))
             }
 
             let createdStream = FSEventStreamCreate(
@@ -1493,7 +1499,7 @@ private final class FSEventHistoryReplayCollector: @unchecked Sendable {
         rootPath: String,
         decision: FileExclusionRules.Decision
     ) -> String {
-        let path = URL(fileURLWithPath: event.path).standardizedFileURL.path
+        let path = event.path
         guard path != rootPath else { return rootPath }
 
         if event.itemIsDirectory || event.requiresRecursiveRescan || decision == .skipButDescend {
@@ -1508,7 +1514,7 @@ private final class FSEventHistoryReplayCollector: @unchecked Sendable {
     }
 
     private func parentScope(for path: String, rootPath: String) -> String {
-        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL.path
+        let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
         if rootPath == "/" {
             return parent.isEmpty ? "/" : parent
         }
@@ -1537,6 +1543,7 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
 
     private let queue = DispatchQueue(label: "att.fsevents.history", qos: .utility)
     private let roots: [URL]
+    private let pathMapper: IndexedPathMapper
     private let sinceEventID: FSEventStreamEventId
     private let timeout: TimeInterval
     private let eventHandler: @Sendable ([FileSystemEvent]) -> Void
@@ -1554,6 +1561,7 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
         completion: @escaping @Sendable (FSEventHistoryReplayCompletion) -> Void
     ) {
         self.roots = roots
+        pathMapper = IndexedPathMapper(rootPaths: roots.map { $0.standardizedFileURL.path })
         self.sinceEventID = sinceEventID
         self.timeout = timeout
         self.eventHandler = eventHandler
@@ -1582,10 +1590,12 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
             let paths = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] ?? []
             let flags = UnsafeBufferPointer(start: eventFlags, count: eventCount)
             let ids = UnsafeBufferPointer(start: eventIDs, count: eventCount)
-            let events = paths.prefix(eventCount).enumerated().map { offset, path in
-                FileSystemEvent(path: path, flags: flags[offset], eventID: ids[offset])
-            }
-            session.handle(events)
+            session.handle(FileSystemEvent.events(
+                paths: paths,
+                flags: flags,
+                eventIDs: ids,
+                pathMapper: session.pathMapper
+            ))
         }
 
         let flags = UInt32(kFSEventStreamCreateFlagUseCFTypes)

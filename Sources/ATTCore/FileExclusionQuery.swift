@@ -224,7 +224,7 @@ final class FileExclusionQuery {
 
     private static func normalizedRootPath(_ root: String) -> String {
         guard root.count > 1 else { return root }
-        var normalized = root
+        var normalized = root.precomposedForExclusionMatching
         while normalized.count > 1, normalized.hasSuffix("/") {
             normalized.removeLast()
         }
@@ -361,7 +361,7 @@ private final class Rule {
     }
 
     init?(rawPattern: String) {
-        var pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        var pattern = rawPattern.precomposedForExclusionMatching.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pattern.isEmpty, !pattern.hasPrefix("#") else { return nil }
 
         if pattern.hasSuffix("\r") {

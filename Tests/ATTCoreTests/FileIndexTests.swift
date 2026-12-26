@@ -1251,6 +1251,356 @@ struct FileIndexTests {
         }
     }
 
+    /// Pauses a concurrent compaction after its package is built and before it installs.
+    private final class CompactionGate: @unchecked Sendable {
+        private let entered = DispatchSemaphore(value: 0)
+        private let released = DispatchSemaphore(value: 0)
+
+        func install(on index: FileIndex) {
+            index.setConcurrentCompactionWillInstallForTesting { [self] in
+                entered.signal()
+                _ = released.wait(timeout: .now() + 60)
+            }
+        }
+
+        func waitUntilBuilt() -> Bool { entered.wait(timeout: .now() + 60) == .success }
+
+        func open(on index: FileIndex) {
+            index.setConcurrentCompactionWillInstallForTesting(nil)
+            released.signal()
+        }
+    }
+
+    private func compactingIndex(applicationName: String) -> FileIndex {
+        FileIndex(
+            applicationName: applicationName,
+            loadsSnapshotImmediately: false,
+            largeOverlayPersistRecordLimit: 0,
+            largeOverlayPersistDelay: 0.05,
+            concurrentCompactionRecordLimit: 0
+        )
+    }
+
+    private func resultPaths(_ index: FileIndex, _ query: String) -> Set<String> {
+        Set(index.search(SearchRequest(
+            query: query,
+            sort: SortSpec(column: .relevance, ascending: false)
+        ), maxResults: 100).results.map(\.record.path))
+    }
+
+    @Test("updates apply during a concurrent compaction and survive its installation")
+    func concurrentCompactionCarriesOverResidualChanges() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        let kept = root.appendingPathComponent("Kept.txt")
+        let removed = root.appendingPathComponent("Removed.txt")
+        let early = root.appendingPathComponent("Early.txt")
+        let late = root.appendingPathComponent("Late.txt")
+        for url in [kept, removed] { try "x".write(to: url, atomically: true, encoding: .utf8) }
+
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        let support = supportDirectory(applicationName: applicationName)
+        defer { try? fileManager.removeItem(at: support) }
+        let index = compactingIndex(applicationName: applicationName)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+
+        let gate = CompactionGate()
+        gate.install(on: index)
+        try "x".write(to: early, atomically: true, encoding: .utf8)
+        index.update(paths: [early.path])
+        #expect(gate.waitUntilBuilt())
+
+        try "x".write(to: late, atomically: true, encoding: .utf8)
+        try fileManager.removeItem(at: removed)
+        try fileManager.removeItem(at: early)
+        let completion = CompletionFlag()
+        for url in [late, removed, early] {
+            index.update(paths: [url.path]) { completion.mark() }
+        }
+        // The update finishes while the compaction is still held open.
+        try await waitUntil(timeout: .seconds(30)) {
+            completion.isMarked && index.currentDiagnostics().pendingRefreshPathCount == 0
+                && resultPaths(index, "Late") == [late.path]
+                && resultPaths(index, "Removed").isEmpty
+                && resultPaths(index, "Early").isEmpty
+        }
+
+        let packageURL = SnapshotLayout.packageURL(in: support)
+        let oldManifest = try Data(contentsOf: packageURL.appendingPathComponent(SnapshotLayout.FileName.manifest))
+        gate.open(on: index)
+        try await waitUntil(timeout: .seconds(30)) {
+            (try? Data(contentsOf: packageURL.appendingPathComponent(SnapshotLayout.FileName.manifest)))
+                .map { $0 != oldManifest } == true
+                && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+        func expectFinalState(_ index: FileIndex) {
+            #expect(resultPaths(index, "Kept") == [kept.path])
+            #expect(resultPaths(index, "Late") == [late.path])
+            #expect(resultPaths(index, "Removed").isEmpty)
+            #expect(resultPaths(index, "Early").isEmpty)
+        }
+        expectFinalState(index)
+
+        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        expectFinalState(reloaded)
+    }
+
+    @Test("a crash between installing a compacted package and its delta keeps the residual changes")
+    func interruptedCompactionInstallKeepsResidualChanges() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        let base = root.appendingPathComponent("Base.txt")
+        try "x".write(to: base, atomically: true, encoding: .utf8)
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        let support = supportDirectory(applicationName: applicationName)
+        defer { try? fileManager.removeItem(at: support) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+
+        let packageURL = SnapshotLayout.packageURL(in: support)
+        let manifest = try JSONDecoder().decode(
+            CompactSnapshotManifest.self,
+            from: Data(contentsOf: packageURL.appendingPathComponent(SnapshotLayout.FileName.manifest))
+        )
+        let residualURL = packageURL.appendingPathComponent(SnapshotLayout.FileName.residualDelta)
+        try StructuralDeltaStore.writeStandalone(
+            StructuralDelta(
+                baseIdentity: StructuralDeltaBaseIdentity(
+                    schemaVersion: manifest.schemaVersion,
+                    recordCount: manifest.recordCount,
+                    savedAt: manifest.savedAt
+                ),
+                changes: [.tombstone(path: base.path)]
+            ),
+            to: residualURL
+        )
+        // The delta on disk still belongs to the base that the package replaced.
+        let store = StructuralDeltaStore(supportDirectory: support)
+        try store.clear()
+        try store.append(
+            baseIdentity: StructuralDeltaBaseIdentity(schemaVersion: 8, recordCount: 1, savedAt: .distantPast),
+            changes: [.tombstone(path: "/stale")]
+        )
+
+        for _ in 0..<2 {
+            let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+            #expect(resultPaths(reloaded, "Base").isEmpty)
+            #expect(!fileManager.fileExists(atPath: residualURL.path))
+        }
+    }
+
+    @Test("a rebuild during a concurrent compaction wins over it")
+    func rebuildSupersedesConcurrentCompaction() async throws {
+        let fileManager = FileManager.default
+        let parent = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        let first = parent.appendingPathComponent("first", isDirectory: true)
+        let second = parent.appendingPathComponent("second", isDirectory: true)
+        for directory in [first, second] {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        defer { try? fileManager.removeItem(at: parent) }
+        let secondFile = second.appendingPathComponent("OnlySecond.txt")
+        try "x".write(to: secondFile, atomically: true, encoding: .utf8)
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        let support = supportDirectory(applicationName: applicationName)
+        defer { try? fileManager.removeItem(at: support) }
+        let index = compactingIndex(applicationName: applicationName)
+        index.replaceRootsAndRebuild([first], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+        let gate = CompactionGate()
+        gate.install(on: index)
+        let added = first.appendingPathComponent("OnlyFirst.txt")
+        try "x".write(to: added, atomically: true, encoding: .utf8)
+        index.update(paths: [added.path])
+        #expect(gate.waitUntilBuilt())
+
+        index.replaceRootsAndRebuild([second], mode: .fresh)
+        gate.open(on: index)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && resultPaths(index, "OnlySecond") == [secondFile.path]
+        }
+        try await waitUntil(timeout: .seconds(30)) {
+            let names = (try? fileManager.contentsOfDirectory(atPath: support.path)) ?? []
+            return !names.contains(where: SnapshotLayout.isCurrentTemporaryPackageName)
+        }
+        #expect(resultPaths(index, "OnlyFirst").isEmpty)
+        #expect(resultPaths(index, "OnlySecond") == [secondFile.path])
+    }
+
+    @Test("case-only renames replace the old name of a file and of a folder's contents")
+    func caseOnlyRenamesRemoveOldNames() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(
+            at: root.appendingPathComponent("Folder", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        defer { try? fileManager.removeItem(at: root) }
+        try #require(pathconf(root.path, Int32(_PC_CASE_SENSITIVE)) == 0)
+        let oldFile = root.appendingPathComponent("Readme.txt").path
+        let newFile = root.appendingPathComponent("README.txt").path
+        let oldChild = root.appendingPathComponent("Folder/child.txt").path
+        let newChild = root.appendingPathComponent("folder/child.txt").path
+        for path in [oldFile, oldChild] { try "x".write(toFile: path, atomically: true, encoding: .utf8) }
+
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+        #expect(rename(oldFile, newFile) == 0)
+        #expect(rename((oldChild as NSString).deletingLastPathComponent, (newChild as NSString).deletingLastPathComponent) == 0)
+        index.update(paths: [
+            oldFile, newFile,
+            (oldChild as NSString).deletingLastPathComponent,
+            (newChild as NSString).deletingLastPathComponent
+        ])
+        try await waitUntil(timeout: .seconds(30)) {
+            resultPaths(index, "readme") == [newFile] && resultPaths(index, "child") == [newChild]
+        }
+
+        // An event for a child of the old folder can arrive after the rename.
+        index.update(exactPaths: [oldChild], recursivePaths: [])
+        try await waitUntil(timeout: .seconds(30)) { index.currentDiagnostics().pendingRefreshPathCount == 0 }
+        #expect(resultPaths(index, "child") == [newChild])
+    }
+
+    @Test("event paths reach a root stored under a symbolic link", arguments: ["/private/tmp", "link"])
+    func eventsUseTheStoredRootSpelling(kind: String) async throws {
+        let fileManager = FileManager.default
+        let name = "AllTheThingsTests-\(UUID().uuidString)"
+        let realParent = kind == "link"
+            ? fileManager.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+            : URL(fileURLWithPath: "/private/tmp/\(name)", isDirectory: true)
+        let real = realParent.appendingPathComponent("real/root", isDirectory: true)
+        try fileManager.createDirectory(at: real, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: realParent) }
+        var root = real
+        if kind == "link" {
+            let link = realParent.appendingPathComponent("link", isDirectory: true)
+            try fileManager.createSymbolicLink(
+                at: link,
+                withDestinationURL: realParent.appendingPathComponent("real", isDirectory: true)
+            )
+            root = link.appendingPathComponent("root", isDirectory: true)
+        }
+        let file = real.appendingPathComponent("Doomed.txt")
+        try "x".write(to: file, atomically: true, encoding: .utf8)
+
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && resultPaths(index, "Doomed").count == 1
+        }
+
+        let resolvedRoot = try #require(realpath(real.path, nil))
+        defer { free(resolvedRoot) }
+        let eventRoot = String(cString: resolvedRoot)
+        try fileManager.removeItem(at: file)
+        index.update(paths: [eventRoot + "/Doomed.txt"])
+        try await waitUntil(timeout: .seconds(30)) { resultPaths(index, "Doomed").isEmpty }
+
+        try "x".write(to: real.appendingPathComponent("Born.txt"), atomically: true, encoding: .utf8)
+        index.update(paths: [eventRoot + "/Born.txt"])
+        let stored = index.allRoots()[0].path + "/Born.txt"
+        try await waitUntil(timeout: .seconds(30)) { resultPaths(index, "Born") == [stored] }
+    }
+
+    @Test("event paths keep their spelling under the volume root")
+    func volumeRootKeepsPrivatePrefix() {
+        let mapper = IndexedPathMapper(rootPaths: ["/"])
+        #expect(mapper.storedPaths(for: "/private/tmp") == ["/private/tmp"])
+        #expect(IndexedPathMapper(rootPaths: ["/tmp"]).storedPaths(for: "/private/tmp/a") == ["/tmp"])
+        #expect(IndexedPathMapper.normalized("/a//b/./c/../d/") == "/a/b/d")
+        #expect(IndexedPathMapper.normalized("/..a/b.../.c") == "/..a/b.../.c")
+        #expect(IndexedPathMapper.normalized("/") == "/")
+        #expect(IndexedPathMapper.normalized("//") == "/")
+    }
+
+    @Test("indexed search returns what matching every record returns for non-ASCII terms")
+    func indexedNonASCIISearchMatchesBruteForce() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        let names = [
+            "日本語", "日x本", "日本", "本日", "東京都庁舎案内", "東京都庁x案内", "東京庁舎案内", "Ünïcode Straße", "привет мир",
+            "привт", "пртвет", "हिन्दी", "ไม้", "❤️ list", "한국어 문서", "한국 문서", "plain", "日", "a日b本c"
+        ]
+        defer { try? fileManager.removeItem(at: root) }
+        for name in names {
+            let directory = root.appendingPathComponent(name + " d", isDirectory: true)
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            try "".write(to: directory.appendingPathComponent("inner.txt"), atomically: false, encoding: .utf8)
+            try "".write(to: root.appendingPathComponent(name + ".txt"), atomically: false, encoding: .utf8)
+        }
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+        func paths(_ query: String) -> [SearchResult] {
+            index.search(SearchRequest(
+                query: query, sort: SortSpec(column: .name, ascending: true), includeHidden: true
+            ), maxResults: 1_000).results
+        }
+        let everything = paths("").map(\.record)
+        #expect(everything.count == names.count * 3 + 1)
+
+        let terms = [
+            "日本", "日本語", "本", "東京都庁舎案内", "東京都庁舎", "привет", "ривет", "हिन्द", "ไม", "❤", "한국어", "문서",
+            "straße", "日x本", "привет-мир", "語日"
+        ]
+        for term in terms {
+            for query in [term, "name:" + term, "path:" + term, "\"" + term + "\"", "-" + term] {
+                let expected = Set(everything.filter { FuzzyMatcher.explain(record: $0, query: query) != nil }.map(\.path))
+                #expect(Set(paths(query).map(\.record.path)) == expected, "query \(query)")
+            }
+        }
+    }
+
+    @Test("quoted backslash paths and separators in names use the index correctly")
+    func separatorTermsSelectTheRightRows() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        let file = root.appendingPathComponent("alpha/beta/Target.txt")
+        try fileManager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        try "".write(to: file, atomically: false, encoding: .utf8)
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+        #expect(resultPaths(index, #""alpha\beta\target""#) == [file.path])
+        #expect(resultPaths(index, #"path:"alpha\beta""#) == [file.path])
+        #expect(resultPaths(index, "name:beta/target").isEmpty)
+    }
+
     @Test("structural delta compaction deadline does not slide as changes continue")
     func structuralDeltaCompactionScheduleDoesNotSlide() async throws {
         let fileManager = FileManager.default

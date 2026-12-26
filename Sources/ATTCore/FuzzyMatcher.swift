@@ -118,7 +118,7 @@ public enum FuzzyMatcher {
         guard !token.isEmpty, !text.isEmpty else { return nil }
         if text == token { return 10_000 }
         if text.hasPrefix(token) { return 8_000 - (text.count - token.count) }
-        if let range = text.range(of: token) {
+        if let range = text.rangeOfNormalizedText(token) {
             return 6_000 - text.distance(from: text.startIndex, to: range.lowerBound)
         }
         return subsequenceScore(text: text, token: token)
@@ -288,14 +288,14 @@ public enum FuzzyMatcher {
                     switch field {
                     case .any:
                         if tokenContainsPathSeparator(token) {
-                            return record.normalizedPath.contains(token)
+                            return record.normalizedPath.containsNormalizedText(token)
                         }
-                        return record.normalizedName.contains(token)
-                            || record.normalizedDirectoryPath.contains(token)
+                        return record.normalizedName.containsNormalizedText(token)
+                            || record.normalizedDirectoryPath.containsNormalizedText(token)
                     case .name:
                         return record.normalizedName.contains(pattern.token)
                     case .path:
-                        return record.normalizedDirectoryPath.contains(token)
+                        return record.normalizedDirectoryPath.containsNormalizedText(token)
                     }
                 }
             case .fileExtension(let pattern, let mode):
@@ -409,7 +409,7 @@ public enum FuzzyMatcher {
     }
 
     static func shortPathMatches(source: String, normalized: String, token: String) -> Bool {
-        normalized.contains(token)
+        normalized.containsNormalizedText(token)
             || shortPathExplanation(source: source, normalized: normalized, token: token, tokenChars: Array(token)) != nil
     }
 
@@ -576,7 +576,7 @@ public enum FuzzyMatcher {
             base: Int,
             baseUTF16Offset: Int = 0
         ) -> MatchExplanation? {
-            guard let range = normalizedText.range(of: matchToken) else { return nil }
+            guard let range = normalizedText.rangeOfNormalizedText(matchToken) else { return nil }
             let start = normalizedText.distance(from: normalizedText.startIndex, to: range.lowerBound)
             let end = normalizedText.distance(from: normalizedText.startIndex, to: range.upperBound)
             let boundaryBonus = isBoundary(in: normalizedText, at: range.lowerBound) ? 500 : 0
@@ -756,15 +756,15 @@ public enum FuzzyMatcher {
            parsed.pattern.token.hasPrefix("*."),
            parsed.pattern.token.count > 2,
            !tokenContainsPathSeparator(parsed.pattern.token) {
-            // A compound suffix needs the basename. The extension field only
-            // stores the portion after the final period.
-            if parsed.pattern.token.dropFirst(2).contains(".") {
+            let suffix = parsed.pattern.token.dropFirst(2)
+            // The extension field only stores the portion after the final period.
+            // A compound suffix, or a star that can cross a period, needs the basename.
+            if suffix.contains(".") || suffix.contains("*") {
                 return [.text(field: .name, pattern: parsed.pattern, mode: .wildcard)]
             }
-            return [.fileExtension(
-                makeSearchPattern(normalizedExtensionToken(parsed.pattern.token), mode: parsed.mode),
-                mode: parsed.mode
-            )]
+            // `*.gitignore` also names the dotfile, which has no extension.
+            let mode: MatchMode = containsWildcardSyntax(String(suffix)) ? .wildcard : .exact
+            return [.fileExtension(makeSearchPattern(String(suffix), mode: mode), mode: mode)]
         }
 
         guard
@@ -1079,11 +1079,11 @@ public enum FuzzyMatcher {
             )
         }
 
-        if let range = text.range(of: token) {
+        if let range = text.rangeOfNormalizedText(token) {
             let offset = text.distance(from: text.startIndex, to: range.lowerBound)
             let boundaryBonus = isBoundary(in: text, at: range.lowerBound) ? 650 : 0
             let score = (basenameBias ? 7_700 : 6_900) + boundaryBonus - min(offset * 12, 900)
-            let end = offset + tokenChars.count
+            let end = text.distance(from: text.startIndex, to: range.upperBound)
             return MatchExplanation(
                 matchClass: .substring,
                 score: score,
@@ -2082,5 +2082,32 @@ public enum FuzzyMatcher {
 private extension String {
     var removingWildcardSyntax: String {
         filter { $0 != "*" && $0 != "?" && $0 != "[" && $0 != "]" && $0 != "!" && $0 != "^" }
+    }
+}
+
+extension String {
+    /// Whether this normalized text contains `token`, compared by UTF-8 bytes.
+    ///
+    /// `String.contains` compares whole characters, so it cannot find `हिन्द` in
+    /// `हिन्दी`, where a vowel sign joins the last letter. The gram index and mapped
+    /// stores compare bytes, and search results must not depend on the store.
+    func containsNormalizedText(_ token: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        var text = self
+        var token = token
+        return text.withUTF8 { textBytes in
+            token.withUTF8 { tokenBytes in
+                memmem(textBytes.baseAddress!, textBytes.count, tokenBytes.baseAddress!, tokenBytes.count) != nil
+            }
+        }
+    }
+
+    /// The first range of `token`, widened to whole characters.
+    func rangeOfNormalizedText(_ token: String) -> Range<String.Index>? {
+        if let range = range(of: token) { return range }
+        guard !utf8.allSatisfy({ $0 < 128 }), let range = range(of: token, options: .literal) else {
+            return nil
+        }
+        return rangeOfComposedCharacterSequences(for: range)
     }
 }

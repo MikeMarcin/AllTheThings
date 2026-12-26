@@ -99,6 +99,18 @@ struct StructuralDelta: Equatable, Sendable {
         tombstonedPaths.contains(path)
     }
 
+    /// The changes recorded here after `earlier` was captured, in apply order.
+    /// Both deltas must describe the same base, with `earlier` a prefix of this one.
+    func changes(since earlier: StructuralDelta) -> [StructuralDeltaChange] {
+        var changes = tombstonedPaths.subtracting(earlier.tombstonedPaths).map {
+            StructuralDeltaChange.tombstone(path: $0)
+        }
+        for (path, record) in upsertsByPath where earlier.upsertsByPath[path] != record {
+            changes.append(.upsert(record))
+        }
+        return changes
+    }
+
     /// Applies changes in order. If a path occurs more than once, the final
     /// upsert or tombstone is the only state retained.
     mutating func apply(
@@ -347,6 +359,30 @@ final class StructuralDeltaStore: @unchecked Sendable {
             }
             return delta
         }
+    }
+
+    /// Writes a delta file that travels inside a snapshot package, so both are
+    /// installed by one rename.
+    static func writeStandalone(_ delta: StructuralDelta, to url: URL) throws {
+        try StructuralDeltaBinaryCodec.encode(delta).write(to: url)
+        let handle = try FileHandle(forUpdating: url)
+        defer { try? handle.close() }
+        try handle.synchronize()
+    }
+
+    /// Returns nil unless the file decodes and belongs to `expectedBaseIdentity`.
+    static func readStandalone(
+        at url: URL,
+        expectedBaseIdentity: StructuralDeltaBaseIdentity
+    ) -> StructuralDelta? {
+        guard
+            let data = try? Data(contentsOf: url),
+            case let .success(delta) = StructuralDeltaBinaryCodec.decode(data),
+            delta.baseIdentity.matches(expectedBaseIdentity)
+        else {
+            return nil
+        }
+        return delta
     }
 
     func clear() throws {

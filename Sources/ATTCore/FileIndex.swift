@@ -1356,7 +1356,7 @@ public final class FileIndex: @unchecked Sendable {
         private(set) var supersededPrefixes: [String] = []
 
         init(root: URL, baselineStore: RecordStore) {
-            rootPath = root.standardizedFileURL.path
+            rootPath = IndexedPathMapper.normalized(root.path)
             self.baselineStore = baselineStore
             seenBaselineRows = PackedRowBitSet(bitCount: baselineStore.count)
             pendingURLs = [root]
@@ -2887,7 +2887,9 @@ public final class FileIndex: @unchecked Sendable {
                     buildsSearchStructures: true,
                     buildsPathGramIndex: false,
                     optimizedSortColumns: optimizedSortColumns.intersection(existingAdditionalColumns),
-                    prefersDegradedSearch: prefersDegradedSearch
+                    // Every search structure is rebuilt here, so the overlay's
+                    // degraded-search preference no longer applies.
+                    prefersDegradedSearch: false
                 )
             }
 
@@ -3353,7 +3355,7 @@ public final class FileIndex: @unchecked Sendable {
             return partialPathGramCandidates(
                 keys: keys, shouldCancel: shouldCancel,
                 fallbackMatches: { rowID in
-                    store.normalizedPath(at: rowID).contains(token)
+                    store.normalizedPath(at: rowID).containsNormalizedText(token)
                 }
             )
         }
@@ -3696,7 +3698,7 @@ public final class FileIndex: @unchecked Sendable {
             if let candidates = expandedPathComponentCandidates(
                 directRows: directRows,
                 rootMatches: { rowID in
-                    store.normalizedPath(at: rowID).contains(token)
+                    store.normalizedPath(at: rowID).containsNormalizedText(token)
                 },
                 shouldCancel: shouldCancel
             ) {
@@ -3759,33 +3761,33 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         func candidatePathIndicesByShortFuzzyComponentExpansion(
-            containing tokenBytes: [UInt8],
+            containing token: String,
             nameCandidates: [Int32]? = nil,
             shouldCancel: @Sendable () -> Bool
         ) -> [Int32]? {
             guard let componentGramIndex, let childLinks,
-                  !tokenBytes.isEmpty, tokenBytes.count <= 3 else { return nil }
+                  !token.isEmpty, token.count <= 3 else { return nil }
 
-            // Three-character terms allow one edit, including a missing byte.
+            // Three-character terms allow one edit, including a missing character.
             // Match directory components once before expanding their subtrees.
-            let distinct = FileIndex.distinctBytes(in: tokenBytes)
+            let distinct = FileIndex.distinctBytes(in: Array(token.utf8))
+            let requiredCount = max(1, distinct.count - FileIndex.editableByteCount(in: token))
             let candidates: [Int32]?
             if case .shared = componentGramIndex, let nameCandidates {
                 candidates = nameCandidates
-            } else if tokenBytes.count == 3, distinct.count > 1 {
+            } else if requiredCount < distinct.count {
                 let index: MappedIntPostingIndex
                 switch componentGramIndex {
                 case .combined(let value), .shared(let value): index = value
                 }
                 candidates = thresholdCandidates(
-                    in: index, requiredCount: distinct.count - 1, tokenBytes: distinct, shouldCancel: shouldCancel
+                    in: index, requiredCount: requiredCount, tokenBytes: distinct, shouldCancel: shouldCancel
                 )
             } else {
                 candidates = candidateComponentIndices(containingAllBytes: distinct, shouldCancel: shouldCancel)
             }
             guard let candidates else { return nil }
 
-            let token = String(decoding: tokenBytes, as: UTF8.self)
             var directRows: [Int32] = []
             for (offset, candidate) in candidates.enumerated() {
                 if offset & 511 == 0, shouldCancel() { return nil }
@@ -3873,7 +3875,7 @@ public final class FileIndex: @unchecked Sendable {
                                 store.normalizedPath(at: rowID),
                                 tokenBytes: tokenBytes
                             )
-                            : store.normalizedPath(at: rowID).contains(token)
+                            : store.normalizedPath(at: rowID).containsNormalizedText(token)
                     },
                     shouldCancel: shouldCancel
                 ) else {
@@ -3887,7 +3889,7 @@ public final class FileIndex: @unchecked Sendable {
                             store.normalizedDirectoryPath(at: rowID),
                             tokenBytes: tokenBytes
                         )
-                        : store.normalizedDirectoryPath(at: rowID).contains(token)
+                        : store.normalizedDirectoryPath(at: rowID).containsNormalizedText(token)
                     return directoryMatches ? RowInterval(start: rowID, end: rowID + 1) : nil
                 })
             }
@@ -4017,7 +4019,7 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         private static func makeModifiedDescending(store: RecordStore) -> [Int] {
-            struct SortKey {
+            struct SortKey: RowSortKey {
                 let row: Int
                 let modifiedTime: TimeInterval
                 let normalizedName: String
@@ -4033,16 +4035,44 @@ public final class FileIndex: @unchecked Sendable {
                 ))
             }
 
-            keys.sort {
+            return sortedRows(&keys, store: store) {
                 if $0.modifiedTime != $1.modifiedTime {
                     return $0.modifiedTime > $1.modifiedTime
                 }
-                if $0.normalizedName != $1.normalizedName {
-                    return $0.normalizedName < $1.normalizedName
-                }
-                return store.path(at: $0.row) < store.path(at: $1.row)
+                return $0.normalizedName == $1.normalizedName ? nil : $0.normalizedName < $1.normalizedName
             }
-            return keys.map(\.row)
+        }
+
+        /// Sorts rows by `precedes`, which returns nil for a tie, and orders ties by path.
+        ///
+        /// Large indexes hold tens of thousands of files with the same name.
+        /// Comparing their paths inside the sort materializes the same paths over and
+        /// over, so each tied row's path is built once, after the primary sort.
+        private static func sortedRows<Key: RowSortKey>(
+            _ keys: inout [Key],
+            store: RecordStore,
+            by precedes: (Key, Key) -> Bool?
+        ) -> [Int] {
+            keys.sort { precedes($0, $1) ?? ($0.row < $1.row) }
+
+            var rows: [Int] = []
+            rows.reserveCapacity(keys.count)
+            var groupStart = 0
+            while groupStart < keys.count {
+                var groupEnd = groupStart + 1
+                while groupEnd < keys.count, precedes(keys[groupStart], keys[groupEnd]) == nil {
+                    groupEnd += 1
+                }
+                if groupEnd - groupStart == 1 {
+                    rows.append(keys[groupStart].row)
+                } else {
+                    var tied = keys[groupStart..<groupEnd].map { (row: $0.row, path: store.path(at: $0.row)) }
+                    tied.sort { $0.path < $1.path }
+                    rows.append(contentsOf: tied.lazy.map(\.row))
+                }
+                groupStart = groupEnd
+            }
+            return rows
         }
 
         private static func makeModifiedAscending(from descending: [Int], store: RecordStore) -> [Int] {
@@ -4052,7 +4082,7 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         private static func makeNameAscending(store: RecordStore) -> [Int] {
-            struct SortKey {
+            struct SortKey: RowSortKey {
                 let row: Int
                 let normalizedName: String
             }
@@ -4066,13 +4096,9 @@ public final class FileIndex: @unchecked Sendable {
                 ))
             }
 
-            keys.sort {
-                if $0.normalizedName != $1.normalizedName {
-                    return $0.normalizedName < $1.normalizedName
-                }
-                return store.path(at: $0.row) < store.path(at: $1.row)
+            return sortedRows(&keys, store: store) {
+                $0.normalizedName == $1.normalizedName ? nil : $0.normalizedName < $1.normalizedName
             }
-            return keys.map(\.row)
         }
 
         private static func makeNameDescending(from ascending: [Int], store: RecordStore) -> [Int] {
@@ -4191,19 +4217,19 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         private static func makeSortOrderAscending(store: RecordStore, column: SortColumn) -> [Int] {
-            struct StringSortKey {
+            struct StringSortKey: RowSortKey {
                 let row: Int
                 let value: String
                 let normalizedName: String
             }
 
-            struct TimeSortKey {
+            struct TimeSortKey: RowSortKey {
                 let row: Int
                 let value: TimeInterval
                 let normalizedName: String
             }
 
-            struct SizeSortKey {
+            struct SizeSortKey: RowSortKey {
                 let row: Int
                 let value: UInt64
                 let normalizedName: String
@@ -4219,16 +4245,12 @@ public final class FileIndex: @unchecked Sendable {
                         normalizedName: store.normalizedName(at: row)
                     ))
                 }
-                keys.sort {
+                return sortedRows(&keys, store: store) {
                     if $0.value != $1.value {
                         return $0.value < $1.value
                     }
-                    if $0.normalizedName != $1.normalizedName {
-                        return $0.normalizedName < $1.normalizedName
-                    }
-                    return store.path(at: $0.row) < store.path(at: $1.row)
+                    return $0.normalizedName == $1.normalizedName ? nil : $0.normalizedName < $1.normalizedName
                 }
-                return keys.map(\.row)
             }
 
             func timeOrder(_ value: (Int) -> TimeInterval) -> [Int] {
@@ -4241,16 +4263,12 @@ public final class FileIndex: @unchecked Sendable {
                         normalizedName: store.normalizedName(at: row)
                     ))
                 }
-                keys.sort {
+                return sortedRows(&keys, store: store) {
                     if $0.value != $1.value {
                         return $0.value < $1.value
                     }
-                    if $0.normalizedName != $1.normalizedName {
-                        return $0.normalizedName < $1.normalizedName
-                    }
-                    return store.path(at: $0.row) < store.path(at: $1.row)
+                    return $0.normalizedName == $1.normalizedName ? nil : $0.normalizedName < $1.normalizedName
                 }
-                return keys.map(\.row)
             }
 
             func sizeOrder() -> [Int] {
@@ -4263,16 +4281,12 @@ public final class FileIndex: @unchecked Sendable {
                         normalizedName: store.normalizedName(at: row)
                     ))
                 }
-                keys.sort {
+                return sortedRows(&keys, store: store) {
                     if $0.value != $1.value {
                         return $0.value < $1.value
                     }
-                    if $0.normalizedName != $1.normalizedName {
-                        return $0.normalizedName < $1.normalizedName
-                    }
-                    return store.path(at: $0.row) < store.path(at: $1.row)
+                    return $0.normalizedName == $1.normalizedName ? nil : $0.normalizedName < $1.normalizedName
                 }
-                return keys.map(\.row)
             }
 
             switch column {
@@ -4627,6 +4641,7 @@ public final class FileIndex: @unchecked Sendable {
     private let indexQueue = DispatchQueue(label: "att.index.work", qos: .userInitiated)
     private let maintenanceControlQueue = DispatchQueue(label: "att.index.maintenance-control", qos: .userInitiated)
     private let checkpointQueue = DispatchQueue(label: "att.index.checkpoint", qos: .utility)
+    private let compactionQueue = DispatchQueue(label: "att.index.compaction", qos: .utility)
     private let metricsSaveQueue = DispatchQueue(label: "att.index.metrics", qos: .utility)
     private let checkpointPersistenceLock = NSLock()
     private let snapshotPackageLock = NSLock()
@@ -4669,6 +4684,7 @@ public final class FileIndex: @unchecked Sendable {
     private var optimizedSearchFallbackSnapshot: SearchSnapshot?
     private var searchSnapshotRevision: UInt64 = 0
     private var roots: [String] = []
+    private var cachedPathMapper: IndexedPathMapper?
     private var exclusionRules: FileExclusionRules
     private var optimizedSortColumns = Set(SortColumn.optimizedIndexColumns)
     private var exclusionEvaluationMode: ExclusionEvaluationMode = .compiledQuery
@@ -4682,6 +4698,10 @@ public final class FileIndex: @unchecked Sendable {
     private var structuralDeltaCompactionScheduledAt: Date?
     private var structuralDeltaCompactionWriterConflictWarningDeadline: Date?
     private var structuralDeltaCompactionIsImmediate = false
+    /// The package a concurrent compaction is building, from capture to installation.
+    private var concurrentCompactionPackageURL: URL?
+    private var concurrentCompactionRecordLimitOverride: Int?
+    private var concurrentCompactionWillInstallForTesting: (@Sendable () -> Void)?
     private var pendingRefreshPaths: [String: PendingRefreshWork] = [:]
     private var pendingDurabilityCompletions: [PendingRefreshCompletion] = []
     private var hasUnpersistedSnapshotChanges = false
@@ -4813,7 +4833,8 @@ public final class FileIndex: @unchecked Sendable {
         backgroundOptimizationPersistDelay: TimeInterval? = nil,
         metadataOverlayPersistDelay: TimeInterval? = nil,
         metadataOverlayCheckpointDelay: TimeInterval? = nil,
-        metadataOverlayPersistLimit: Int? = nil
+        metadataOverlayPersistLimit: Int? = nil,
+        concurrentCompactionRecordLimit: Int? = nil
     ) {
         precondition(!loadsSnapshotImmediately, "Large overlay persist overrides are only for deferred-load test indexes.")
         self.init(
@@ -4836,6 +4857,7 @@ public final class FileIndex: @unchecked Sendable {
         self.metadataOverlayPersistDelayOverride = metadataOverlayPersistDelay.map { max(0, $0) }
         self.metadataOverlayCheckpointDelayOverride = metadataOverlayCheckpointDelay.map { max(0, $0) }
         self.metadataOverlayPersistLimitOverride = metadataOverlayPersistLimit.map { max(0, $0) }
+        self.concurrentCompactionRecordLimitOverride = concurrentCompactionRecordLimit.map { max(0, $0) }
     }
 
     public func currentStats() -> IndexStats {
@@ -5286,7 +5308,10 @@ public final class FileIndex: @unchecked Sendable {
         activityPresentation requestedPresentation: IndexActivityPresentation = .foreground
     ) -> ReconciliationRequestResult {
         let reconcileStarted = Date()
-        let standardizedRequestedPaths = requestedRootURLs?.map { $0.standardizedFileURL.path }
+        let standardizedRequestedPaths = requestedRootURLs.map { urls in
+            let pathMapper = currentPathMapper()
+            return urls.flatMap { pathMapper.storedPaths(for: $0.path) }
+        }
 
         enum ReconcilePlan {
             case ignored
@@ -5468,20 +5493,31 @@ public final class FileIndex: @unchecked Sendable {
         )
     }
 
+    private func currentPathMapper() -> IndexedPathMapper {
+        let state = lock.withLock { (roots: roots, mapper: cachedPathMapper) }
+        if let mapper = state.mapper, mapper.rootPaths == state.roots {
+            return mapper
+        }
+        // Resolving a root touches its volume, so never do it while holding the lock.
+        let mapper = IndexedPathMapper(rootPaths: state.roots)
+        if mapper.resolvedEveryRoot {
+            lock.withLock { cachedPathMapper = mapper }
+        }
+        return mapper
+    }
+
     private func queueUpdate(
         exactPaths rawExactPaths: [String],
         recursivePaths rawRecursivePaths: [String],
         priority: IndexWorkPriority,
         completion: (@Sendable () -> Void)?
     ) {
-        let requestedRecursivePaths = Set(rawRecursivePaths.map {
-            URL(fileURLWithPath: $0).standardizedFileURL.path
-        })
-        let requestedExactPaths = Set(rawExactPaths.map {
-            URL(fileURLWithPath: $0).standardizedFileURL.path
-        }).subtracting(requestedRecursivePaths)
+        let pathMapper = currentPathMapper()
+        let rootPaths = pathMapper.rootPaths
+        let requestedRecursivePaths = Set(rawRecursivePaths.flatMap(pathMapper.storedPaths))
+        let requestedExactPaths = Set(rawExactPaths.flatMap(pathMapper.storedPaths))
+            .subtracting(requestedRecursivePaths)
         let requestedPaths = requestedExactPaths.union(requestedRecursivePaths)
-        let rootPaths = lock.withLock { roots }
         let paths = Set(requestedPaths.filter { path in
             Self.path(path, isWithinAnyRoot: rootPaths)
         })
@@ -6140,7 +6176,8 @@ public final class FileIndex: @unchecked Sendable {
             refreshedResultCount += 1
             switch retryingFileSystemRecordLookup(
                 for: result.record.url,
-                volumeNameCache: volumeNameCache
+                volumeNameCache: volumeNameCache,
+                verifyingCaseBelowRoots: rootPaths
             ) {
             case .missing:
                 removedResultCount += 1
@@ -9808,6 +9845,7 @@ public final class FileIndex: @unchecked Sendable {
             } else if mode == .fuzzy && (!isPreview || field == .name) {
                 nameCandidates = fuzzyNameCandidateIndices(
                     snapshot: snapshot,
+                    token: pattern.token,
                     tokenBytes: tokenBytes,
                     shouldCancel: shouldCancel
                 )
@@ -10007,7 +10045,7 @@ public final class FileIndex: @unchecked Sendable {
         mode: FuzzyMatcher.MatchMode
     ) -> MatchExplanation? {
         guard !token.isEmpty else { return nil }
-        guard snapshot.store.normalizedName(at: rowID).contains(token) else { return nil }
+        guard snapshot.store.normalizedName(at: rowID).containsNormalizedText(token) else { return nil }
         return cheapIndexedNameExplanation(
             snapshot: snapshot,
             rowID: rowID,
@@ -10048,7 +10086,7 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
-        if let range = normalizedName.range(of: token) {
+        if let range = normalizedName.rangeOfNormalizedText(token) {
             let characterOffset = normalizedName.distance(from: normalizedName.startIndex, to: range.lowerBound)
             let byteOffset = normalizedName[..<range.lowerBound].utf8.count
             let boundaryBonus = isSearchBoundary(
@@ -10076,7 +10114,7 @@ public final class FileIndex: @unchecked Sendable {
         token: String,
         mode: FuzzyMatcher.MatchMode
     ) -> MatchExplanation? {
-        guard snapshot.store.normalizedDirectoryPath(at: rowID).contains(token) else { return nil }
+        guard snapshot.store.normalizedDirectoryPath(at: rowID).containsNormalizedText(token) else { return nil }
         let base = mode == .exact ? 3_900 : 3_500
         return MatchExplanation(
             matchClass: .weakPath,
@@ -10141,7 +10179,7 @@ public final class FileIndex: @unchecked Sendable {
             pathCandidates = []
         case .path, .any:
             guard let candidates = snapshot.candidatePathIndicesByShortFuzzyComponentExpansion(
-                containing: tokenBytes,
+                containing: pattern.token,
                 shouldCancel: shouldCancel
             ) else {
                 return nil
@@ -10192,6 +10230,7 @@ public final class FileIndex: @unchecked Sendable {
     ) -> [Int32]? {
         guard let candidates = fuzzyNameCandidateIndices(
             snapshot: snapshot,
+            token: String(decoding: tokenBytes, as: UTF8.self),
             tokenBytes: tokenBytes,
             shouldCancel: shouldCancel
         ) else {
@@ -11725,6 +11764,15 @@ public final class FileIndex: @unchecked Sendable {
     ) -> [Int32]? {
         switch mode {
         case .exact:
+            if field != .name, token.contains("\\") {
+                // The matcher compares a quoted path with `/` separators.
+                return exactTextCandidateIndices(
+                    snapshot: snapshot,
+                    field: .path,
+                    token: token.replacingOccurrences(of: "\\", with: "/"),
+                    shouldCancel: shouldCancel
+                )
+            }
             return exactTextCandidateIndices(
                 snapshot: snapshot,
                 field: field,
@@ -11741,8 +11789,9 @@ public final class FileIndex: @unchecked Sendable {
             )
         case .fuzzy:
             if tokenContainsPathSeparator(token) {
+                // A name never contains a separator, so this term matches nothing.
                 guard field != .name else {
-                    return nil
+                    return []
                 }
                 return candidateIndices(
                     snapshot: snapshot,
@@ -12040,10 +12089,6 @@ public final class FileIndex: @unchecked Sendable {
         token: String,
         shouldCancel: @Sendable () -> Bool
     ) -> [Int32]? {
-        guard token.utf8.allSatisfy({ $0 < 128 }) else {
-            return nil
-        }
-
         let tokenBytes = Array(token.utf8)
         if field == .path {
             return fuzzyPathCandidateIndices(
@@ -12052,13 +12097,14 @@ public final class FileIndex: @unchecked Sendable {
         }
         let nameCandidates = fuzzyNameCandidateIndices(
             snapshot: snapshot,
+            token: token,
             tokenBytes: tokenBytes,
             shouldCancel: shouldCancel
         ).flatMap { candidates -> [Int32]? in
-            // ASCII literals and acronyms cannot match a shorter name, and typo
+            // Literals and acronyms cannot match a shorter name, and typo
             // matching permits at most one or two deletions. Reject impossible
             // lengths before building full match explanations for broad byte hits.
-            let minimumLength = max(0, tokenBytes.count - (tokenBytes.count <= 5 ? 1 : 2))
+            let minimumLength = tokenBytes.count - editableByteCount(in: token)
             var viable: [Int32] = []
             for (offset, rowID) in candidates.enumerated() {
                 if offset & 511 == 0, shouldCancel() { return nil }
@@ -12078,13 +12124,27 @@ public final class FileIndex: @unchecked Sendable {
         return unionPostingLists(pathCandidates, nameCandidates, shouldCancel: shouldCancel)
     }
 
+    /// The most token bytes that typo tolerance lets a matching name omit.
+    ///
+    /// The matcher counts edits in characters, and one edited character can take
+    /// all of its UTF-8 bytes with it.
+    private static func editableByteCount(in token: String) -> Int {
+        let characterCount = token.count
+        let editCount = characterCount < 3 ? 0 : (characterCount <= 5 ? 1 : 2)
+        guard editCount > 0 else { return 0 }
+        guard characterCount < token.utf8.count else { return editCount }
+        return token.map(\.utf8.count).sorted(by: >).prefix(editCount).reduce(0, +)
+    }
+
     private static func fuzzyNameCandidateIndices(
         snapshot: SearchSnapshot,
+        token: String,
         tokenBytes: [UInt8],
         shouldCancel: @Sendable () -> Bool
     ) -> [Int32]? {
         if let candidates = punctuatedFuzzyNameCandidateIndices(
             snapshot: snapshot,
+            token: token,
             tokenBytes: tokenBytes,
             shouldCancel: shouldCancel
         ) {
@@ -12098,7 +12158,7 @@ public final class FileIndex: @unchecked Sendable {
 
         // Typo tolerance starts at three characters. Even when a token
         // contains just two distinct bytes, a substitution can remove one.
-        let allowedMissing = tokenBytes.count < 3 ? 0 : (tokenBytes.count <= 5 ? 1 : 2)
+        let allowedMissing = editableByteCount(in: token)
         let requiredCount = max(1, distinctBytes.count - allowedMissing)
         guard requiredCount < distinctBytes.count else {
             return snapshot.candidateNameIndices(
@@ -12116,6 +12176,7 @@ public final class FileIndex: @unchecked Sendable {
 
     private static func punctuatedFuzzyNameCandidateIndices(
         snapshot: SearchSnapshot,
+        token: String,
         tokenBytes: [UInt8],
         shouldCancel: @Sendable () -> Bool
     ) -> [Int32]? {
@@ -12137,7 +12198,7 @@ public final class FileIndex: @unchecked Sendable {
             return nil
         }
 
-        let allowedMissing = tokenBytes.count <= 5 ? 1 : 2
+        let allowedMissing = max(1, editableByteCount(in: token))
         let requiredCount = max(1, distinctNonSeparatorBytes.count - allowedMissing)
         let typoCandidates: [Int32]?
         if requiredCount < distinctNonSeparatorBytes.count {
@@ -12171,17 +12232,18 @@ public final class FileIndex: @unchecked Sendable {
             return nil
         }
 
-        if tokenBytes.count <= 3 {
+        let characterCount = token.count
+        if characterCount <= 3 {
             let distinctBytes = distinctBytes(in: tokenBytes)
             guard !distinctBytes.isEmpty else {
                 return nil
             }
-            if tokenBytes.count < 3,
+            if characterCount < 3,
                let candidates = snapshot.candidatePathIndices(containingAllBytes: distinctBytes, shouldCancel: shouldCancel) {
                 return candidates
             }
             return snapshot.candidatePathIndicesByShortFuzzyComponentExpansion(
-                containing: tokenBytes, nameCandidates: nameCandidates, shouldCancel: shouldCancel
+                containing: token, nameCandidates: nameCandidates, shouldCancel: shouldCancel
             )
         }
 
@@ -16278,7 +16340,11 @@ public final class FileIndex: @unchecked Sendable {
                 // Refresh paths are canonicalized once at queue ingress and retain
                 // that representation across yielded slices.
                 let url = URL(fileURLWithPath: path)
-                switch fileSystemRecordLookup(for: url, volumeNameCache: updateVolumeNameCache) {
+                switch fileSystemRecordLookup(
+                    for: url,
+                    volumeNameCache: updateVolumeNameCache,
+                    verifyingCaseBelowRoots: indexState.rootPaths
+                ) {
                 case let .record(candidate):
                     let decision = exclusionDecision(
                         for: candidate.url,
@@ -17330,11 +17396,16 @@ public final class FileIndex: @unchecked Sendable {
 
     private func retryingFileSystemRecordLookup(
         for url: URL,
-        volumeNameCache: ScanVolumeNameCache
+        volumeNameCache: ScanVolumeNameCache,
+        verifyingCaseBelowRoots rootPaths: [String]? = nil
     ) -> FileSystemRecordLookup {
         var lastResult = FileSystemRecordLookup.retry(error: EIO)
         for _ in 0..<Self.fullScanRetryLimit {
-            let result = fileSystemRecordLookup(for: url, volumeNameCache: volumeNameCache)
+            let result = fileSystemRecordLookup(
+                for: url,
+                volumeNameCache: volumeNameCache,
+                verifyingCaseBelowRoots: rootPaths
+            )
             switch result {
             case .record, .missing, .inaccessible:
                 return result
@@ -17358,9 +17429,12 @@ public final class FileIndex: @unchecked Sendable {
         )
     }
 
+    /// Pass `verifyingCaseBelowRoots` for a path that did not come from a directory
+    /// listing, so that the old name of a case-only rename counts as missing.
     private func fileSystemRecordLookup(
         for url: URL,
-        volumeNameCache: ScanVolumeNameCache
+        volumeNameCache: ScanVolumeNameCache,
+        verifyingCaseBelowRoots rootPaths: [String]? = nil
     ) -> FileSystemRecordLookup {
         let path = url.path
 #if DEBUG
@@ -17381,6 +17455,9 @@ public final class FileIndex: @unchecked Sendable {
             return Self.isPermanentFileSystemError(error)
                 ? .inaccessible(error: error)
                 : .retry(error: error)
+        }
+        if let rootPaths, OnDiskNameCase.differs(path: path, belowRoots: rootPaths) {
+            return .missing
         }
 
         let isDirectory = Self.isDirectoryMode(statBlock.st_mode)
@@ -17653,13 +17730,7 @@ public final class FileIndex: @unchecked Sendable {
                 structuralDeltaCompactionRevision == revision
                     && structuralDeltaCompactionScheduledAt != nil,
                 structuralDelta != nil,
-                activeDeferredOptimizationRevision != nil
-                    || activePathGramBuildGeneration != nil
-                    || inFlightPathGramBuildCount > 0
-                    || indexing
-                    || reconciling
-                    || updating
-                    || snapshotLoadState == .loading,
+                hasConflictingPackageWriterWithoutLock || concurrentCompactionPackageURL != nil,
                 structuralDeltaCompactionWriterConflictWarningDeadline
             )
         }
@@ -17690,6 +17761,7 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         lock.withLock { persistRevision &+= 1 }
+        if beginConcurrentCompactionIfNeeded(revision: revision) { return }
         let succeeded = persistSnapshot(
             forceMappedCheckpoint: true,
             priority: .background
@@ -17702,6 +17774,303 @@ public final class FileIndex: @unchecked Sendable {
                 delay: Self.structuralDeltaCompactionRetryDelay
             )
         }
+    }
+
+    private var hasConflictingPackageWriterWithoutLock: Bool {
+        activeDeferredOptimizationRevision != nil
+            || activePathGramBuildGeneration != nil
+            || inFlightPathGramBuildCount > 0
+            || indexing
+            || reconciling
+            || updating
+            || snapshotLoadState == .loading
+    }
+
+    private struct ConcurrentCompaction {
+        let scheduleRevision: UInt64
+        let snapshot: SearchSnapshot
+        let delta: StructuralDelta
+        let roots: [String]
+        let exclusionPatterns: [String]
+        let optimizedSortColumns: Set<SortColumn>
+        let packageURL: URL
+        let startedAt: Date
+        let jobID: Int
+        let measurement: MaintenanceMeasurement
+    }
+
+    private enum ConcurrentCompactionError: Error {
+        case superseded
+    }
+
+    /// Compacts a large index away from `indexQueue`, so file updates keep applying.
+    ///
+    /// Writing and sorting millions of rows takes minutes. The work reads an immutable
+    /// snapshot captured here. Changes that arrive meanwhile stay in the structural
+    /// delta and are carried over to the new base when the package is installed.
+    /// Must run on `indexQueue`. Returns false when the caller should compact in place.
+    private func beginConcurrentCompactionIfNeeded(revision: UInt64) -> Bool {
+        let packageURL = SnapshotLayout.temporaryPackageURL(in: supportDirectory)
+        let captured = lock.withLock { () -> (
+            snapshot: SearchSnapshot,
+            delta: StructuralDelta,
+            roots: [String],
+            exclusionPatterns: [String],
+            optimizedSortColumns: Set<SortColumn>
+        )? in
+            guard
+                let structuralDelta,
+                !hasUnpersistedSnapshotChanges,
+                searchSnapshot.count > concurrentCompactionRecordLimitOverride ?? Self.pathGramRecordLimit
+            else {
+                return nil
+            }
+            concurrentCompactionPackageURL = packageURL
+            return (searchSnapshot, structuralDelta, roots, exclusionRules.patterns, optimizedSortColumns)
+        }
+        guard let captured else { return false }
+
+        let startedAt = Date()
+        let compaction = ConcurrentCompaction(
+            scheduleRevision: revision,
+            snapshot: captured.snapshot,
+            delta: captured.delta,
+            roots: captured.roots,
+            exclusionPatterns: captured.exclusionPatterns,
+            optimizedSortColumns: captured.optimizedSortColumns,
+            packageURL: packageURL,
+            startedAt: startedAt,
+            jobID: beginIndexJob("compaction"),
+            measurement: MaintenanceMeasurement(startedAt: startedAt)
+        )
+        DiagnosticLogger.shared.log(
+            category: "index",
+            event: "index.concurrentCompactionBegin",
+            fields: [
+                "recordCount": .publicInt(captured.snapshot.count),
+                "changeCount": .publicInt(captured.delta.changeCount)
+            ]
+        )
+
+        compactionQueue.async { [weak self] in
+            guard let self else { return }
+            let result = Result { try self.buildCompactedPackage(compaction) }
+            self.lock.withLock { self.concurrentCompactionWillInstallForTesting }?()
+            self.indexQueue.async { [weak self] in
+                self?.finishConcurrentCompaction(compaction, result: result)
+            }
+        }
+        return true
+    }
+
+    private func buildCompactedPackage(_ compaction: ConcurrentCompaction) throws -> SearchSnapshot {
+        cleanupStaleTemporaryFiles()
+        let store = compaction.snapshot.store
+        try MappedRecordStore.writePackage(
+            recordSource: RecordPackageRecordSource(
+                estimatedRecordCount: store.storedResultCount ?? store.count,
+                enumerateRecords: store.forEachResultRecord
+            ),
+            roots: compaction.roots,
+            exclusionPatterns: compaction.exclusionPatterns,
+            packageURL: compaction.packageURL,
+            fileManager: fileManager
+        )
+        // A rebuild or settings change makes the rest of this work pointless.
+        guard isConcurrentCompactionCurrent(compaction) else {
+            throw ConcurrentCompactionError.superseded
+        }
+        let mappedStore = try MappedRecordStore(
+            packageURL: compaction.packageURL,
+            schemaVersion: SnapshotLayout.schemaVersion
+        )
+        let snapshot = compaction.snapshot.rebasedForMappedPersistence(
+            store: mappedStore,
+            completePathGramIndex: nil,
+            optimizedSortColumns: compaction.optimizedSortColumns
+        )
+        try persistSearchStructures(for: snapshot, packageURL: compaction.packageURL)
+        return snapshot
+    }
+
+    private func isConcurrentCompactionCurrent(_ compaction: ConcurrentCompaction) -> Bool {
+        let matchesState = lock.withLock {
+            roots == compaction.roots
+                && exclusionRules.patterns == compaction.exclusionPatterns
+                && !hasUnpersistedSnapshotChanges
+                && structuralDelta?.baseIdentity.matches(compaction.delta.baseIdentity) == true
+        }
+        guard matchesState, let installed = try? currentSnapshotIdentity() else { return false }
+        return installed.matches(compaction.delta.baseIdentity)
+    }
+
+    private func currentSnapshotIdentity() throws -> StructuralDeltaBaseIdentity {
+        let identity = try metadataOverlayBaseIdentity()
+        return StructuralDeltaBaseIdentity(
+            schemaVersion: identity.schemaVersion,
+            recordCount: identity.recordCount,
+            savedAt: identity.savedAt
+        )
+    }
+
+    /// Installs a finished compaction. Must run on `indexQueue`.
+    private func finishConcurrentCompaction(
+        _ compaction: ConcurrentCompaction,
+        result: Result<SearchSnapshot, any Error>
+    ) {
+        if case .success = result, lock.withLock({ hasConflictingPackageWriterWithoutLock }) {
+            // Another writer owns the package for now. Its outcome decides whether
+            // this one is still valid, so ask again instead of discarding the work.
+            indexQueue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                self?.finishConcurrentCompaction(compaction, result: result)
+            }
+            return
+        }
+
+        defer {
+            if fileManager.fileExists(atPath: compaction.packageURL.path) {
+                try? fileManager.removeItem(at: compaction.packageURL)
+            }
+            endIndexJob("compaction", jobID: compaction.jobID)
+        }
+
+        do {
+            let compacted = try result.get()
+            let installed = try snapshotPackageLock.withLock {
+                try installConcurrentCompaction(compaction, compacted: compacted)
+            }
+            publishStats()
+            finishMappedSnapshotInstallation()
+            clearDeferredMaintenanceMarkers()
+            recordMaintenance(compaction.measurement.operation(
+                kind: .snapshotPersist,
+                priority: .background,
+                records: compacted.count
+            ))
+            DiagnosticLogger.shared.log(
+                category: "index",
+                event: "index.concurrentCompactionFinished",
+                fields: [
+                    "recordCount": .publicInt(compacted.count),
+                    "residualChangeCount": .publicInt(installed.residual?.changeCount ?? 0),
+                    "durationSeconds": .publicDouble(Date().timeIntervalSince(compaction.startedAt))
+                ]
+            )
+            if installed.residual == nil {
+                let request = lock.withLock { (generation, searchSnapshotRevision) }
+                startPathGramBuildIfNeeded(
+                    snapshot: compacted,
+                    packageURL: snapshotURL,
+                    generation: request.0,
+                    baseSnapshotRevision: request.1
+                )
+                completePendingDurabilityCompletions()
+            } else if !installed.residualIsDurable {
+                markSnapshotDurabilityPending()
+            } else {
+                completePendingDurabilityCompletions()
+                scheduleStructuralDeltaCompactionIfNeeded(installed.snapshot)
+            }
+        } catch {
+            let superseded = error is ConcurrentCompactionError || !isConcurrentCompactionCurrent(compaction)
+            lock.withLock { concurrentCompactionPackageURL = nil }
+            if !superseded {
+                recordPersistFailure()
+            }
+            DiagnosticLogger.shared.log(
+                level: superseded ? .info : .error,
+                category: "index",
+                event: "index.concurrentCompactionDiscarded",
+                fields: [
+                    "reason": .publicString(superseded ? "superseded" : "failed"),
+                    "durationSeconds": .publicDouble(Date().timeIntervalSince(compaction.startedAt)),
+                    "error": .errorText(error.localizedDescription)
+                ]
+            )
+            // The base and its delta are untouched, so nothing was lost. Retry only
+            // while the schedule that started this run still stands.
+            scheduleStructuralDeltaCompaction(
+                revision: compaction.scheduleRevision,
+                delay: max(
+                    Self.structuralDeltaCompactionRetryDelay,
+                    Date().timeIntervalSince(compaction.startedAt)
+                )
+            )
+        }
+    }
+
+    private func installConcurrentCompaction(
+        _ compaction: ConcurrentCompaction,
+        compacted: SearchSnapshot
+    ) throws -> (snapshot: SearchSnapshot, residual: StructuralDelta?, residualIsDurable: Bool) {
+        guard isConcurrentCompactionCurrent(compaction),
+              let currentDelta = lock.withLock({ structuralDelta }) else {
+            throw ConcurrentCompactionError.superseded
+        }
+
+        let manifestURL = compaction.packageURL.appendingPathComponent(
+            SnapshotLayout.FileName.manifest,
+            isDirectory: false
+        )
+        let manifest = try JSONDecoder().decode(CompactSnapshotManifest.self, from: Data(contentsOf: manifestURL))
+        let residualChanges = currentDelta.changes(since: compaction.delta)
+        let residual = residualChanges.isEmpty ? nil : try StructuralDelta(
+            baseIdentity: StructuralDeltaBaseIdentity(
+                schemaVersion: manifest.schemaVersion,
+                recordCount: manifest.recordCount,
+                savedAt: manifest.savedAt
+            ),
+            changes: residualChanges,
+            fseventMetadata: currentDelta.fseventMetadata
+        )
+        // These changes are already acknowledged to the FSEvents cursor. Shipping
+        // them inside the package means no crash can install one without the other.
+        let residualFileName = SnapshotLayout.FileName.residualDelta
+        if let residual {
+            try StructuralDeltaStore.writeStandalone(
+                residual,
+                to: compaction.packageURL.appendingPathComponent(residualFileName, isDirectory: false)
+            )
+        }
+
+        let loaded = residual.map {
+            makeStructuralSnapshot(baseSnapshot: compacted, delta: $0, roots: compaction.roots)
+        }
+
+        try atomicallyInstallItem(at: compaction.packageURL, to: snapshotURL)
+        removePersistedMetadataOverlay()
+        try? structuralDeltaStore.clear()
+        var residualIsDurable = true
+        if let residual {
+            do {
+                try structuralDeltaStore.save(residual)
+                try? fileManager.removeItem(
+                    at: snapshotURL.appendingPathComponent(residualFileName, isDirectory: false)
+                )
+            } catch {
+                residualIsDurable = false
+            }
+        }
+
+        let snapshot = loaded?.snapshot ?? compacted
+        lock.withLock {
+            // Search falls back to this base, so an overlay must not keep the old one.
+            rememberOptimizedSearchFallbackWithoutLock(compacted)
+            searchSnapshot = snapshot
+            compositeSearchState = loaded?.compositeSearchState
+            structuralDelta = residual
+            searchSnapshotRevision &+= 1
+            recordsByPath.removeAll(keepingCapacity: false)
+            discoveredCount = snapshot.resultCount
+            searchableCount = snapshot.resultCount
+            optimizedCount = snapshot.isOptimizedForSearch || loaded?.compositeSearchState != nil
+                ? snapshot.resultCount
+                : 0
+            lastUpdated = Date()
+            concurrentCompactionPackageURL = nil
+            clearStructuralDeltaCompactionWithoutLock()
+        }
+        return (snapshot, residual, residualIsDurable)
     }
 
     private func clearStructuralDeltaCompactionWithoutLock() {
@@ -17788,6 +18157,7 @@ public final class FileIndex: @unchecked Sendable {
         let reconciliationDrainScheduled: Bool
         let hasActiveIndexWork: Bool
         let hasDeferredOptimization: Bool
+        let hasConcurrentCompaction: Bool
 
         var requiresDeferral: Bool {
             refreshPathCount > 0
@@ -17796,6 +18166,7 @@ public final class FileIndex: @unchecked Sendable {
                 || reconciliationDrainScheduled
                 || hasActiveIndexWork
                 || hasDeferredOptimization
+                || hasConcurrentCompaction
         }
     }
 
@@ -17924,7 +18295,8 @@ public final class FileIndex: @unchecked Sendable {
                 refreshDrainScheduled: isRefreshDrainScheduled,
                 reconciliationDrainScheduled: isReconciliationDrainScheduled,
                 hasActiveIndexWork: indexing || reconciling || updating,
-                hasDeferredOptimization: activeDeferredOptimizationRevision != nil
+                hasDeferredOptimization: activeDeferredOptimizationRevision != nil,
+                hasConcurrentCompaction: concurrentCompactionPackageURL != nil
             )
         }
         guard backlog.requiresDeferral else { return false }
@@ -18283,7 +18655,9 @@ public final class FileIndex: @unchecked Sendable {
                 }
 
                 var changes: [StructuralDeltaChange] = []
-                if activeStructuralDelta == nil,
+                // An empty delta file is written before the first journal frame, so a
+                // crash between them loads as a delta that holds nothing yet.
+                if activeStructuralDelta?.isEmpty ?? true,
                    let replacingStore = previousSnapshot.store as? ReplacingRecordStore,
                    replacingStore.metadataBaseStoreKind == .mapped {
                     changes.append(contentsOf: replacingStore.metadataReplacementRecords.map {
@@ -18408,7 +18782,7 @@ public final class FileIndex: @unchecked Sendable {
         )
 
         do {
-            switch try structuralDeltaStore.load(expectedBaseIdentity: baseIdentity) {
+            switch try loadStructuralDeltaRecoveringResidual(baseIdentity: baseIdentity) {
             case .missing:
                 return LoadedStructuralSnapshot(
                     snapshot: baseSnapshot,
@@ -18428,31 +18802,6 @@ public final class FileIndex: @unchecked Sendable {
                     )
                 }
 
-                var deletedRows = Set<Int>()
-                deletedRows.reserveCapacity(delta.tombstones.count + delta.upserts.count)
-                for path in delta.tombstones {
-                    if let rowID = baseSnapshot.store.rowID(forPath: path) {
-                        deletedRows.insert(rowID)
-                    }
-                }
-                for record in delta.upserts {
-                    if let rowID = baseSnapshot.store.rowID(forPath: record.path) {
-                        deletedRows.insert(rowID)
-                    }
-                }
-
-                let store = OverlayRecordStore(
-                    base: baseSnapshot.store,
-                    upserts: delta.upserts,
-                    deletedRows: deletedRows
-                )
-                let snapshot = SearchSnapshot(
-                    store: store,
-                    buildsSearchStructures: false,
-                    optimizedSortColumns: currentOptimizedSortColumns(),
-                    buildsAdditionalSortOrders: false,
-                    prefersDegradedSearch: true
-                )
                 DiagnosticLogger.shared.log(
                     category: "index",
                     event: "index.structuralDeltaLoadApplied",
@@ -18462,22 +18811,7 @@ public final class FileIndex: @unchecked Sendable {
                         "tombstoneCount": .publicInt(delta.tombstones.count)
                     ]
                 )
-                let compositeState = makeCompositeSearchState(
-                    logicalSnapshot: snapshot,
-                    optimizedBase: baseSnapshot,
-                    roots: manifest.roots,
-                    previousState: nil,
-                    changedUpserts: delta.upserts,
-                    changedTombstonedPaths: delta.tombstones,
-                    forceConsolidation: true
-                )
-                return LoadedStructuralSnapshot(
-                    snapshot: snapshot,
-                    delta: delta,
-                    optimizedFallback: baseSnapshot.isOptimizedForSearch ? baseSnapshot : nil,
-                    compositeSearchState: compositeState,
-                    requiresFullReconciliation: false
-                )
+                return makeStructuralSnapshot(baseSnapshot: baseSnapshot, delta: delta, roots: manifest.roots)
             case let .rejected(rejection):
                 DiagnosticLogger.shared.log(
                     level: .warning,
@@ -18520,6 +18854,81 @@ public final class FileIndex: @unchecked Sendable {
                 requiresFullReconciliation: true
             )
         }
+    }
+
+    /// Loads the delta, or the one its package was installed with when a crash
+    /// interrupted the handover between the two.
+    private func loadStructuralDeltaRecoveringResidual(
+        baseIdentity: StructuralDeltaBaseIdentity
+    ) throws -> StructuralDeltaLoadResult {
+        let residualURL = snapshotURL.appendingPathComponent(
+            SnapshotLayout.FileName.residualDelta,
+            isDirectory: false
+        )
+        let result = try structuralDeltaStore.load(expectedBaseIdentity: baseIdentity)
+        guard fileManager.fileExists(atPath: residualURL.path) else { return result }
+        switch result {
+        case .loaded:
+            try? fileManager.removeItem(at: residualURL)
+            return result
+        case .rejected(.corrupt), .rejected(.unsupportedFormat):
+            return result
+        case .missing, .rejected(.baseIdentityMismatch):
+            guard let residual = StructuralDeltaStore.readStandalone(
+                at: residualURL,
+                expectedBaseIdentity: baseIdentity
+            ) else {
+                return .rejected(.corrupt)
+            }
+            try structuralDeltaStore.clear()
+            try structuralDeltaStore.save(residual)
+            try? fileManager.removeItem(at: residualURL)
+            return .loaded(residual)
+        }
+    }
+
+    private func makeStructuralSnapshot(
+        baseSnapshot: SearchSnapshot,
+        delta: StructuralDelta,
+        roots: [String]
+    ) -> LoadedStructuralSnapshot {
+        let upserts = delta.upserts
+        let tombstones = delta.tombstones
+        var deletedRows = Set<Int>()
+        deletedRows.reserveCapacity(tombstones.count + upserts.count)
+        for path in tombstones {
+            if let rowID = baseSnapshot.store.rowID(forPath: path) {
+                deletedRows.insert(rowID)
+            }
+        }
+        for record in upserts {
+            if let rowID = baseSnapshot.store.rowID(forPath: record.path) {
+                deletedRows.insert(rowID)
+            }
+        }
+
+        let snapshot = SearchSnapshot(
+            store: OverlayRecordStore(base: baseSnapshot.store, upserts: upserts, deletedRows: deletedRows),
+            buildsSearchStructures: false,
+            optimizedSortColumns: currentOptimizedSortColumns(),
+            buildsAdditionalSortOrders: false,
+            prefersDegradedSearch: true
+        )
+        return LoadedStructuralSnapshot(
+            snapshot: snapshot,
+            delta: delta,
+            optimizedFallback: baseSnapshot.isOptimizedForSearch ? baseSnapshot : nil,
+            compositeSearchState: makeCompositeSearchState(
+                logicalSnapshot: snapshot,
+                optimizedBase: baseSnapshot,
+                roots: roots,
+                previousState: nil,
+                changedUpserts: upserts,
+                changedTombstonedPaths: tombstones,
+                forceConsolidation: true
+            ),
+            requiresFullReconciliation: false
+        )
     }
 
     private static func metadataOverlayBaseDateMatches(_ lhs: Date, _ rhs: Date) -> Bool {
@@ -19139,9 +19548,11 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         let now = Date()
+        let activePackageName = lock.withLock { concurrentCompactionPackageURL?.lastPathComponent }
         var removedCount: UInt64 = 0
         for url in contents {
             let name = url.lastPathComponent
+            guard name != activePackageName else { continue }
             let isTemporary = name.hasPrefix(".dat.nosync")
                 || SnapshotLayout.isCurrentTemporaryPackageName(name)
             guard isTemporary else { continue }
@@ -19310,9 +19721,7 @@ public final class FileIndex: @unchecked Sendable {
         recursivelyScansDirectory: Bool = false,
         completion: (@Sendable () -> Void)? = nil
     ) -> [(previousPathCount: Int, collapsedPathCount: Int, duration: TimeInterval)] {
-        let paths = rawPaths.map {
-            URL(fileURLWithPath: $0).standardizedFileURL.path
-        }
+        let paths = rawPaths.flatMap(currentPathMapper().storedPaths)
         let completionTracker = completion.map {
             PendingRefreshCompletion(pathCount: paths.count, completion: $0)
         }
@@ -19346,6 +19755,10 @@ public final class FileIndex: @unchecked Sendable {
         lock.withLock {
             (searchSnapshotRevision, unpersistedSnapshotRevision)
         }
+    }
+
+    func setConcurrentCompactionWillInstallForTesting(_ body: (@Sendable () -> Void)?) {
+        lock.withLock { concurrentCompactionWillInstallForTesting = body }
     }
 
     func structuralDeltaCompactionScheduleForTesting() -> (
@@ -19715,7 +20128,7 @@ public final class FileIndex: @unchecked Sendable {
         recursivelyScansDirectory: Bool,
         followUpRecursivelyScansDirectory: Bool
     )? {
-        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let path = currentPathMapper().storedPaths(for: rawPath)[0]
         return lock.withLock {
             guard
                 let work = pendingRefreshPaths[path],
@@ -19753,7 +20166,7 @@ public final class FileIndex: @unchecked Sendable {
         preparedUpsertCount: Int,
         materializedDeletionPathCount: Int
     )? {
-        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let path = currentPathMapper().storedPaths(for: rawPath)[0]
         return lock.withLock {
             guard
                 let progress = pendingRefreshPaths[path]?.directoryScanProgress,
@@ -19777,7 +20190,7 @@ public final class FileIndex: @unchecked Sendable {
     func pendingRefreshRetryStateForTesting(
         path rawPath: String
     ) -> (attempt: Int, eligibleAt: Date?)? {
-        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let path = currentPathMapper().storedPaths(for: rawPath)[0]
         return lock.withLock {
             guard let work = pendingRefreshPaths[path] else { return nil }
             return (work.retryAttempt, work.eligibleAt)
@@ -19787,7 +20200,7 @@ public final class FileIndex: @unchecked Sendable {
     func pendingDirectoryTraversalPathsForTesting(
         path rawPath: String
     ) -> (pending: [String], deferredRetries: [String])? {
-        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let path = currentPathMapper().storedPaths(for: rawPath)[0]
         return lock.withLock {
             guard
                 let work = pendingRefreshPaths[path],
@@ -19825,7 +20238,7 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     func promotePendingRefreshForTesting(path rawPath: String) {
-        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let path = currentPathMapper().storedPaths(for: rawPath)[0]
         lock.withLock {
             guard var work = pendingRefreshPaths[path] else { return }
             work.promote()
@@ -19835,7 +20248,7 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     func resumePendingRefreshForTesting(path rawPath: String) {
-        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let path = currentPathMapper().storedPaths(for: rawPath)[0]
         lock.withLock {
             guard var work = pendingRefreshPaths[path] else { return }
             work.eligibleAt = nil
@@ -19845,7 +20258,7 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     func failNextDirectoryUpdateEnumerationsForTesting(path rawPath: String, count: Int = 1) {
-        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let path = currentPathMapper().storedPaths(for: rawPath)[0]
         lock.withLock {
             directoryUpdateEnumerationFailuresForTesting[path] = max(count, 0)
         }
@@ -19856,7 +20269,7 @@ public final class FileIndex: @unchecked Sendable {
         error: Int32 = EIO,
         count: Int = 1
     ) {
-        let path = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+        let path = currentPathMapper().storedPaths(for: rawPath)[0]
         lock.withLock {
             fileSystemLookupFailuresForTesting[path] = (error, max(count, 0))
         }
@@ -20598,7 +21011,7 @@ public final class FileIndex: @unchecked Sendable {
             }
             collapsed.append(path)
         }
-        return collapsed.map { URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL }
+        return collapsed.map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
 
     private static func path(_ path: String, isContainedIn rootPaths: [String]) -> Bool {
@@ -20800,6 +21213,10 @@ public final class FileIndex: @unchecked Sendable {
             return "fresh"
         }
     }
+}
+
+private protocol RowSortKey {
+    var row: Int { get }
 }
 
 private extension FileRecord {

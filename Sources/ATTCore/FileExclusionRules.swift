@@ -166,7 +166,7 @@ public struct FileExclusionRules: @unchecked Sendable {
 
     private static func normalizedPathValue(_ path: String) -> String {
         guard path.count > 1 else { return path }
-        var normalized = path
+        var normalized = path.precomposedForExclusionMatching
         while normalized.count > 1, normalized.hasSuffix("/") {
             normalized.removeLast()
         }
@@ -223,7 +223,7 @@ public struct FileExclusionRules: @unchecked Sendable {
         private let regex: NSRegularExpression
 
         init?(rawPattern: String) {
-            var pattern = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            var pattern = rawPattern.precomposedForExclusionMatching.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !pattern.isEmpty, !pattern.hasPrefix("#") else { return nil }
 
             if pattern.hasSuffix("\r") {
@@ -614,5 +614,13 @@ public struct FileExclusionRules: @unchecked Sendable {
         private static func components(for path: String) -> [String] {
             path.split(separator: "/").map(String.init)
         }
+    }
+}
+
+extension String {
+    /// Regular expressions compare code points, but a volume can store `é` as one
+    /// code point or two, so patterns and paths must agree on a form first.
+    var precomposedForExclusionMatching: String {
+        utf8.allSatisfy { $0 < 128 } ? self : precomposedStringWithCanonicalMapping
     }
 }

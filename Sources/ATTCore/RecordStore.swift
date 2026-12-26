@@ -648,7 +648,7 @@ extension RecordStore {
             return cached
         }
 
-        let containsToken = normalizedPath(at: index).contains(token)
+        let containsToken = normalizedPath(at: index).containsNormalizedText(token)
         if isDirectory(at: index) {
             cache[index] = containsToken
         }
@@ -659,11 +659,11 @@ extension RecordStore {
         if let parent = parentRowID(at: index), parent != index {
             return normalizedPath(at: parent, contains: token, cache: &cache)
         }
-        return FuzzyMatcher.normalize(directoryPath(at: index)).contains(token)
+        return FuzzyMatcher.normalize(directoryPath(at: index)).containsNormalizedText(token)
     }
 
     func normalizedName(at index: Int, contains token: String) -> Bool {
-        normalizedName(at: index).contains(token)
+        normalizedName(at: index).containsNormalizedText(token)
     }
 
     func normalizedName(at index: Int, contains tokenBytes: [UInt8]) -> Bool {
@@ -2061,14 +2061,14 @@ final class ReplacingRecordStore: RecordStore {
         guard replacements[index] != nil else {
             return base.normalizedPath(at: index, contains: token, cache: &cache)
         }
-        return normalizedPath(at: index).contains(token)
+        return normalizedPath(at: index).containsNormalizedText(token)
     }
 
     func normalizedName(at index: Int, contains token: String) -> Bool {
         guard let replacement = replacements[index] else {
             return base.normalizedName(at: index, contains: token)
         }
-        return replacement.normalizedName.contains(token)
+        return replacement.normalizedName.containsNormalizedText(token)
     }
 
     func normalizedName(at index: Int, contains tokenBytes: [UInt8]) -> Bool {
@@ -2849,7 +2849,7 @@ final class MappedRecordStore: RecordStore {
         }
 
         if token.contains("/") {
-            let containsToken = normalizedPath(at: index).contains(token)
+            let containsToken = normalizedPath(at: index).containsNormalizedText(token)
             if isDirectory(at: index) || parentRowID(at: index) == nil {
                 cache[index] = containsToken
             }
@@ -2866,7 +2866,7 @@ final class MappedRecordStore: RecordStore {
             containsToken = string(
                 offset: row.normalizedBaseDirectoryOffset,
                 length: row.normalizedBaseDirectoryLength
-            ).contains(token)
+            ).containsNormalizedText(token)
         }
 
         if row.flags & 1 != 0 || row.parent < 0 {
@@ -4007,10 +4007,11 @@ private final class PathMaterializationCache: @unchecked Sendable {
     }
 
     private func evictIfNeeded(_ values: inout [Int: String]) {
-        guard values.count >= limit, let key = values.keys.first else {
-            return
-        }
-        values.removeValue(forKey: key)
+        // Never evict one entry at a time with `keys.first`. Removing the lowest
+        // occupied bucket on every insert packs a linear-probing dictionary into
+        // one solid run, which makes each lookup walk thousands of entries.
+        guard values.count >= limit else { return }
+        values.removeAll(keepingCapacity: true)
     }
 }
 
