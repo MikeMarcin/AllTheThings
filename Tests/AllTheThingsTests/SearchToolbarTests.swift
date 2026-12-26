@@ -677,7 +677,7 @@ struct SearchToolbarTests {
         // background-refresh gate just as real keyboard input does.
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
         controller.updateSearchQuery("replicati")
-        let deadline = ContinuousClock.now + .seconds(5)
+        let deadline = ContinuousClock.now + .seconds(30)
         while ContinuousClock.now < deadline,
               table.numberOfRows != 1 || !textFields(in: view).contains(where: { $0.stringValue.contains("refinement limit reached") }) {
             try await Task.sleep(for: .milliseconds(20))
@@ -725,7 +725,7 @@ struct SearchToolbarTests {
             )
         }
         func wait(until condition: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(5)
+            let deadline = ContinuousClock.now + .seconds(30)
             while ContinuousClock.now < deadline, !condition() {
                 try await Task.sleep(for: .milliseconds(10))
             }

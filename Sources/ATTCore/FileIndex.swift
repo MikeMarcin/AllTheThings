@@ -4748,6 +4748,8 @@ public final class FileIndex: @unchecked Sendable {
     private var concurrentCompactionWillInstallForTesting: (@Sendable () -> Void)?
     private var pendingRefreshPaths: [String: PendingRefreshWork] = [:]
     private var pendingDurabilityCompletions: [PendingRefreshCompletion] = []
+    /// Completions of applied rebuilds and reconciliations that are not saved yet.
+    private var pendingOperationDurabilityCompletions: [IndexOperationCompletion] = []
     private var hasUnpersistedSnapshotChanges = false
     private var unpersistedSnapshotRevision: UInt64?
     private var durabilityRetryAttempt = 0
@@ -5192,7 +5194,7 @@ public final class FileIndex: @unchecked Sendable {
 
         var drainedPendingWorks: [PendingRefreshWork] = []
         var drainedDurabilityCompletions: [PendingRefreshCompletion] = []
-        var droppedReconciliationCompletions: [IndexOperationCompletion] = []
+        var droppedOperationCompletions: [IndexOperationCompletion] = []
         try indexQueue.sync {
             let checkpointBusy = checkpointPersistenceLock.withLock { checkpointWriteInFlight }
             let stillCanClear = !checkpointBusy && lock.withLock {
@@ -5225,8 +5227,7 @@ public final class FileIndex: @unchecked Sendable {
                 clearSnapshotDurabilityPendingWithoutLock()
                 pendingReconciliationPaths.removeAll(keepingCapacity: false)
                 pendingReconciliationIncludesAllRoots = false
-                droppedReconciliationCompletions = pendingReconciliationCompletions
-                pendingReconciliationCompletions.removeAll(keepingCapacity: false)
+                droppedOperationCompletions = takeUnfinishedOperationCompletionsWithoutLock()
                 isReconciliationDrainScheduled = false
                 clearActiveReconciliationWithoutLock()
                 structuralDelta = nil
@@ -5250,7 +5251,7 @@ public final class FileIndex: @unchecked Sendable {
         for completion in drainedDurabilityCompletions {
             completion.completeOnePath()
         }
-        for completion in droppedReconciliationCompletions {
+        for completion in droppedOperationCompletions {
             completion(false)
         }
         publishStats()
@@ -5281,7 +5282,15 @@ public final class FileIndex: @unchecked Sendable {
             ]
         )
         let rebuildStarted = Date()
-        let rebuildState = lock.withLock { () -> (generation: UInt64, supersededWorks: [PendingRefreshWork]) in
+        let rebuildState = lock.withLock {
+            () -> (
+                generation: UInt64,
+                supersededWorks: [PendingRefreshWork],
+                supersededOperations: [IndexOperationCompletion]
+            ) in
+            // Saving the new index says nothing about one that was never saved.
+            let supersededOperations = pendingOperationDurabilityCompletions
+            pendingOperationDurabilityCompletions.removeAll(keepingCapacity: false)
             let supersededWorks: [PendingRefreshWork]
             if mode == .fresh {
                 // The fresh scan supersedes earlier refreshes. Holding the lock while
@@ -5317,7 +5326,10 @@ public final class FileIndex: @unchecked Sendable {
             if let completion {
                 operationCompletionsByGeneration[generation] = [completion]
             }
-            return (generation, supersededWorks)
+            return (generation, supersededWorks, supersededOperations)
+        }
+        for completion in rebuildState.supersededOperations {
+            completion(false)
         }
         if !rebuildState.supersededWorks.isEmpty {
             DiagnosticLogger.shared.log(
@@ -5873,9 +5885,7 @@ public final class FileIndex: @unchecked Sendable {
             }
             guard succeeded, hasUnpersistedSnapshotChanges else { return (completions, succeeded) }
             // A large rebuild is searchable before its package is written.
-            pendingDurabilityCompletions.append(contentsOf: completions.map { completion in
-                PendingRefreshCompletion(pathCount: 1) { completion(true) }
-            })
+            pendingOperationDurabilityCompletions.append(contentsOf: completions)
             return ([], true)
         }
         for completion in finished {
@@ -12711,7 +12721,7 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public func deleteSnapshot() {
-        let (drainedPendingWorks, drainedDurabilityCompletions, droppedReconciliationCompletions) = lock.withLock {
+        let (drainedPendingWorks, drainedDurabilityCompletions, droppedOperationCompletions) = lock.withLock {
             () -> ([PendingRefreshWork], [PendingRefreshCompletion], [IndexOperationCompletion]) in
             generation &+= 1
             persistRevision &+= 1
@@ -12727,8 +12737,7 @@ public final class FileIndex: @unchecked Sendable {
             clearSnapshotDurabilityPendingWithoutLock()
             pendingReconciliationPaths.removeAll(keepingCapacity: false)
             pendingReconciliationIncludesAllRoots = false
-            let reconciliationCompletions = pendingReconciliationCompletions
-            pendingReconciliationCompletions.removeAll(keepingCapacity: false)
+            let operationCompletions = takeUnfinishedOperationCompletionsWithoutLock()
             isReconciliationDrainScheduled = false
             recordsByPath.removeAll(keepingCapacity: true)
             clearOptimizedSearchFallbackWithoutLock()
@@ -12750,14 +12759,14 @@ public final class FileIndex: @unchecked Sendable {
             activeOperationStartedAt = nil
             lastCheckpointAt = nil
             resumedFromCheckpoint = false
-            return (pendingWorks, durabilityCompletions, reconciliationCompletions)
+            return (pendingWorks, durabilityCompletions, operationCompletions)
         }
         wakeBackgroundReconciliation()
         Self.completeSupersededPendingRefreshWorks(drainedPendingWorks)
         for completion in drainedDurabilityCompletions {
             completion.completeOnePath()
         }
-        for completion in droppedReconciliationCompletions {
+        for completion in droppedOperationCompletions {
             completion(false)
         }
         snapshotPackageLock.withLock {
@@ -16136,15 +16145,35 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func completePendingDurabilityCompletions() {
-        let completions = lock.withLock { () -> [PendingRefreshCompletion] in
-            let completions = pendingDurabilityCompletions
+        let (refreshes, operations) = lock.withLock {
+            () -> ([PendingRefreshCompletion], [IndexOperationCompletion]) in
+            let refreshes = pendingDurabilityCompletions
+            let operations = pendingOperationDurabilityCompletions
             pendingDurabilityCompletions.removeAll(keepingCapacity: false)
+            pendingOperationDurabilityCompletions.removeAll(keepingCapacity: false)
             clearSnapshotDurabilityPendingWithoutLock()
-            return completions
+            return (refreshes, operations)
         }
-        for completion in completions {
+        for completion in refreshes {
             completion.completeOnePath()
         }
+        for completion in operations {
+            completion(true)
+        }
+    }
+
+    /// Takes the completions of operations whose result is being discarded.
+    private func takeUnfinishedOperationCompletionsWithoutLock() -> [IndexOperationCompletion] {
+        let completions = pendingReconciliationCompletions + pendingOperationDurabilityCompletions
+        pendingReconciliationCompletions.removeAll(keepingCapacity: false)
+        pendingOperationDurabilityCompletions.removeAll(keepingCapacity: false)
+        return completions
+    }
+
+    private var hasPendingDurabilityWithoutLock: Bool {
+        hasUnpersistedSnapshotChanges
+            || !pendingDurabilityCompletions.isEmpty
+            || !pendingOperationDurabilityCompletions.isEmpty
     }
 
     private func clearSnapshotDurabilityPendingWithoutLock() {
@@ -16193,7 +16222,7 @@ public final class FileIndex: @unchecked Sendable {
     private func scheduleDurabilityRetry() {
         let retry = lock.withLock { () -> (generation: UInt64, attempt: Int, delay: TimeInterval)? in
             guard
-                (hasUnpersistedSnapshotChanges || !pendingDurabilityCompletions.isEmpty),
+                hasPendingDurabilityWithoutLock,
                 unpersistedSnapshotRevision == searchSnapshotRevision,
                 !durabilityRetryScheduled
             else {
@@ -16229,7 +16258,7 @@ public final class FileIndex: @unchecked Sendable {
                     return false
                 }
                 self.durabilityRetryScheduled = false
-                return (self.hasUnpersistedSnapshotChanges || !self.pendingDurabilityCompletions.isEmpty)
+                return self.hasPendingDurabilityWithoutLock
                     && self.unpersistedSnapshotRevision == self.searchSnapshotRevision
                     && !self.indexing
                     && !self.reconciling
@@ -19954,9 +19983,7 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     func hasPendingDurabilityForTesting() -> Bool {
-        lock.withLock {
-            hasUnpersistedSnapshotChanges || !pendingDurabilityCompletions.isEmpty
-        }
+        lock.withLock { hasPendingDurabilityWithoutLock }
     }
 
     func markSnapshotDurabilityPendingForTesting() {

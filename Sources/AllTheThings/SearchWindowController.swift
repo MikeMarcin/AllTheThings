@@ -1995,6 +1995,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
+        pendingOpenSignature = nil
         isWindowHiddenByLifecycle = true
         applyMascotPlaybackSuspension()
     }

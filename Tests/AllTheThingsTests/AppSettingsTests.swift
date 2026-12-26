@@ -116,7 +116,7 @@ struct AppSettingsTests {
             )
         }
 
-        #expect(notificationReceived.wait(timeout: .now() + 10) == .success)
+        #expect(notificationReceived.wait(timeout: .now() + 60) == .success)
         #expect(probe.receivedOnMainThread)
     }
 

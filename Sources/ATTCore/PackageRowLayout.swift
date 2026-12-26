@@ -45,14 +45,19 @@ extension PackageRowFields {
 struct RecordPackageRecordSource {
     let estimatedRecordCount: Int
     fileprivate let base: RecordStore
-    fileprivate let appended: [FileRecord]
+    /// The records held in memory.
+    let appended: [FileRecord]
     private var excludedBaseRows: PackedRowBitSet
 
     init(records: [FileRecord]) {
         self.init(base: EmptyRecordStore.shared, appended: records, estimatedRecordCount: records.count)
     }
 
-    init(store: RecordStore) {
+    init(store requestedStore: RecordStore) {
+        // As an overlay, only the replaced rows are held in memory.
+        let store = requestedStore is ReplacingRecordStore
+            ? OverlayRecordStore(base: requestedStore, upserts: [], deletedRows: [])
+            : requestedStore
         let estimatedRecordCount = store.storedResultCount ?? store.count
         if let overlay = store as? OverlayRecordStore, Self.supportsRowAccess(overlay.searchBaseStore) {
             self.init(

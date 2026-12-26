@@ -784,6 +784,7 @@ final class ReleaseUpdater {
             return
         }
         activeCheck?.cancel()
+        activeCheck = nil
 
         let progressController = UpdateProgressWindowController { [weak self] in
             self?.activeInstall?.cancel()

@@ -134,7 +134,9 @@ enum OnDiskNameCase {
         else {
             return false
         }
-        return pathconf(path, Int32(_PC_CASE_SENSITIVE)) == 0
+        // The directory's volume decides, and `pathconf` would follow a symbolic link.
+        let directory = (path as NSString).deletingLastPathComponent
+        return pathconf(directory, Int32(_PC_CASE_SENSITIVE)) == 0
     }
 
     private static func components(_ path: String) -> [Substring] {

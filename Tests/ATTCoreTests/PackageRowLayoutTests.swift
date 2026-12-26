@@ -42,6 +42,27 @@ struct PackageRowLayoutTests {
                     roots: roots
                 )
 
+                for store in [base, overlay] {
+                    let replaced = (0..<store.count)
+                        .filter { store.isResultRow(at: $0) && random.next(below: 5) == 0 }
+                        .map { row in
+                            let old = store.record(at: row)
+                            return (row, Self.record(old.path, isDirectory: old.isDirectory, size: old.sizeBytes + 1))
+                        }
+                    let source = RecordPackageRecordSource(store: ReplacingRecordStore(
+                        base: store,
+                        replacements: Dictionary(uniqueKeysWithValues: replaced)
+                    ))
+                    #expect(source.appended.count <= replaced.count + store.overlayCount)
+                    let records = Dictionary(uniqueKeysWithValues: store.allRecords().map { ($0.path, $0) })
+                        .merging(replaced.map { ($0.1.path, $0.1) }) { _, new in new }
+                    expect(
+                        try write(source, roots: roots, in: directory),
+                        holds: Array(records.values),
+                        roots: roots
+                    )
+                }
+
                 let rescannedRoot = "\(Self.root)/d1"
                 let rescanned = Self.randomRecords(count: 40, size: 9, using: &random)
                     .filter { $0.path.hasPrefix(rescannedRoot + "/") }

@@ -758,8 +758,8 @@ public enum FuzzyMatcher {
            !tokenContainsPathSeparator(parsed.pattern.token) {
             let suffix = parsed.pattern.token.dropFirst(2)
             // The extension field only stores the portion after the final period.
-            // A compound suffix, or a star that can cross a period, needs the basename.
-            if suffix.contains(".") || suffix.contains("*") {
+            // A compound suffix, or a wildcard that can match a period, needs the basename.
+            if suffix.contains(where: { ".*?".contains($0) }) || suffix.contains("[!") || suffix.contains("[^") {
                 return [.text(field: .name, pattern: parsed.pattern, mode: .wildcard)]
             }
             // `*.gitignore` also names the dotfile, which has no extension.

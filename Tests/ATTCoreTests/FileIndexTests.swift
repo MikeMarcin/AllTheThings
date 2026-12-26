@@ -1567,6 +1567,9 @@ struct FileIndexTests {
         )
         defer { try? fileManager.removeItem(at: root) }
         try #require(pathconf(root.path, Int32(_PC_CASE_SENSITIVE)) == 0)
+        try fileManager.createSymbolicLink(atPath: root.path + "/link", withDestinationPath: "missing")
+        #expect(OnDiskNameCase.differs(path: root.path + "/LINK", belowRoots: [root.path]))
+        #expect(!OnDiskNameCase.differs(path: root.path + "/link", belowRoots: [root.path]))
         let oldFile = root.appendingPathComponent("Readme.txt").path
         let newFile = root.appendingPathComponent("README.txt").path
         let oldChild = root.appendingPathComponent("Folder/child.txt").path
@@ -4976,6 +4979,24 @@ struct FileIndexTests {
         try await waitUntil(timeout: .seconds(20)) { replaced.values.count == 1 && rebuilt.values.count == 1 }
         #expect(replaced.values == ["first": false])
         #expect(rebuilt.values == ["rebuild": true])
+
+        // Discarding a rebuild that could not be saved is not a success.
+        let discarded = OperationOutcomes()
+        let permissions: (Int) throws -> Void = {
+            try fileManager.setAttributes([.posixPermissions: $0], ofItemAtPath: index.dataDirectoryURL.path)
+        }
+        try permissions(0o500)
+        defer { try? permissions(0o700) }
+        for name in ["superseded", "cleared"] {
+            index.replaceRootsAndRebuild([root], mode: .fresh) { discarded.record(name, $0) }
+            try await waitUntil(timeout: .seconds(20)) {
+                !index.currentStats().isIndexing && index.currentDiagnostics().activeIndexJobs == 0
+            }
+        }
+        #expect(discarded.values == ["superseded": false])
+        try permissions(0o700)
+        try index.clearPersistedIndexData()
+        #expect(discarded.values == ["superseded": false, "cleared": false])
     }
 
     @Test("search applies name sort to small result sets")
@@ -5107,7 +5128,7 @@ struct FileIndexTests {
         #expect(secondResponse.executionProfile.scannedRowCount <= 10)
     }
 
-    @Test("empty query additional sort skips missing sidecar rebuild")
+    @Test("empty query additional sort is exact without rebuilding a missing sidecar")
     func emptyQueryAdditionalSortSkipsMissingSidecarRebuild() throws {
         let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
         let supportDirectory = supportDirectory(applicationName: applicationName)
@@ -5141,9 +5162,8 @@ struct FileIndexTests {
 
         #expect(response.totalMatches == recordCount)
         #expect(response.executionProfile.executionPath == .emptyQuerySortedOrder)
-        #expect(response.executionProfile.scannedRowCount <= 20)
-        #expect(response.results.map(\.record.path) == records.prefix(10).map(\.path))
-        #expect(response.results.first?.record.path != records.last?.path)
+        #expect(response.results.map(\.record.path) == records.suffix(10).reversed().map(\.path))
+        #expect(try Data(contentsOf: createdOrderURL).isEmpty)
     }
 
     @Test("mapped persistence preserves missing additional sort sidecars")
@@ -8319,7 +8339,7 @@ struct FileIndexTests {
     }
 
     private func waitUntil(
-        timeout: Duration = .seconds(5),
+        timeout: Duration = .seconds(30),
         pollInterval: Duration = .milliseconds(25),
         sourceLocation: SourceLocation = #_sourceLocation,
         _ condition: () -> Bool

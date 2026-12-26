@@ -232,7 +232,7 @@ struct ReleaseUpdaterTests {
     func installHelperContainsFastMoveAndCopyFallback() throws {
         let fileManager = FileManager.default
         let workDirectory = fileManager.temporaryDirectory
-            .appendingPathComponent("AllTheThings-Update-Helper-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("AllTheThingsTests-Update-Helper-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: workDirectory, withIntermediateDirectories: true)
         defer {
             try? fileManager.removeItem(at: workDirectory)
@@ -265,7 +265,7 @@ struct ReleaseUpdaterTests {
         let updateStays = launch == .succeeds || launch == .startsSlowly
         let fileManager = FileManager.default
         let directory = fileManager.temporaryDirectory
-            .appendingPathComponent("AllTheThings-Update-Rollback-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("AllTheThingsTests-Update-Rollback-\(UUID().uuidString)", isDirectory: true)
         let workDirectory = directory.appendingPathComponent("work", isDirectory: true)
         let installedApp = directory.appendingPathComponent("Installed.app", isDirectory: true)
         let newApp = workDirectory.appendingPathComponent("New.app", isDirectory: true)
@@ -379,7 +379,7 @@ struct ReleaseUpdaterTests {
     func failedDownloadRemovesUpdateWorkDirectory() async throws {
         let fileManager = FileManager.default
         let temporaryPayload = fileManager.temporaryDirectory
-            .appendingPathComponent("AllTheThings-Update-Payload-\(UUID().uuidString)", isDirectory: false)
+            .appendingPathComponent("AllTheThingsTests-Update-Payload-\(UUID().uuidString)", isDirectory: false)
         try "payload".write(to: temporaryPayload, atomically: true, encoding: .utf8)
         defer {
             try? fileManager.removeItem(at: temporaryPayload)

@@ -356,7 +356,8 @@ struct FuzzyMatcherTests {
         #expect(names(matching: "*.js", among: all) == ["x.js"])
         #expect(names(matching: "*.js*", among: all) == ["x.js", "x.json", "x.js.map"])
         #expect(names(matching: "*.tar*", among: all) == ["x.tar.gz"])
-        #expect(names(matching: "*.t?z", among: all) == ["x.tgz"])
+        #expect(names(matching: "*.t?z", among: all + ["x.t.z"]) == ["x.tgz", "x.t.z"])
+        #expect(names(matching: "*.t[!a]z", among: all + ["x.t.z"]) == ["x.tgz", "x.t.z"])
         #expect(names(matching: "*.gitignore", among: all) == [".gitignore", "a.gitignore"])
     }
 
