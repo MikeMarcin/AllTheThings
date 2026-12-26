@@ -275,6 +275,12 @@ final class StructuralDeltaStore: @unchecked Sendable {
         [url, journalURL]
     }
 
+    /// The files of this store, in an order in which they can be copied while in use.
+    /// The marker is last, because it is set before the changes it stands for are removed.
+    var cloneOrder: [URL] {
+        [journalURL, url, fullScanMarkerURL]
+    }
+
     private var journalURL: URL {
         URL(fileURLWithPath: url.path + Self.journalSuffix, isDirectory: false)
     }

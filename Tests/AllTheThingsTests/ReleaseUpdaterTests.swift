@@ -245,10 +245,10 @@ struct ReleaseUpdaterTests {
         )
 
         #expect(contents.contains("/usr/bin/stat -f %d"))
-        #expect(contents.contains("move_app \"${new_app}\" \"${app_path}\""))
+        #expect(contents.contains("move_app \"${new_app}\" \"${app_path}\" \"${installed_identity}\""))
         #expect(contents.contains("/usr/bin/ditto \"${new_app}\" \"${copied_app}\""))
         #expect(contents.contains("replacementDuration="))
-        #expect(contents.contains("move_app \"${backup_path}\" \"${app_path}\""))
+        #expect(contents.contains("move_app \"${backup_path}\" \"${app_path}\" \"${previous_identity}\""))
         #expect(!contents.contains("-force"))
         _ = try ReleaseUpdater.runCommandForTesting(
             "/bin/zsh",
@@ -262,6 +262,12 @@ struct ReleaseUpdaterTests {
         case crashesAfterBeingReplaced
         /// Another app takes the place of the old one before the update is installed.
         case replacedBeforeInstall
+        /// The same, but before the old app is moved away.
+        case replacedBeforeBackup
+
+        var isReplaced: Bool {
+            self == .crashesAfterBeingReplaced || self == .replacedBeforeInstall || self == .replacedBeforeBackup
+        }
 
         var opensUpdate: Bool { self != .cannotBeConfirmed && self != .folderInPlaceOfReceipt }
     }
@@ -304,7 +310,7 @@ struct ReleaseUpdaterTests {
         case .crashes: "\"$1/Contents/MacOS/New\" 1 &"
         case .crashesAfterBeingReplaced:
             "\"$1/Contents/MacOS/New\" 1 & /bin/sleep 0.3; /bin/mv \"$1\" \"$1.moved\"; /bin/mkdir \"$1\"; print -n other > \"$1/version\""
-        case .cannotBeConfirmed, .folderInPlaceOfReceipt, .replacedBeforeInstall: "exit 0"
+        case .cannotBeConfirmed, .folderInPlaceOfReceipt, .replacedBeforeInstall, .replacedBeforeBackup: "exit 0"
         case .startsSlowly: "\"$1/Contents/MacOS/New\" 300 &"
         case .succeeds: "/bin/rm '\(receipt.path)'"
         }
@@ -321,10 +327,23 @@ struct ReleaseUpdaterTests {
         let mover = directory.appendingPathComponent("mv.zsh")
         try """
         #!/bin/zsh
+        app='\(installedApp.path)'
+        replaces_app=0
+        if [[ '\(launch)' == replacedBefore* && "$2" == "${app}" && ! -e "${app}.first" ]]; then
+            /usr/bin/touch "${app}.first"
+            replaces_app=1
+        fi
+        put_other_app() {
+            /bin/mkdir "${app}"
+            print -n other > "${app}/version"
+        }
+        if (( replaces_app )) && [[ '\(launch)' == replacedBeforeBackup ]]; then
+            /bin/mv "${app}" "${app}.moved"
+            put_other_app
+        fi
         /bin/mv "$@" || exit 1
-        if [[ '\(launch)' == replacedBeforeInstall && "$1" == '\(installedApp.path)' ]]; then
-            /bin/mkdir "$1"
-            print -n other > "$1/version"
+        if (( replaces_app )) && [[ '\(launch)' == replacedBeforeInstall ]]; then
+            put_other_app
         fi
         """.write(to: mover, atomically: true, encoding: .utf8)
         try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mover.path)
@@ -354,13 +373,16 @@ struct ReleaseUpdaterTests {
         let openedVersions = ((try? String(contentsOf: opened, encoding: .utf8)) ?? "").split(separator: "\n")
         let leftovers = try fileManager.contentsOfDirectory(atPath: directory.path)
             .filter { $0.contains("previous-update") }
-        if launch == .crashesAfterBeingReplaced || launch == .replacedBeforeInstall {
+        if launch.isReplaced {
             #expect(version == "other")
             #expect(try fileManager.contentsOfDirectory(atPath: installedApp.path) == ["version"])
-            #expect(openedVersions == (launch == .replacedBeforeInstall ? [] : ["new"]))
+            #expect(openedVersions == (launch == .crashesAfterBeingReplaced ? ["new"] : []))
             #expect(process.terminationStatus == 1)
-            #expect(leftovers.count == 1)
-            let backup = directory.appendingPathComponent(leftovers.first ?? "").appendingPathComponent("version")
+            // Without the old app at hand, there is nothing to keep.
+            #expect(leftovers.count == (launch == .replacedBeforeBackup ? 0 : 1))
+            let backup = launch == .replacedBeforeBackup
+                ? directory.appendingPathComponent("Installed.app.moved/version")
+                : directory.appendingPathComponent(leftovers.first ?? "").appendingPathComponent("Installed.app/version")
             #expect(try String(contentsOf: backup, encoding: .utf8) == "old")
             return
         }

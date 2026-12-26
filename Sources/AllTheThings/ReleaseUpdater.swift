@@ -1213,9 +1213,44 @@ final class ReleaseUpdater {
         open_command=\(shellQuoted(openCommandURL.path))
         move_command=\(shellQuoted(moveCommandURL.path))
         pid=\(processIdentifier)
-        backup_path="${app_path}.previous-update-$(date +%Y%m%d%H%M%S)"
         log_path="${work_dir}/install.log"
         wait_deadline=$(( $(/bin/date +%s) + 15 ))
+
+        # Tells an app from another item put at the same path.
+        app_identity() {
+            /usr/bin/stat -f %d:%i "$1" "$1/Contents/Info.plist" 2>/dev/null || true
+        }
+
+        # Moves the app with an identity to a free path on the same volume. If anything
+        # else is at either path, that item stays, and so does the app.
+        move_app() {
+            local source="$1" target="$2" identity="$3"
+            if [[ -z "${identity}" || "$(app_identity "${source}")" != "${identity}" ]] \\
+                || [[ -e "${target}" || -L "${target}" ]]; then
+                return 1
+            fi
+            "${move_command}" -n "${source}" "${target}" || return 1
+            if [[ "$(app_identity "${target}")" == "${identity}" ]]; then
+                return 0
+            fi
+            local misplaced="${target}"
+            if [[ "$(app_identity "${target}/${source:t}")" == "${identity}" ]]; then
+                # A folder that appeared at the target took the app in.
+                misplaced="${target}/${source:t}"
+            fi
+            # Otherwise, another item took the place of the source and was moved instead.
+            if [[ -e "${source}" || -L "${source}" ]] || ! "${move_command}" -n "${misplaced}" "${source}"; then
+                keeps_private_dir=1
+            fi
+            return 1
+        }
+
+        app_is_present() {
+            [[ -e "${app_path}" || -L "${app_path}" ]]
+        }
+
+        previous_identity="$(app_identity "${app_path}")"
+        keeps_private_dir=0
 
         {
             echo "Waiting for AllTheThings process ${pid} to exit"
@@ -1239,88 +1274,62 @@ final class ReleaseUpdater {
                 exit 1
             fi
 
-            while [[ -e "${backup_path}" || -L "${backup_path}" ]]; do
-                backup_path+="+"
-            done
+            # Only this script uses this folder, so everything but the app path is private.
+            private_dir="$(/usr/bin/mktemp -d "${app_path}.previous-update-XXXXXX")"
+            backup_path="${private_dir}/${app_path:t}"
+            copied_app="${private_dir}/new.app"
+            failed_app="${private_dir}/failed.app"
 
-            # Tells an app from another item put at the same path.
-            app_identity() {
-                /usr/bin/stat -f %d:%i "$1" "$1/Contents/Info.plist" 2>/dev/null || true
-            }
-
-            # Moves an app within a volume. If another item is at the target, both stay.
-            move_app() {
-                local identity="$(app_identity "$1")"
-                if [[ -z "${identity}" || -e "$2" || -L "$2" ]] || ! "${move_command}" "$1" "$2"; then
-                    return 1
-                fi
-                if [[ "$(app_identity "$2")" != "${identity}" ]]; then
-                    # A folder that appeared at the target meanwhile took the app in.
-                    if [[ "$(app_identity "$2/${1:t}")" == "${identity}" ]]; then
-                        "${move_command}" "$2/${1:t}" "$1" || true
-                    fi
-                    return 1
+            remove_private_dir() {
+                if (( keeps_private_dir == 0 )); then
+                    /bin/rm -rf "${private_dir}"
                 fi
             }
 
-            if [[ -e "${app_path}" || -L "${app_path}" ]]; then
-                "${move_command}" "${app_path}" "${backup_path}"
+            if app_is_present && ! move_app "${app_path}" "${backup_path}" "${previous_identity}"; then
+                echo "Another item was put at ${app_path}; it is kept, and the update is not installed"
+                remove_private_dir
+                exit 1
             fi
 
             replacement_started=$(/bin/date +%s)
             install_method="copy"
             installed=0
-            installed_identity=""
+            installed_identity="$(app_identity "${new_app}")"
             new_device=$(/usr/bin/stat -f %d "${new_app}" 2>/dev/null || true)
-            target_device=$(/usr/bin/stat -f %d "${app_path:h}" 2>/dev/null || true)
+            target_device=$(/usr/bin/stat -f %d "${private_dir}" 2>/dev/null || true)
             if [[ -n "${new_device}" && "${new_device}" == "${target_device}" ]]; then
-                installed_identity="$(app_identity "${new_app}")"
-                if move_app "${new_app}" "${app_path}"; then
+                if move_app "${new_app}" "${app_path}" "${installed_identity}"; then
                     install_method="move"
                     installed=1
                 fi
             fi
 
-            if (( installed == 0 )); then
-                copied_app="${backup_path}.new"
-                if [[ ! -e "${copied_app}" && ! -L "${copied_app}" ]]; then
-                    if /usr/bin/ditto "${new_app}" "${copied_app}"; then
-                        installed_identity="$(app_identity "${copied_app}")"
-                        if move_app "${copied_app}" "${app_path}"; then
-                            installed=1
-                        fi
-                    fi
-                    /bin/rm -rf "${copied_app}"
+            if (( installed == 0 )) && /usr/bin/ditto "${new_app}" "${copied_app}"; then
+                installed_identity="$(app_identity "${copied_app}")"
+                if move_app "${copied_app}" "${app_path}" "${installed_identity}"; then
+                    installed=1
                 fi
             fi
 
             restore_previous_app() {
-                local failed_app="${backup_path}.failed"
-                if [[ -e "${app_path}" || -L "${app_path}" ]]; then
-                    # Only the app installed above is removed, and only once it is out of the way.
-                    if [[ "$(app_identity "${app_path}")" != "${installed_identity}" ]] \
-                        || ! move_app "${app_path}" "${failed_app}"; then
-                        echo "Another item is at ${app_path}; the previous version is kept at ${backup_path}"
-                        return 0
-                    fi
-                    if [[ "$(app_identity "${failed_app}")" != "${installed_identity}" ]]; then
-                        move_app "${failed_app}" "${app_path}" || true
-                        echo "Another item is at ${app_path}; the previous version is kept at ${backup_path}"
-                        return 0
-                    fi
-                    /bin/rm -rf "${failed_app}"
+                if app_is_present && ! move_app "${app_path}" "${failed_app}" "${installed_identity}"; then
+                    keeps_private_dir=1
+                elif [[ -d "${backup_path}" ]] \\
+                    && ! move_app "${backup_path}" "${app_path}" "${previous_identity}"; then
+                    keeps_private_dir=1
                 fi
-                if [[ -d "${backup_path}" ]]; then
-                    if move_app "${backup_path}" "${app_path}"; then
-                        "${open_command}" "${app_path}" || true
-                    else
-                        echo "Another item is at ${app_path}; the previous version is kept at ${backup_path}"
-                    fi
+                if (( keeps_private_dir )); then
+                    echo "Another item was put at ${app_path}; it is kept, and so is the previous version in ${private_dir}"
+                    return 0
+                fi
+                remove_private_dir
+                if app_is_present; then
+                    "${open_command}" "${app_path}" || true
                 fi
             }
 
             if (( installed == 0 )); then
-                /bin/rm -rf "${new_app}"
                 restore_previous_app
                 exit 1
             fi
@@ -1372,7 +1381,7 @@ final class ReleaseUpdater {
                 restore_previous_app
                 exit 1
             fi
-            /bin/rm -rf "${backup_path}"
+            remove_private_dir
             /bin/rm -rf "${work_dir}"
         } >> "${log_path}" 2>&1
         """

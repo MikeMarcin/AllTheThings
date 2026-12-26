@@ -5741,7 +5741,7 @@ public final class FileIndex: @unchecked Sendable {
         }
         // Resolving a root touches its volume, so never do it while holding the lock.
         let mapper = IndexedPathMapper(rootPaths: state.roots)
-        if mapper.resolvedEveryRoot {
+        if mapper.unresolvedRootPaths.isEmpty {
             lock.withLock { cachedPathMapper = mapper }
         }
         return mapper
@@ -5991,6 +5991,23 @@ public final class FileIndex: @unchecked Sendable {
             }
         } else {
             schedulePersist(delay: 0)
+        }
+    }
+
+    /// Finds changes that were saved but could not be read back. The event cursors are
+    /// already past them, so only a complete scan can, and it is repeated until it succeeds.
+    private func scanAfterLostChanges(retryDelay: TimeInterval = 5) {
+        reconcileIndexedRootsInBackground(activityPresentation: .foreground) { [weak self] succeeded in
+            guard let self else { return }
+            guard !succeeded else {
+                self.structuralDeltaStore.finishFullScan()
+                return
+            }
+            self.indexQueue.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
+                // A rebuild may have found them meanwhile.
+                guard let self, self.structuralDeltaStore.needsFullScan else { return }
+                self.scanAfterLostChanges(retryDelay: min(retryDelay * 5, 6 * 60 * 60))
+            }
         }
     }
 
@@ -7754,7 +7771,9 @@ public final class FileIndex: @unchecked Sendable {
     /// Shared across base and delta segments. Expiry returns the rows found so far,
     /// never a nil response that can fall through into an exhaustive search.
     private final class PreviewBudget {
-        static let searchDuration: TimeInterval = 0.1
+        /// Tests set this so that a busy computer does not cut their previews short.
+        static let searchDuration: TimeInterval = ProcessInfo.processInfo
+            .environment["ATT_PREVIEW_SEARCH_SECONDS"].flatMap(TimeInterval.init) ?? 0.1
         static let maximumRows = 20_000
         static let maximumSortedCandidates = 4_096
         private let deadline = ProcessInfo.processInfo.systemUptime + searchDuration
@@ -13115,10 +13134,7 @@ public final class FileIndex: @unchecked Sendable {
             )
 
             if loadedStructuralSnapshot.requiresFullReconciliation {
-                reconcileIndexedRootsInBackground(activityPresentation: .foreground) { [weak self] succeeded in
-                    guard succeeded else { return }
-                    self?.structuralDeltaStore.finishFullScan()
-                }
+                scanAfterLostChanges()
                 indexQueue.async { [weak self] in
                     guard let self else { return }
                     let hasExternalHandler = self.lock.withLock { self.backgroundReconciliationHandler != nil }

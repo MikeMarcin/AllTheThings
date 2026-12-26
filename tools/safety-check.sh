@@ -64,6 +64,9 @@ if [[ "${RUN_SANITIZERS}" == "0" && "${REQUIRE_SANITIZERS}" == "1" ]]; then
     fail "--no-sanitizers and --require-sanitizers contradict each other."
 fi
 
+# Previews stop after a tenth of a second, which sanitizers and a busy computer use up.
+export ATT_PREVIEW_SEARCH_SECONDS="${ATT_PREVIEW_SEARCH_SECONDS:-10}"
+
 cd "${ROOT_DIR}"
 require_command rg
 require_command swift

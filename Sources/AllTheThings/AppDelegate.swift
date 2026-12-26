@@ -1,5 +1,5 @@
 import AppKit
-import ATTCore
+@_spi(ATTInternal) import ATTCore
 import Carbon.HIToolbox
 import CoreServices
 
@@ -11,7 +11,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
     private static let diagnosticLogMaxAge: TimeInterval = 30 * 24 * 60 * 60
 
     private let defaults = UserDefaults.standard
+    // With no other copy running, the previous one can still be finishing its exit.
+    private lazy var dataDirectory = InstanceDataDirectory.claim(timeout: existingInstance() == nil ? 5 : 0)
     private lazy var fileIndex = FileIndex(
+        applicationName: dataDirectory.name,
         loadsSnapshotImmediately: false,
         exclusionPatterns: AppSettings.exclusionPatterns(defaults: defaults)
     )
@@ -229,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
         fileIndex.flushUsageMetrics()
         FSEventCursorStore.default.flushPendingUpdates()
         DiagnosticLogger.shared.flush()
+        dataDirectory.removeIfTemporary()
     }
 
     private var allowsMultipleInstances: Bool {

@@ -130,6 +130,8 @@ A delta names the snapshot it belongs to and is ignored for any other snapshot.
 
 **Event cursors.** A cursor advances only after the index that contains its changes is saved. A fresh build removes the cursors of its roots when it starts and sets them when the new index is on disk. If a build is interrupted, the next launch resumes its checkpoint and catches up from the start of that build, or reconciles everything when there is no checkpoint. A catch-up that fails leaves the cursors alone and is repeated after 5 seconds, then with growing delays up to 6 hours.
 
+**Several copies of the app.** These files have one writer. When "Allow multiple instances" is on, the first copy locks `instance.lock` and uses this folder. Each further copy works on a clone of the index in `Instances/<UUID>`, which is removed when it quits or, after a crash, when the next copy starts.
+
 **Paths.** File system events and requests can name a file through a symbolic link or with other letter case. `IndexedPathMapper` turns such paths into the spelling under which the root was indexed.
 
 ## Current Limits

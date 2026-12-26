@@ -46,6 +46,13 @@ struct FileSystemEvent: Sendable {
         flags & FSEventStreamEventFlags(kFSEventStreamEventFlagEventIdsWrapped) != 0
     }
 
+    /// A root can appear after its stream started, as a new folder or on a new volume.
+    var mayIntroduceRoot: Bool {
+        flags & FSEventStreamEventFlags(
+            kFSEventStreamEventFlagRootChanged | kFSEventStreamEventFlagMount
+        ) != 0
+    }
+
     var requiresRecursiveRescan: Bool {
         flags & FSEventStreamEventFlags(
             kFSEventStreamEventFlagMustScanSubDirs
@@ -1087,7 +1094,8 @@ final class FileSystemWatcher {
             if stream != nil,
                paths == rootPaths,
                configuration == streamConfiguration,
-               requestedSinceWhen == streamSinceWhen {
+               requestedSinceWhen == streamSinceWhen,
+               !unresolvedRootsHaveChanged() {
                 return
             }
 
@@ -1152,6 +1160,12 @@ final class FileSystemWatcher {
                 return
             }
         }
+    }
+
+    /// A stream reports changes only below the real paths its roots had when it started.
+    private func unresolvedRootsHaveChanged() -> Bool {
+        guard let pathMapper = eventSink?.pathMapper, !pathMapper.unresolvedRootPaths.isEmpty else { return false }
+        return IndexedPathMapper(rootPaths: rootPaths).unresolvedRootPaths != pathMapper.unresolvedRootPaths
     }
 
     func stop() {
@@ -1919,7 +1933,7 @@ final class FSEventCursorStore: @unchecked Sendable {
             ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         return supportRoot
             .appendingPathComponent("AllTheThings", isDirectory: true)
-            .appendingPathComponent("fsevents-cursors.json", isDirectory: false)
+            .appendingPathComponent(InstanceDataDirectory.cursorFileName, isDirectory: false)
     }
 }
 

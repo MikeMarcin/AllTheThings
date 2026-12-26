@@ -1484,6 +1484,18 @@ struct FileIndexTests {
         let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
         try await waitUntil(timeout: .seconds(30)) { !store.needsFullScan }
         #expect(resultPaths(reloaded, "Missed") == [missed.path])
+
+        // While the app keeps running, a scan that failed is repeated.
+        try store.markNeedsFullScan()
+        let missedAgain = root.appendingPathComponent("MissedAgain.txt")
+        try "x".write(to: missedAgain, atomically: true, encoding: .utf8)
+        let repeating = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        repeating.withIndexQueueHeldForTesting {
+            _ = repeating.loadSnapshotInBackground()
+        }
+        repeating.failNextFileSystemLookupsForTesting(path: root.path, count: 3)
+        try await waitUntil(timeout: .seconds(40)) { !store.needsFullScan }
+        #expect(resultPaths(repeating, "MissedAgain") == [missedAgain.path])
     }
 
     @Test("a scan that temporary errors cut short is reported as incomplete, but not forever")
@@ -6079,6 +6091,15 @@ struct FileIndexTests {
         #expect(response.results.map(\.record.name) == (0..<20).map { String(format: "AitoFile%06d.swift", $0) })
     }
 
+    /// Loading is followed by a scan, which would remove records of files that do not exist.
+    private func loadedWithoutReconciling(applicationName: String) -> FileIndex {
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.onBackgroundReconciliationRequested = { _ in }
+        _ = index.loadSnapshotInBackground()
+        index.withIndexQueueHeldForTesting {}
+        return index
+    }
+
     @Test("persisted created sort preview uses name postings and created sidecar without path postings")
     func persistedCreatedSortPreviewUsesNamePostingsAndCreatedSidecarWithoutPathPostings() {
         let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
@@ -6100,7 +6121,7 @@ struct FileIndexTests {
         #expect(!index.currentDiagnostics().pathGramIndexEnabled)
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = loadedWithoutReconciling(applicationName: applicationName)
         let diagnostics = reloaded.currentDiagnostics()
         #expect(diagnostics.recordStoreKind == .mapped)
         #expect(!diagnostics.pathGramIndexEnabled)
@@ -6189,7 +6210,7 @@ struct FileIndexTests {
         index.removePathGramAccelerationForTesting()
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = loadedWithoutReconciling(applicationName: applicationName)
         #expect(reloaded.currentDiagnostics().recordStoreKind == .mapped)
         #expect(!reloaded.currentDiagnostics().pathGramIndexEnabled)
 

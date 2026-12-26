@@ -887,16 +887,23 @@ struct SearchToolbarTests {
         defer { controller.close() }
         controller.startIndexingWithoutWindow()
 
-        var failed = false
-        let deadline = ContinuousClock.now + .seconds(40)
-        while ContinuousClock.now < deadline, index.currentStats().indexedCount == 0 {
-            failed = failed || index.currentStats().phase == .failed
-            try await Task.sleep(for: .milliseconds(20))
+        func names() -> Set<String> {
+            Set(index.search(SearchRequest(
+                query: "name:Repeated", sort: SortSpec(column: .name, ascending: true)
+            ), maxResults: 10).results.map(\.record.name))
         }
-        #expect(failed)
-        #expect(index.search(SearchRequest(
-            query: "name:Repeated", sort: SortSpec(column: .name, ascending: true)
-        ), maxResults: 10).totalMatches == 1)
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(40)
+            while ContinuousClock.now < deadline, !condition() {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        try await wait { index.currentStats().phase == .failed }
+        #expect(index.currentStats().phase == .failed)
+        // A change that is indexed first does not stand for the rest of the folder.
+        try "two".write(to: root.appendingPathComponent("RepeatedLater.swift"), atomically: true, encoding: .utf8)
+        try await wait { names().contains("Repeated.swift") }
+        #expect(names() == ["Repeated.swift", "RepeatedLater.swift"])
     }
 
     @Test("search timing presentation stays available independent of query text")

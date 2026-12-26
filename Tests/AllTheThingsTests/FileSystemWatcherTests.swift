@@ -271,6 +271,43 @@ struct FileSystemWatcherTests {
         #expect(watcher.sinceWhenForTesting() == secondBaseline)
     }
 
+    @Test("a root that appears below a link is watched once the stream restarts")
+    @MainActor
+    func rootThatAppearsBelowLinkIsWatched() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true).standardizedFileURL
+        let real = directory.appendingPathComponent("real", isDirectory: true)
+        let link = directory.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        let root = link.appendingPathComponent("late", isDirectory: true)
+
+        let watcher = FileSystemWatcher()
+        defer { watcher.stop() }
+        var paths = Set<String>()
+        func start() {
+            watcher.start(roots: [root]) { events in
+                if events.contains(where: \.mayIntroduceRoot) { start() }
+                paths.formUnion(events.map(\.path))
+            }
+        }
+        func wait(for path: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(20)
+            while ContinuousClock.now < deadline, !paths.contains(path) {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            #expect(paths.contains(path))
+        }
+        start()
+        let nested = real.appendingPathComponent("late/nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try await wait(for: root.path)
+        try await Task.sleep(for: .seconds(1))
+        try "x".write(to: nested.appendingPathComponent("File.txt"), atomically: false, encoding: .utf8)
+        try await wait(for: root.appendingPathComponent("nested/File.txt").path)
+    }
+
     @Test("application catalog invalidates for stream-wide control events")
     func applicationCatalogInvalidatesForStreamControlEvents() {
         let root = URL(fileURLWithPath: "/Applications", isDirectory: true)

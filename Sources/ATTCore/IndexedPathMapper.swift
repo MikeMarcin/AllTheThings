@@ -17,17 +17,17 @@ public struct IndexedPathMapper: Sendable {
     }
 
     public let rootPaths: [String]
-    /// False when a root could not be resolved, for example on an unmounted volume.
-    let resolvedEveryRoot: Bool
+    /// Roots that could not be resolved, for example on an unmounted volume.
+    public let unresolvedRootPaths: [String]
     private let aliases: [Alias]
 
     public init(rootPaths: [String]) {
         self.rootPaths = rootPaths
         var aliases: [Alias] = []
-        var resolvedEveryRoot = true
+        var unresolvedRootPaths: [String] = []
         for rootPath in rootPaths where rootPath != "/" {
             guard let resolved = realpath(rootPath, nil) else {
-                resolvedEveryRoot = false
+                unresolvedRootPaths.append(rootPath)
                 continue
             }
             defer { free(resolved) }
@@ -41,7 +41,7 @@ public struct IndexedPathMapper: Sendable {
             aliases.append(Alias(realPath: realPath, rootPath: rootPath, rootIsLink: isLink))
         }
         self.aliases = aliases
-        self.resolvedEveryRoot = resolvedEveryRoot
+        self.unresolvedRootPaths = unresolvedRootPaths
     }
 
     /// The stored spellings of `rawPath`: one per root that reaches it, or the

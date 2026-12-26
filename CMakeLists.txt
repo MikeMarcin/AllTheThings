@@ -25,6 +25,7 @@ add_test(
 
 add_custom_target(check
     COMMAND "${CMAKE_COMMAND}" -E env
+        "ATT_PREVIEW_SEARCH_SECONDS=10"
         "CLANG_MODULE_CACHE_PATH=${SWIFT_BUILD_ROOT}/debug/ModuleCache"
         "${SWIFT_EXECUTABLE}" test
         --disable-sandbox

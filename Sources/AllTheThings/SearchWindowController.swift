@@ -5468,14 +5468,12 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     /// Repeats a build that left nothing to search, such as when no folder could be read.
+    /// It stays due even if changes are indexed first, because they are only a part.
     private func retryIndexBuildLater(_ build: IndexBuild) {
         scheduleIndexRetry { controller in
-            guard
-                controller.activeIndexBuild == nil,
-                !controller.indexStats.isIndexing,
-                controller.index.currentStats().phase == .failed
-            else {
-                controller.runPendingFSEventCatchUpIfNeeded(stats: controller.indexStats)
+            guard controller.activeIndexBuild == nil else { return }
+            guard !controller.index.currentStats().isIndexing else {
+                controller.retryIndexBuildLater(build)
                 return
             }
             controller.startIndexBuild(mode: .fresh, baselineEventID: build.baselineEventID)
@@ -5930,6 +5928,10 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
                 pendingFSEventCatchUpRoots = indexedRoots
                 runPendingFSEventCatchUpIfNeeded(stats: indexStats)
             }
+        }
+
+        if events.contains(where: \.mayIntroduceRoot) {
+            startWatchingIfNeeded()
         }
 
         pendingRawFSEventCount += events.count
