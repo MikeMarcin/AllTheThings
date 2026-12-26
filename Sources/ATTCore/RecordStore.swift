@@ -718,7 +718,13 @@ final class HeapPagedRecordStore: RecordStore {
     var hasFastPathLookup: Bool { pathIndex != nil }
     var storedResultCount: Int? { count }
 
-    init(records: [FileRecord], buildsPathIndex: Bool = true, roots: [String] = []) {
+    /// Pass `isVisible` when a directory outside `records` can hide them.
+    init(
+        records: [FileRecord],
+        buildsPathIndex: Bool = true,
+        roots: [String] = [],
+        isVisible: ((FileRecord) -> Bool)? = nil
+    ) {
         var builtPages: [[FileRecord]] = []
         builtPages.reserveCapacity((records.count + Self.pageSize - 1) / Self.pageSize)
 
@@ -741,7 +747,8 @@ final class HeapPagedRecordStore: RecordStore {
         } else {
             self.pathIndex = nil
         }
-        self.visiblePages = Self.makeVisiblePages(from: builtPages)
+        self.visiblePages = isVisible.map { isVisible in builtPages.map { $0.map(isVisible) } }
+            ?? Self.makeVisiblePages(from: builtPages)
         let attribution = try? RootAttributionTable.build(roots: roots, rowCount: records.count) { index in
             let record = records[index]
             return RootAttributionInput(
@@ -1516,18 +1523,93 @@ final class OverlayRecordStore: RecordStore {
             return !isDirectoryChainHidden(startingAt: base.directoryPath(at: bRow))
         }
         let record = upserts[index - visibleBaseCount]
-        guard !record.isHidden else { return false }
+        return !record.isHidden && !hidesContents(ofDirectory: record.directoryPath)
+    }
+
+    /// Whether `directoryPath` or any directory above it is hidden after the overlay's changes.
+    private func hidesContents(ofDirectory directoryPath: String) -> Bool {
         if !unhiddenOverlayDirectories.isEmpty {
-            return !isDirectoryChainHidden(startingAt: record.directoryPath)
+            return isDirectoryChainHidden(startingAt: directoryPath)
         }
-        if !hiddenOverlayDirectories.isEmpty, hasHiddenOverlayAncestor(of: record.directoryPath) {
-            return false
+        if hasHiddenOverlayAncestor(of: directoryPath) {
+            return true
         }
-        if let baseAncestor = nearestBaseAncestorRow(for: record.directoryPath) {
-            var cache: [Int: Bool] = [:]
-            return !base.isHiddenInPath(at: baseAncestor, cache: &cache)
+        guard let baseAncestor = nearestBaseAncestorRow(for: directoryPath) else { return false }
+        var cache: [Int: Bool] = [:]
+        return base.isHiddenInPath(at: baseAncestor, cache: &cache)
+    }
+
+    /// Directories whose hidden state changes the visibility of rows stored elsewhere.
+    ///
+    /// A name that starts with a dot already hides every path below it, so only the
+    /// Finder's hidden flag matters here.
+    struct DirectoryVisibilityChanges: Equatable, Sendable {
+        let hidden: Set<String>
+        let unhidden: Set<String>
+        var isEmpty: Bool { hidden.isEmpty && unhidden.isEmpty }
+    }
+
+    var directoryVisibilityChanges: DirectoryVisibilityChanges {
+        DirectoryVisibilityChanges(
+            hidden: hiddenOverlayDirectories.filter { !FileRecord.pathIsHidden($0) },
+            unhidden: unhiddenOverlayDirectories
+        )
+    }
+
+    /// Returns a visibility test for upserted records that looks up each directory once.
+    func makeUpsertVisibilityTest() -> (FileRecord) -> Bool {
+        var hiddenByDirectory: [String: Bool] = [:]
+        return { [self] record in
+            guard !record.isHidden else { return false }
+            if let hidden = hiddenByDirectory[record.directoryPath] { return !hidden }
+            let hidden = hidesContents(ofDirectory: record.directoryPath)
+            hiddenByDirectory[record.directoryPath] = hidden
+            return !hidden
         }
-        return true
+    }
+
+    /// The base rows that are visible after the overlay's directory changes.
+    func visibleBaseRows() -> PackedRowBitSet {
+        var visibleRows = PackedRowBitSet(bitCount: base.count)
+        for row in 0..<base.count where base.isVisible(at: row) {
+            visibleRows.insert(row)
+        }
+
+        func updateRows(_ rows: some Sequence<Int>) {
+            var hiddenByDirectory: [String: Bool] = [:]
+            var lastDirectory: String?
+            var lastHidden = false
+            for row in rows where base.isResultRow(at: row) {
+                let directory = base.directoryPath(at: row)
+                if directory != lastDirectory {
+                    lastDirectory = directory
+                    if let hidden = hiddenByDirectory[directory] {
+                        lastHidden = hidden
+                    } else {
+                        lastHidden = hidesContents(ofDirectory: directory)
+                        hiddenByDirectory[directory] = lastHidden
+                    }
+                }
+                if lastHidden || base.isHidden(at: row) {
+                    visibleRows.remove(row)
+                } else {
+                    visibleRows.insert(row)
+                }
+            }
+        }
+
+        let changes = directoryVisibilityChanges
+        for directory in changes.hidden.union(changes.unhidden) {
+            if base.hasContiguousSubtreeRanges {
+                guard let row = lookupBaseRow(for: directory) else { continue }
+                updateRows(row..<max(base.subtreeEnd(at: row), row + 1))
+            } else {
+                updateRows((0..<base.count).lazy.filter { [base] in
+                    RootAttributionMatcher.matches(path: base.path(at: $0), rootPath: directory)
+                })
+            }
+        }
+        return visibleRows
     }
 
     func isHiddenInPath(at index: Int, cache: inout [Int: Bool]) -> Bool {
@@ -1761,6 +1843,8 @@ final class OverlayRecordStore: RecordStore {
 final class RowMaskingRecordStore: RecordStore {
     private let base: RecordStore
     private let maskedRows: PackedRowBitSet
+    /// Replaces the base's visibility when a delta hid or revealed a directory.
+    private let visibleRows: PackedRowBitSet?
 
     var count: Int { base.count }
     var kind: RecordStoreKind { base.kind }
@@ -1772,15 +1856,17 @@ final class RowMaskingRecordStore: RecordStore {
     var hasContiguousSubtreeRanges: Bool { base.hasContiguousSubtreeRanges }
     // These remain physical counts so the source snapshot's row-ordered search
     // structures continue to validate. CompositeSearchState owns live counts.
-    var storedVisibleCount: Int? { base.storedVisibleCount }
+    var storedVisibleCount: Int? { visibleRows?.setBitCount ?? base.storedVisibleCount }
     var storedResultCount: Int? { base.storedResultCount }
     var storedRootAttribution: RootAttributionTable? { base.storedRootAttribution }
     var schemaVersion: Int { base.schemaVersion }
 
-    init(base: RecordStore, maskedRows: PackedRowBitSet) {
+    init(base: RecordStore, maskedRows: PackedRowBitSet, visibleRows: PackedRowBitSet? = nil) {
         precondition(base.count == maskedRows.bitCount, "A row mask must match its source store")
+        precondition(visibleRows.map { $0.bitCount == base.count } ?? true, "Row visibility must match its source store")
         self.base = base
         self.maskedRows = maskedRows
+        self.visibleRows = visibleRows
     }
 
     func record(at index: Int) -> FileRecord { base.record(at: index) }
@@ -1847,7 +1933,7 @@ final class RowMaskingRecordStore: RecordStore {
     }
 
     func isVisible(at index: Int) -> Bool {
-        !maskedRows.contains(index) && base.isVisible(at: index)
+        !maskedRows.contains(index) && (visibleRows?.contains(index) ?? base.isVisible(at: index))
     }
 
     // Masked directory rows remain valid path ancestors for unmasked descendants
@@ -1865,7 +1951,10 @@ final class RowMaskingRecordStore: RecordStore {
     }
 
     func isHiddenInPath(at index: Int, cache: inout [Int: Bool]) -> Bool {
-        base.isHiddenInPath(at: index, cache: &cache)
+        if let visibleRows, base.isResultRow(at: index) {
+            return !visibleRows.contains(index)
+        }
+        return base.isHiddenInPath(at: index, cache: &cache)
     }
 }
 

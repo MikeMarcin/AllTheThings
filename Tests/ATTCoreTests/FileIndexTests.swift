@@ -1601,6 +1601,144 @@ struct FileIndexTests {
         #expect(resultPaths(index, "name:beta/target").isEmpty)
     }
 
+    @Test("a folder hidden by the Finder flag hides indexed and newly added files until it is shown again")
+    func finderHiddenFoldersApplyAcrossDeltaSegments() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        let open = root.appendingPathComponent("open", isDirectory: true)
+        let library = root.appendingPathComponent("library", isDirectory: true)
+        for directory in [open, library] {
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            try "".write(to: directory.appendingPathComponent("doc-base.txt"), atomically: false, encoding: .utf8)
+        }
+        defer { try? fileManager.removeItem(at: root) }
+        #expect(chflags(library.path, UInt32(UF_HIDDEN)) == 0)
+
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+        func visible() -> Set<String> {
+            let responses = [SortSpec(column: .relevance, ascending: false), SortSpec(column: .name, ascending: true)].map {
+                index.search(SearchRequest(query: "doc", sort: $0, includeHidden: false), maxResults: 100)
+            }
+            let everything = index.search(SearchRequest(
+                query: "", sort: SortSpec(column: .modified, ascending: false), includeHidden: false
+            ), maxResults: 100)
+            #expect(everything.totalMatches == everything.results.count)
+            let names = (responses + [everything]).map { response in
+                Set(response.results.map(\.record.path).filter { $0.contains("doc") }.map { String($0.dropFirst(root.path.count + 1)) })
+            }
+            #expect(names.allSatisfy { $0 == names[0] })
+            return names[0]
+        }
+        func update(_ url: URL, exact: Bool = true) async throws {
+            let completion = CompletionFlag()
+            index.update(
+                exactPaths: exact ? [url.path] : [], recursivePaths: exact ? [] : [url.path]
+            ) { completion.mark() }
+            try await waitUntil(timeout: .seconds(30)) { completion.isMarked }
+        }
+
+        for directory in [open, library] {
+            let added = directory.appendingPathComponent("doc-added.txt")
+            try "".write(to: added, atomically: false, encoding: .utf8)
+            try await update(added)
+        }
+        #expect(index.currentDiagnostics().recordStoreKind == .overlay)
+        #expect(visible() == ["open/doc-base.txt", "open/doc-added.txt"])
+
+        #expect(chflags(open.path, UInt32(UF_HIDDEN)) == 0)
+        try await update(open)
+        #expect(visible().isEmpty)
+
+        #expect(chflags(library.path, 0) == 0)
+        try await update(library)
+        #expect(visible() == ["library/doc-base.txt", "library/doc-added.txt"])
+
+        #expect(chflags(open.path, 0) == 0)
+        try await update(open)
+        #expect(visible().count == 4)
+    }
+
+    @Test("an empty query sorts by a column whose saved order is turned off")
+    func emptyQuerySortsByDisabledColumn() {
+        let index = FileIndex(applicationName: "AllTheThingsTests-\(UUID().uuidString)", loadsSnapshotImmediately: false)
+        index.updateOptimizedSortColumns([.name, .modified])
+        let records = (0..<5_000).map { offset in
+            makeRecord(path: String(format: "/tmp/att-disabled-sort/File%06d.swift", offset), createdTime: TimeInterval((offset * 7_919) % 5_000))
+        }
+        index.replaceRecordsForTesting(records)
+        index.setExactEmptyQuerySortLimitForTesting(100)
+        for ascending in [true, false] {
+            let response = index.search(SearchRequest(
+                query: "", sort: SortSpec(column: .created, ascending: ascending)
+            ), maxResults: 10)
+            let expected = records.sorted {
+                ascending ? $0.createdTime! < $1.createdTime! : $0.createdTime! > $1.createdTime!
+            }.prefix(10)
+            #expect(response.results.map(\.record.path) == expected.map(\.path))
+            #expect(response.totalMatches == records.count)
+        }
+    }
+
+    @Test("a refresh queue overflow keeps the progress of a running root scan")
+    func queueOverflowKeepsRootScanProgress() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        for offset in 0..<8 {
+            try fileManager.createDirectory(
+                at: root.appendingPathComponent("Folder\(offset)", isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+        defer { try? fileManager.removeItem(at: root) }
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
+        let index = FileIndex(
+            applicationName: applicationName,
+            loadsSnapshotImmediately: false,
+            largeOverlayPersistRecordLimit: nil,
+            largeOverlayPersistDelay: nil,
+            backgroundRefreshDrainBackoffDelay: 60,
+            backgroundDirectoryScanBudget: 60,
+            backgroundDirectoryScanVisitLimit: 3,
+            backgroundOptimizationPersistDelay: 60
+        )
+        index.replaceRecordsForTesting([try #require(FileRecord(url: root))], roots: [root])
+        let scanCompletion = CompletionFlag()
+        index.queuePendingRefreshPathsForTesting(
+            [root.path], priority: .background, recursivelyScansDirectory: true
+        ) { scanCompletion.mark() }
+        try await waitUntil(timeout: .seconds(10)) {
+            (index.pendingDirectoryRefreshStateForTesting(path: root.path)?.recordCount ?? 0) > 0
+        }
+        let before = try #require(index.pendingDirectoryRefreshStateForTesting(path: root.path))
+        #expect(!before.requiresFollowUp)
+
+        let burstCompletion = CompletionFlag()
+        let metrics = index.queuePendingRefreshPathsForTesting(
+            (0..<4_097).map { root.appendingPathComponent("Burst\($0)").path },
+            priority: .background
+        ) { burstCompletion.mark() }
+        #expect(metrics.count == 1)
+        let after = try #require(index.pendingDirectoryRefreshStateForTesting(path: root.path))
+        #expect(after.recordCount >= before.recordCount)
+        #expect(after.requiresFollowUp)
+
+        index.promoteBackgroundMaintenance()
+        try await waitUntil(timeout: .seconds(30)) {
+            scanCompletion.isMarked && burstCompletion.isMarked
+                && index.currentDiagnostics().pendingRefreshPathCount == 0
+        }
+        #expect(resultPaths(index, "name:Folder").count == 8)
+    }
+
     @Test("structural delta compaction deadline does not slide as changes continue")
     func structuralDeltaCompactionScheduleDoesNotSlide() async throws {
         let fileManager = FileManager.default

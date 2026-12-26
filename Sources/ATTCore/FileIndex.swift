@@ -2364,9 +2364,10 @@ public final class FileIndex: @unchecked Sendable {
             buildsSearchStructures: Bool = true,
             buildsPathGramIndex: Bool = true,
             optimizedSortColumns: Set<SortColumn> = Set(SortColumn.optimizedIndexColumns),
-            prefersDegradedSearch: Bool = false
+            prefersDegradedSearch: Bool = false,
+            isVisible: ((FileRecord) -> Bool)? = nil
         ) {
-            self.store = HeapPagedRecordStore(records: records, roots: roots)
+            self.store = HeapPagedRecordStore(records: records, roots: roots, isVisible: isVisible)
             self.prefersDegradedSearch = prefersDegradedSearch
             if buildsSearchStructures {
                 let buildsPathGramIndex = buildsPathGramIndex && FileIndex.shouldBuildPathGramIndex(records: records)
@@ -2750,7 +2751,8 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
-        private init(reusingCore source: SearchSnapshot, store: RecordStore) {
+        /// Pass `rebuildsVisibility` when `store` shows different rows than the source's store.
+        private init(reusingCore source: SearchSnapshot, store: RecordStore, rebuildsVisibility: Bool = false) {
             let sortState = source.sortOrderLock.withLock {
                 (
                     orders: source.sortOrdersAscending,
@@ -2764,22 +2766,35 @@ public final class FileIndex: @unchecked Sendable {
             modifiedAscending = source.modifiedAscending
             nameAscending = source.nameAscending
             nameDescending = source.nameDescending
-            visibleModifiedDescending = source.visibleModifiedDescending
-            visibleModifiedAscending = source.visibleModifiedAscending
             sortOrdersAscending = sortState.orders
-            visibleSortOrdersAscending = sortState.visibleOrders
-            sortRankCache = sortState.rankCache
-            sortRankCacheOrder = sortState.rankCacheOrder
+            if rebuildsVisibility {
+                visibleModifiedDescending = Self.makeVisibleModifiedDescending(
+                    modifiedDescending: source.modifiedDescending,
+                    store: store
+                )
+                visibleModifiedAscending = source.modifiedAscending.filter { store.isVisible(at: $0) }
+                visibleSortOrdersAscending = [:]
+                sortRankCache = [:]
+                sortRankCacheOrder = []
+                visibleResultPrefixCounts = Self.makeResultPrefixCounts(store: store, visibleOnly: true)
+                visibleCount = store.storedVisibleCount
+            } else {
+                visibleModifiedDescending = source.visibleModifiedDescending
+                visibleModifiedAscending = source.visibleModifiedAscending
+                visibleSortOrdersAscending = sortState.visibleOrders
+                sortRankCache = sortState.rankCache
+                sortRankCacheOrder = sortState.rankCacheOrder
+                visibleResultPrefixCounts = source.visibleResultPrefixCounts
+                visibleCount = source.visibleCount
+            }
             gramIndex = source.gramIndex
             pathGramShards = source.pathGramShards
             pathGramExpectedRowCount = source.pathGramExpectedRowCount
             nameGramIndex = source.nameGramIndex
             componentGramIndex = source.componentGramIndex
             resultPrefixCounts = source.resultPrefixCounts
-            visibleResultPrefixCounts = source.visibleResultPrefixCounts
             extensionIndex = source.extensionIndex
             childLinks = source.childLinks
-            visibleCount = source.visibleCount
             hasSortedOrder = source.hasSortedOrder
             prefersDegradedSearch = source.prefersDegradedSearch
             diagnostics = source.diagnostics
@@ -2790,6 +2805,19 @@ public final class FileIndex: @unchecked Sendable {
             return SearchSnapshot(
                 reusingCore: self,
                 store: RowMaskingRecordStore(base: store, maskedRows: rows)
+            )
+        }
+
+        /// The same rows with another set of them visible.
+        func replacingVisibleRows(_ visibleRows: PackedRowBitSet) -> SearchSnapshot {
+            SearchSnapshot(
+                reusingCore: self,
+                store: RowMaskingRecordStore(
+                    base: store,
+                    maskedRows: PackedRowBitSet(bitCount: store.count),
+                    visibleRows: visibleRows
+                ),
+                rebuildsVisibility: true
             )
         }
 
@@ -4606,9 +4634,14 @@ public final class FileIndex: @unchecked Sendable {
         let deltaOwnersByPath: [String: DeltaRowOwner]
         let liveResultCount: Int
         let liveVisibleCount: Int
+        let visibilityChanges: OverlayRecordStore.DirectoryVisibilityChanges
+        /// The base with `visibilityChanges` applied, reused until they change again.
+        let visibilityAdjustedBase: SearchSnapshot
 
         init(
             logicalSnapshot: SearchSnapshot,
+            visibilityChanges: OverlayRecordStore.DirectoryVisibilityChanges,
+            visibilityAdjustedBase: SearchSnapshot,
             base: SearchSegment,
             deltaSegments: [SearchSegment],
             deltaOwnersByPath: [String: DeltaRowOwner],
@@ -4616,6 +4649,8 @@ public final class FileIndex: @unchecked Sendable {
             liveVisibleCount: Int
         ) {
             self.logicalSnapshot = logicalSnapshot
+            self.visibilityChanges = visibilityChanges
+            self.visibilityAdjustedBase = visibilityAdjustedBase
             self.base = base
             self.deltaSegments = deltaSegments
             self.deltaOwnersByPath = deltaOwnersByPath
@@ -5871,8 +5906,11 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
+    /// `original` is the snapshot whose rows identify the segment when `source` is
+    /// the same snapshot with other rows visible.
     private func makeSearchSegment(
         source: SearchSnapshot,
+        original: SearchSnapshot? = nil,
         maskedRows: PackedRowBitSet
     ) -> SearchSegment {
         var maskedResultCount = 0
@@ -5892,7 +5930,7 @@ public final class FileIndex: @unchecked Sendable {
                 }
             }
         return SearchSegment(
-            sourceSnapshot: source,
+            sourceSnapshot: original ?? source,
             snapshot: source.maskingRows(maskedRows),
             maskedRows: maskedRows,
             liveResultCount: max(source.resultCount - maskedResultCount, 0),
@@ -5922,14 +5960,19 @@ public final class FileIndex: @unchecked Sendable {
             && snapshot.store.recordID(at: last) == store.recordID(at: last)
     }
 
-    private func makeDeltaSourceSnapshot(records: [FileRecord], roots: [String]) -> SearchSnapshot {
+    private func makeDeltaSourceSnapshot(
+        records: [FileRecord],
+        roots: [String],
+        overlay: OverlayRecordStore
+    ) -> SearchSnapshot {
         SearchSnapshot(
             records: records,
             roots: roots,
             buildsSearchStructures: true,
             buildsPathGramIndex: true,
             optimizedSortColumns: currentOptimizedSortColumns(),
-            prefersDegradedSearch: false
+            prefersDegradedSearch: false,
+            isVisible: overlay.makeUpsertVisibilityTest()
         )
     }
 
@@ -5960,7 +6003,21 @@ public final class FileIndex: @unchecked Sendable {
         for rowID in overlay.deletedBaseRows where rowID >= 0 && rowID < baseSource.count {
             baseMask.insert(rowID)
         }
-        let baseSegment = makeSearchSegment(source: baseSource, maskedRows: baseMask)
+        let visibilityChanges = overlay.directoryVisibilityChanges
+        let keepsVisibility = previousUsesSameBase && previousState?.visibilityChanges == visibilityChanges
+        let visibilityAdjustedBase: SearchSnapshot
+        if keepsVisibility, let previousState {
+            visibilityAdjustedBase = previousState.visibilityAdjustedBase
+        } else {
+            visibilityAdjustedBase = visibilityChanges.isEmpty
+                ? baseSource
+                : baseSource.replacingVisibleRows(overlay.visibleBaseRows())
+        }
+        let baseSegment = makeSearchSegment(
+            source: visibilityAdjustedBase,
+            original: baseSource,
+            maskedRows: baseMask
+        )
 
         var sourceSnapshots: [SearchSnapshot] = []
         var masks: [PackedRowBitSet] = []
@@ -5992,7 +6049,7 @@ public final class FileIndex: @unchecked Sendable {
             let liveBatch = liveBatchByPath.values.sorted { $0.path < $1.path }
             if !liveBatch.isEmpty {
                 let segmentIndex = sourceSnapshots.count
-                sourceSnapshots.append(makeDeltaSourceSnapshot(records: liveBatch, roots: roots))
+                sourceSnapshots.append(makeDeltaSourceSnapshot(records: liveBatch, roots: roots, overlay: overlay))
                 masks.append(PackedRowBitSet(bitCount: liveBatch.count))
                 for (rowID, record) in liveBatch.enumerated() {
                     owners[record.path] = DeltaRowOwner(segmentIndex: segmentIndex, rowID: rowID)
@@ -6000,14 +6057,16 @@ public final class FileIndex: @unchecked Sendable {
             }
         } else if !overlay.searchUpserts.isEmpty {
             let records = overlay.searchUpserts
-            sourceSnapshots = [makeDeltaSourceSnapshot(records: records, roots: roots)]
+            sourceSnapshots = [makeDeltaSourceSnapshot(records: records, roots: roots, overlay: overlay)]
             masks = [PackedRowBitSet(bitCount: records.count)]
             owners = Self.deltaOwners(for: records, segmentIndex: 0)
         }
 
         let physicalDeltaCount = sourceSnapshots.reduce(0) { $0 + $1.resultCount }
         let shadowedDeltaCount = masks.reduce(0) { $0 + $1.setBitCount }
+        // Hiding or revealing a directory can change rows in every earlier delta.
         let shouldConsolidate = forceConsolidation
+            || !keepsVisibility
             || sourceSnapshots.count > 8
             || (shadowedDeltaCount >= 4_096 && shadowedDeltaCount * 4 >= max(physicalDeltaCount, 1))
             || owners.count != overlay.searchUpserts.count
@@ -6018,7 +6077,7 @@ public final class FileIndex: @unchecked Sendable {
                 masks = []
                 owners = [:]
             } else {
-                sourceSnapshots = [makeDeltaSourceSnapshot(records: records, roots: roots)]
+                sourceSnapshots = [makeDeltaSourceSnapshot(records: records, roots: roots, overlay: overlay)]
                 masks = [PackedRowBitSet(bitCount: records.count)]
                 owners = Self.deltaOwners(for: records, segmentIndex: 0)
             }
@@ -6031,6 +6090,8 @@ public final class FileIndex: @unchecked Sendable {
             + deltaSegments.reduce(0) { $0 + $1.liveVisibleCount }
         return CompositeSearchState(
             logicalSnapshot: logicalSnapshot,
+            visibilityChanges: visibilityChanges,
+            visibilityAdjustedBase: visibilityAdjustedBase,
             base: baseSegment,
             deltaSegments: deltaSegments,
             deltaOwnersByPath: owners,
@@ -7007,6 +7068,29 @@ public final class FileIndex: @unchecked Sendable {
                         appendMatch(rowID: index, score: 0)
                     }
                 }
+            } else if snapshot.count > exactEmptyQuerySortLimit, boundedMaxResults > 0,
+                      !Self.usesOptimizedOrder(for: request.sort, optimizedSortColumns: snapshotData.optimizedSortColumns) {
+                // No order will ever be built for this column, so select the top rows
+                // here. After the first trim, most rows lose to the last kept match.
+                var worstKept: SearchMatch?
+                for index in 0..<snapshot.count {
+                    if index.isMultiple(of: 512), shouldCancel() {
+                        return nil
+                    }
+                    guard snapshot.store.isResultRow(at: index),
+                          request.includeHidden || snapshot.isVisible(at: index) else { continue }
+                    total += 1
+                    let candidate = SearchMatch(rowID: index, score: 0)
+                    if let worstKept, !Self.compare(
+                        candidate, worstKept, snapshot: snapshot, sort: request.sort, queryIsEmpty: true
+                    ) { continue }
+                    matches.append(candidate)
+                    if matches.count > trimThreshold {
+                        trimMatches()
+                        worstKept = matches.last
+                    }
+                }
+                emptyQueryScannedRowCount = snapshot.count
             } else if snapshot.count > exactEmptyQuerySortLimit, boundedMaxResults > 0 {
                 shouldSortMatches = false
                 let visibleResultCount = snapshot.visibleResultCount
@@ -7358,6 +7442,11 @@ public final class FileIndex: @unchecked Sendable {
         case .relevance, .name, .modified:
             return false
         }
+    }
+
+    /// Whether the index keeps an order for an empty query sorted this way.
+    private static func usesOptimizedOrder(for sort: SortSpec, optimizedSortColumns: Set<SortColumn>) -> Bool {
+        optimizedSortColumns.contains(sort.column == .relevance ? .modified : sort.column)
     }
 
     private struct BasicLiteralTerm {
@@ -15383,7 +15472,9 @@ public final class FileIndex: @unchecked Sendable {
                 .filter { Self.path(work.path, isWithinAnyRoot: [$0]) }
                 .max { $0.count < $1.count }
                 ?? work.path
-            let collapsed = PendingRefreshWork(
+            // A root that is already being scanned keeps its progress. The other
+            // paths merge into it as one follow-up scan.
+            let collapsed = work.path == root && work.directoryScanProgress != nil ? work : PendingRefreshWork(
                 path: root,
                 priority: work.priority,
                 recursivelyScansDirectory: true,
