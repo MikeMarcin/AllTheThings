@@ -343,7 +343,9 @@ public enum IndexWorkPriority: String, Sendable {
     }
 }
 
-/// Reports whether an index operation took effect and is saved. Called on any thread.
+/// Reports whether an index operation took effect and is saved. Also false when
+/// temporary file system errors hid part of the tree, so that the caller repeats
+/// it; after a few such attempts the result is accepted. Called on any thread.
 public typealias IndexOperationCompletion = @Sendable (_ succeeded: Bool) -> Void
 
 public enum ReconciliationRequestResult: Equatable, Sendable {
@@ -679,6 +681,7 @@ public final class FileIndex: @unchecked Sendable {
     private static let backgroundRefreshDrainBackoffDefaultDelay: TimeInterval = 60
     private static let backgroundRefreshRetryMaximumDelay: TimeInterval = 60 * 60
     private static let fullScanRetryLimit = 3
+    private static let incompleteScanRetryLimit = 3
     private static let backgroundDirectoryScanBudgetDefault: TimeInterval = 1.5
     private static let backgroundDirectoryScanVisitDefaultLimit = 2_048
     private static let backgroundDirectoryScanEntryDefaultLimit = 8_192
@@ -1728,6 +1731,8 @@ public final class FileIndex: @unchecked Sendable {
         let recordCount: Int
         let visited: Int
         let yieldedSlices: Int
+        /// Whether a temporary error kept part of the tree from being read.
+        let missedChanges: Bool
         let frontierMetrics: ScanFrontierMetrics
         let exclusionInstrumentation: FileExclusionQuery.Instrumentation
     }
@@ -1958,6 +1963,7 @@ public final class FileIndex: @unchecked Sendable {
         private let reconciliationAccumulator: ReconciliationScanAccumulator?
         private var visited = 0
         private var yieldedSlices = 0
+        private var missedChanges = false
         private var lastStatusPublishedCount = 0
         private var lastStatusPublishedAt = Date.distantPast
         private var snapshotSchedule = ScanSnapshotSchedule()
@@ -2149,8 +2155,11 @@ public final class FileIndex: @unchecked Sendable {
             condition.unlock()
         }
 
-        func recordUnreadablePath(_ path: String, isDirectory: Bool) {
+        func recordUnreadablePath(_ path: String, isDirectory: Bool, error: Int32) {
             condition.lock()
+            if !FileIndex.isPermanentFileSystemError(error) {
+                missedChanges = true
+            }
             reconciliationAccumulator?.preserveUnreadablePath(path, isDirectory: isDirectory)
             condition.unlock()
         }
@@ -2274,6 +2283,7 @@ public final class FileIndex: @unchecked Sendable {
                         ?? 0,
                     visited: visited,
                     yieldedSlices: yieldedSlices,
+                    missedChanges: missedChanges,
                     frontierMetrics: frontierMetrics,
                     exclusionInstrumentation: exclusionInstrumentation
                 ),
@@ -2908,16 +2918,12 @@ public final class FileIndex: @unchecked Sendable {
                 && expectedSourceResultCount == expectedResultCount
             let existingAdditionalOrders = currentAdditionalSortOrdersAscending()
             guard canReuseRowOrderedStructures else {
-                let existingAdditionalColumns = Set(existingAdditionalOrders.compactMap { entry in
-                    Self.usesAdditionalSortOrder(entry.key) && entry.value.count == expectedSourceResultCount
-                        ? entry.key
-                        : nil
-                })
                 return SearchSnapshot(
                     store: mappedStore,
                     buildsSearchStructures: true,
                     buildsPathGramIndex: false,
-                    optimizedSortColumns: optimizedSortColumns.intersection(existingAdditionalColumns),
+                    // An overlay has no orders of its own, even when its base did.
+                    optimizedSortColumns: optimizedSortColumns,
                     // Every search structure is rebuilt here, so the overlay's
                     // degraded-search preference no longer applies.
                     prefersDegradedSearch: false
@@ -4760,6 +4766,8 @@ public final class FileIndex: @unchecked Sendable {
     private var pendingReconciliationIncludesAllRoots = false
     private var pendingReconciliationPresentation: IndexActivityPresentation = .backgroundCatchUp
     private var pendingReconciliationCompletions: [IndexOperationCompletion] = []
+    private var incompleteScanGeneration: UInt64?
+    private var consecutiveIncompleteScans = 0
     /// Completions of the rebuild or reconciliation running under each generation.
     private var operationCompletionsByGeneration: [UInt64: [IndexOperationCompletion]] = [:]
     private var activeReconciliationPaths = Set<String>()
@@ -5850,19 +5858,28 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func finishOperationCompletions(generation operationGeneration: UInt64, didApply: Bool) {
-        let failedOrDurable = lock.withLock { () -> [IndexOperationCompletion] in
+        let (finished, succeeded) = lock.withLock { () -> ([IndexOperationCompletion], Bool) in
             guard let completions = operationCompletionsByGeneration.removeValue(forKey: operationGeneration) else {
-                return []
+                return ([], didApply)
             }
-            guard didApply, hasUnpersistedSnapshotChanges else { return completions }
+            var succeeded = didApply
+            if didApply {
+                // The caller repeats a scan that temporary errors cut short. A disk that
+                // keeps failing must not make it scan forever, so accept it in the end.
+                let isIncomplete = incompleteScanGeneration == operationGeneration
+                consecutiveIncompleteScans = isIncomplete ? consecutiveIncompleteScans + 1 : 0
+                succeeded = !isIncomplete
+                    || consecutiveIncompleteScans > Self.incompleteScanRetryLimit
+            }
+            guard succeeded, hasUnpersistedSnapshotChanges else { return (completions, succeeded) }
             // A large rebuild is searchable before its package is written.
             pendingDurabilityCompletions.append(contentsOf: completions.map { completion in
                 PendingRefreshCompletion(pathCount: 1) { completion(true) }
             })
-            return []
+            return ([], true)
         }
-        for completion in failedOrDurable {
-            completion(didApply)
+        for completion in finished {
+            completion(succeeded)
         }
     }
 
@@ -6287,11 +6304,39 @@ public final class FileIndex: @unchecked Sendable {
             return SearchResult(record: record, score: match?.score ?? 0, match: match, rootPath: rootPath)
         }
 
+        // Finder can hide a folder whose name does not start with a dot.
+        var hiddenDirectories: [String: Bool] = [:]
+        func isHiddenDirectory(_ path: String, rootPath: String) -> Bool {
+            if let cached = hiddenDirectories[path] { return cached }
+            guard RootAttributionMatcher.matches(path: path, rootPath: rootPath) else { return false }
+            var isHidden = false
+            if let row = currentSnapshot.store.rowID(forPath: path), currentSnapshot.store.isResultRow(at: row),
+               !pendingPathSet.contains(path) {
+                isHidden = !currentSnapshot.isVisible(at: row)
+            } else {
+                if case let .record(directory) = retryingFileSystemRecordLookup(
+                    for: URL(fileURLWithPath: path, isDirectory: true),
+                    volumeNameCache: volumeNameCache
+                ) {
+                    isHidden = directory.record.isHidden
+                }
+                if !isHidden, let parent = Self.parentPath(of: path) {
+                    isHidden = isHiddenDirectory(parent, rootPath: rootPath)
+                }
+            }
+            hiddenDirectories[path] = isHidden
+            return isHidden
+        }
+
         func verifiedResult(_ candidate: FileSystemRecordCandidate, rootPath: String?) -> SearchResult? {
             guard exclusionDecision(
                 for: candidate.url, exclusions: exclusions, rootPaths: rootPaths,
                 query: exclusionQuery, isDirectory: candidate.isDirectory
             ).shouldIndex else { return nil }
+            if !request.includeHidden, let rootPath, candidate.path != rootPath,
+               isHiddenDirectory(candidate.record.directoryPath, rootPath: rootPath) {
+                return nil
+            }
             return matchingResult(candidate.record, rootPath: rootPath)
         }
 
@@ -6399,7 +6444,8 @@ public final class FileIndex: @unchecked Sendable {
             let url = URL(fileURLWithPath: candidate.record.path)
             guard case let .record(materialized) = retryingFileSystemRecordLookup(
                 for: url,
-                volumeNameCache: volumeNameCache
+                volumeNameCache: volumeNameCache,
+                verifyingCaseBelowRoots: rootPaths
             ) else {
                 continue
             }
@@ -7150,9 +7196,10 @@ public final class FileIndex: @unchecked Sendable {
                     }
                 }
             } else if snapshot.count > exactEmptyQuerySortLimit, boundedMaxResults > 0,
-                      !Self.usesOptimizedOrder(for: request.sort, optimizedSortColumns: snapshotData.optimizedSortColumns) {
-                // No order will ever be built for this column, so select the top rows
-                // here. After the first trim, most rows lose to the last kept match.
+                      Self.usesAdditionalSortOrder(request.sort.column)
+                        || !Self.usesOptimizedOrder(for: request.sort, optimizedSortColumns: snapshotData.optimizedSortColumns) {
+                // This column has no order, or not yet, so select the top rows here.
+                // After the first trim, most rows lose to the last kept match.
                 var worstKept: SearchMatch?
                 for index in 0..<snapshot.count {
                     if index.isMultiple(of: 512), shouldCancel() {
@@ -12716,6 +12763,7 @@ public final class FileIndex: @unchecked Sendable {
         snapshotPackageLock.withLock {
             try? fileManager.removeItem(at: snapshotURL)
             try? structuralDeltaStore.clear()
+            structuralDeltaStore.finishFullScan()
         }
         removeScanCheckpoint()
         cleanupObsoleteIndexFiles()
@@ -12913,7 +12961,10 @@ public final class FileIndex: @unchecked Sendable {
             )
 
             if loadedStructuralSnapshot.requiresFullReconciliation {
-                reconcileIndexedRootsInBackground(activityPresentation: .foreground)
+                reconcileIndexedRootsInBackground(activityPresentation: .foreground) { [weak self] succeeded in
+                    guard succeeded else { return }
+                    self?.structuralDeltaStore.finishFullScan()
+                }
                 indexQueue.async { [weak self] in
                     guard let self else { return }
                     let hasExternalHandler = self.lock.withLock { self.backgroundReconciliationHandler != nil }
@@ -13573,7 +13624,12 @@ public final class FileIndex: @unchecked Sendable {
             var rootInstrumentation = FileExclusionQuery.Instrumentation()
             for root in rootURLs {
                 let rootCandidate: FileSystemRecordCandidate
-                switch retryingFileSystemRecordLookup(for: root, volumeNameCache: rootVolumeNameCache) {
+                // A replayed event can name a folder as it was before a case-only rename.
+                switch retryingFileSystemRecordLookup(
+                    for: root,
+                    volumeNameCache: rootVolumeNameCache,
+                    verifyingCaseBelowRoots: ruleRootPaths
+                ) {
                 case .record(let candidate):
                     rootCandidate = candidate
                     readableRootCount += 1
@@ -13582,7 +13638,7 @@ public final class FileIndex: @unchecked Sendable {
                     continue
                 case .inaccessible(let error), .retry(let error):
                     unreadableRootCount += 1
-                    state.recordUnreadablePath(root.path, isDirectory: true)
+                    state.recordUnreadablePath(root.path, isDirectory: true, error: error)
                     logFullScanTraversalFailure(path: root.path, error: error)
                     logSkippedRoot(root, reason: "unreadable")
                     continue
@@ -13719,7 +13775,11 @@ public final class FileIndex: @unchecked Sendable {
                                 case .missing:
                                     return
                                 case .inaccessible(let error), .retry(let error):
-                                    state.recordUnreadablePath(child.path, isDirectory: child.hasDirectoryPath)
+                                    state.recordUnreadablePath(
+                                        child.path,
+                                        isDirectory: child.hasDirectoryPath,
+                                        error: error
+                                    )
                                     self.logFullScanTraversalFailure(path: child.path, error: error)
                                     return
                                 }
@@ -13767,7 +13827,7 @@ public final class FileIndex: @unchecked Sendable {
                             state.markStopped()
                             break scanLoop
                         case .retry(let error):
-                            state.recordUnreadablePath(directory.path, isDirectory: true)
+                            state.recordUnreadablePath(directory.path, isDirectory: true, error: error)
                             self.logFullScanTraversalFailure(path: directory.path, error: error)
                             break
                         }
@@ -13798,7 +13858,11 @@ public final class FileIndex: @unchecked Sendable {
         let (result, wasStopped) = state.result(
             exclusionInstrumentation: exclusionInstrumentationAccumulator.snapshot()
         )
-        return wasStopped ? nil : result
+        guard !wasStopped else { return nil }
+        if result.missedChanges {
+            lock.withLock { incompleteScanGeneration = currentGeneration }
+        }
+        return result
     }
 
     private func shouldPublishSearchableSnapshotsDuringScan() -> Bool {
@@ -18942,7 +19006,7 @@ public final class FileIndex: @unchecked Sendable {
                     delta: nil,
                     optimizedFallback: nil,
                     compositeSearchState: nil,
-                    requiresFullReconciliation: false
+                    requiresFullReconciliation: structuralDeltaStore.needsFullScan
                 )
             case let .loaded(delta):
                 guard !delta.isEmpty else {
@@ -18951,7 +19015,7 @@ public final class FileIndex: @unchecked Sendable {
                         delta: delta,
                         optimizedFallback: nil,
                         compositeSearchState: nil,
-                        requiresFullReconciliation: false
+                        requiresFullReconciliation: structuralDeltaStore.needsFullScan
                     )
                 }
 
@@ -18974,20 +19038,20 @@ public final class FileIndex: @unchecked Sendable {
                         "reason": .publicString(String(describing: rejection))
                     ]
                 )
-                try? structuralDeltaStore.clear()
-                let requiresFullReconciliation: Bool
                 switch rejection {
                 case .corrupt, .unsupportedFormat:
-                    requiresFullReconciliation = true
+                    try structuralDeltaStore.markNeedsFullScan()
                 case .baseIdentityMismatch:
-                    requiresFullReconciliation = false
+                    break
                 }
+                try? structuralDeltaStore.clear()
+                try? fileManager.removeItem(at: residualDeltaURL)
                 return LoadedStructuralSnapshot(
                     snapshot: baseSnapshot,
                     delta: nil,
                     optimizedFallback: nil,
                     compositeSearchState: nil,
-                    requiresFullReconciliation: requiresFullReconciliation
+                    requiresFullReconciliation: structuralDeltaStore.needsFullScan
                 )
             }
         } catch {
@@ -19009,15 +19073,16 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
+    private var residualDeltaURL: URL {
+        snapshotURL.appendingPathComponent(SnapshotLayout.FileName.residualDelta, isDirectory: false)
+    }
+
     /// Loads the delta, or the one its package was installed with when a crash
     /// interrupted the handover between the two.
     private func loadStructuralDeltaRecoveringResidual(
         baseIdentity: StructuralDeltaBaseIdentity
     ) throws -> StructuralDeltaLoadResult {
-        let residualURL = snapshotURL.appendingPathComponent(
-            SnapshotLayout.FileName.residualDelta,
-            isDirectory: false
-        )
+        let residualURL = residualDeltaURL
         let result = try structuralDeltaStore.load(expectedBaseIdentity: baseIdentity)
         guard fileManager.fileExists(atPath: residualURL.path) else { return result }
         switch result {
@@ -19080,7 +19145,7 @@ public final class FileIndex: @unchecked Sendable {
                 changedTombstonedPaths: tombstones,
                 forceConsolidation: true
             ),
-            requiresFullReconciliation: false
+            requiresFullReconciliation: structuralDeltaStore.needsFullScan
         )
     }
 
@@ -20809,6 +20874,7 @@ public final class FileIndex: @unchecked Sendable {
                 try fileManager.removeItem(at: snapshotURL)
             }
             try structuralDeltaStore.clear()
+            structuralDeltaStore.finishFullScan()
             lock.withLock {
                 structuralDelta = nil
                 clearStructuralDeltaCompactionWithoutLock()

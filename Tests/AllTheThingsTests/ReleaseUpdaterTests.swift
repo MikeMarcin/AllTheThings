@@ -256,8 +256,13 @@ struct ReleaseUpdaterTests {
         )
     }
 
-    @Test("install helper restores the previous app when the update does not open", arguments: [false, true])
-    func installHelperRestoresPreviousAppWhenUpdateDoesNotOpen(updateOpens: Bool) throws {
+    enum UpdateLaunch: CaseIterable {
+        case refused, crashes, startsSlowly, succeeds
+    }
+
+    @Test("install helper restores the previous app unless the update launches", arguments: UpdateLaunch.allCases)
+    func installHelperRestoresPreviousAppUnlessUpdateLaunches(launch: UpdateLaunch) throws {
+        let updateStays = launch == .succeeds || launch == .startsSlowly
         let fileManager = FileManager.default
         let directory = fileManager.temporaryDirectory
             .appendingPathComponent("AllTheThings-Update-Rollback-\(UUID().uuidString)", isDirectory: true)
@@ -272,12 +277,22 @@ struct ReleaseUpdaterTests {
         defer { try? fileManager.removeItem(at: directory) }
         try "old".write(to: installedApp.appendingPathComponent("version"), atomically: true, encoding: .utf8)
         try "new".write(to: newApp.appendingPathComponent("version"), atomically: true, encoding: .utf8)
-        // Records each app it is asked to open, and refuses to open the new one.
+        let executable = newApp.appendingPathComponent("Contents/MacOS/New")
+        try fileManager.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileManager.createSymbolicLink(at: executable, withDestinationURL: URL(fileURLWithPath: "/bin/sleep"))
+        let launchCommand = switch launch {
+        case .refused: "exit 1"
+        case .crashes: "\"$1/Contents/MacOS/New\" 1 &"
+        case .startsSlowly: "\"$1/Contents/MacOS/New\" 5 &"
+        case .succeeds: "/bin/rm '\(receipt.path)'"
+        }
+        // Records each app it is asked to open. A launched app removes the receipt.
         try """
         #!/bin/zsh
         version=$(<"$1/version")
         print -r -- "${version}" >> '\(opened.path)'
-        [[ "${version}" == old || \(updateOpens ? 1 : 0) == 1 ]]
+        [[ "${version}" == old ]] && exit 0
+        \(launchCommand)
         """.write(to: opener, atomically: true, encoding: .utf8)
         try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: opener.path)
 
@@ -292,7 +307,8 @@ struct ReleaseUpdaterTests {
             workDirectory: workDirectory,
             receiptURL: receipt,
             exitedProcessIdentifier: exitedProcess.processIdentifier,
-            openCommandURL: opener
+            openCommandURL: opener,
+            launchTimeout: 3
         )
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -304,10 +320,10 @@ struct ReleaseUpdaterTests {
         let openedVersions = try String(contentsOf: opened, encoding: .utf8).split(separator: "\n")
         let leftovers = try fileManager.contentsOfDirectory(atPath: directory.path)
             .filter { $0.contains("previous-update") }
-        #expect(version == (updateOpens ? "new" : "old"))
-        #expect(openedVersions == (updateOpens ? ["new"] : ["new", "old"]))
-        #expect(process.terminationStatus == (updateOpens ? 0 : 1))
-        #expect(fileManager.fileExists(atPath: receipt.path) == updateOpens)
+        #expect(version == (updateStays ? "new" : "old"))
+        #expect(openedVersions == (updateStays ? ["new"] : ["new", "old"]))
+        #expect(process.terminationStatus == (updateStays ? 0 : 1))
+        #expect(fileManager.fileExists(atPath: receipt.path) == (launch == .startsSlowly))
         #expect(leftovers.isEmpty)
     }
 

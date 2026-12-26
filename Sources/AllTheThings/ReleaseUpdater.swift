@@ -470,6 +470,11 @@ final class ReleaseUpdater {
             event: "updates.installCompleted",
             fields: fields
         )
+    }
+
+    /// Tells a waiting install helper that this version started, so that it can
+    /// remove the previous one.
+    func confirmLaunch() {
         try? FileManager.default.removeItem(at: Self.installReceiptURL())
     }
 
@@ -1187,7 +1192,8 @@ final class ReleaseUpdater {
         workDirectory: URL,
         receiptURL: URL,
         processIdentifier: Int32 = ProcessInfo.processInfo.processIdentifier,
-        openCommandURL: URL = URL(fileURLWithPath: "/usr/bin/open")
+        openCommandURL: URL = URL(fileURLWithPath: "/usr/bin/open"),
+        launchTimeout: Int = 60
     ) throws -> URL {
         let helperURL = workDirectory.appendingPathComponent("install-update.zsh", isDirectory: false)
         let script = """
@@ -1279,6 +1285,30 @@ final class ReleaseUpdater {
             } > "${receipt_tmp}" 2>/dev/null && /bin/mv "${receipt_tmp}" "${receipt_path}" 2>/dev/null || true
             if ! "${open_command}" "${app_path}"; then
                 echo "The updated app did not open; restoring the previous version"
+                /bin/rm -f "${receipt_path}"
+                restore_previous_app
+                exit 1
+            fi
+
+            # The updated app removes the receipt once it has launched. Until then,
+            # it can still crash even though the system agreed to open it.
+            app_is_running() {
+                local processes="$(/bin/ps -axww -o comm=)"
+                [[ "${processes}" == *"${app_path}/Contents/MacOS/"*
+                    || "${processes}" == *"${app_path:A}/Contents/MacOS/"* ]]
+            }
+            was_running=0
+            launch_deadline=$(( $(/bin/date +%s) + \(launchTimeout) ))
+            while [[ -e "${receipt_path}" ]] && (( $(/bin/date +%s) < launch_deadline )); do
+                if app_is_running; then
+                    was_running=1
+                elif (( was_running )); then
+                    break
+                fi
+                /bin/sleep 0.5
+            done
+            if [[ -e "${receipt_path}" ]] && ! app_is_running; then
+                echo "The updated app quit before it finished launching; restoring the previous version"
                 /bin/rm -f "${receipt_path}"
                 restore_previous_app
                 exit 1
@@ -1884,7 +1914,8 @@ final class ReleaseUpdater {
         workDirectory: URL,
         receiptURL: URL,
         exitedProcessIdentifier: Int32,
-        openCommandURL: URL
+        openCommandURL: URL,
+        launchTimeout: Int
     ) throws -> URL {
         try writeInstallHelper(
             preparedAppURL: preparedAppURL,
@@ -1892,7 +1923,8 @@ final class ReleaseUpdater {
             workDirectory: workDirectory,
             receiptURL: receiptURL,
             processIdentifier: exitedProcessIdentifier,
-            openCommandURL: openCommandURL
+            openCommandURL: openCommandURL,
+            launchTimeout: launchTimeout
         )
     }
 

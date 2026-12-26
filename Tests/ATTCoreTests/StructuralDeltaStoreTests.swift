@@ -120,21 +120,42 @@ struct StructuralDeltaStoreTests {
         #expect(loaded.upsert(for: "/indexed/Second.txt") != nil)
     }
 
-    @Test("a truncated append journal is rejected")
-    func truncatedJournalIsRejected() throws {
+    @Test("an interrupted append keeps the changes saved before it")
+    func truncatedJournalKeepsEarlierFrames() throws {
         let fixture = try makeFixture()
         defer { fixture.remove() }
 
         let base = makeBaseIdentity()
-        _ = try fixture.store.append(
-            baseIdentity: base,
-            changes: [.upsert(makeRecord(path: "/indexed/Journal.txt"))]
-        )
+        func append(_ name: String, to store: StructuralDeltaStore) throws {
+            _ = try store.append(baseIdentity: base, changes: [.upsert(makeRecord(path: "/indexed/\(name)"))])
+        }
+        func loadedPaths(_ store: StructuralDeltaStore) throws -> [String]? {
+            guard case let .loaded(delta) = try store.load(expectedBaseIdentity: base) else { return nil }
+            return delta.upserts.map(\.path).sorted()
+        }
         let journalURL = URL(fileURLWithPath: fixture.store.url.path + ".journal")
+        try append("A", to: fixture.store)
+        try append("B", to: fixture.store)
+        let complete = try Data(contentsOf: journalURL)
+        try append("C", to: fixture.store)
         let journal = try Data(contentsOf: journalURL)
-        try Data(journal.dropLast()).write(to: journalURL)
 
-        #expect(try fixture.store.load(expectedBaseIdentity: base) == .rejected(.corrupt))
+        for count in [complete.count + 3, complete.count + 20, journal.count - 1] {
+            try Data(journal.prefix(count)).write(to: journalURL)
+            let reopened = StructuralDeltaStore(url: fixture.store.url)
+            #expect(!reopened.needsFullScan)
+            #expect(try loadedPaths(reopened) == ["/indexed/A", "/indexed/B"])
+            #expect(reopened.needsFullScan)
+            #expect(try Data(contentsOf: journalURL) == complete)
+
+            // New changes follow the last readable one.
+            try append("D", to: reopened)
+            let next = StructuralDeltaStore(url: fixture.store.url)
+            #expect(try loadedPaths(next) == ["/indexed/A", "/indexed/B", "/indexed/D"])
+            #expect(next.needsFullScan)
+            next.finishFullScan()
+            #expect(!next.needsFullScan)
+        }
     }
 
     @Test("missing files and repeated clears are harmless")

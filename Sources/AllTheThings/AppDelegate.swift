@@ -121,6 +121,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
         ReleaseUpdater.shared.startAutomaticChecks { [weak self] in
             self?.windowController?.window
         }
+        // By then the first pass of the event loop has succeeded too.
+        DispatchQueue.main.async {
+            ReleaseUpdater.shared.confirmLaunch()
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {

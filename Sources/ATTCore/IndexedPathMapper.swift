@@ -31,7 +31,10 @@ public struct IndexedPathMapper: Sendable {
                 continue
             }
             defer { free(resolved) }
-            let realPath = String(cString: resolved)
+            let realPath = String(
+                decoding: UnsafeRawBufferPointer(start: resolved, count: strnlen(resolved, Int(PATH_MAX))),
+                as: UTF8.self
+            )
             guard !realPath.utf8.elementsEqual(rootPath.utf8) else { continue }
             var status = stat()
             let isLink = lstat(rootPath, &status) == 0 && status.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK)

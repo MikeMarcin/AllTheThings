@@ -1401,6 +1401,120 @@ struct FileIndexTests {
         }
     }
 
+    @Test("compaction keeps the order of an enabled sort column")
+    func compactionKeepsEnabledSortOrders() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        for (name, size) in [("a", 5), ("z", 5_000), ("m", 1)] {
+            try Data(count: size).write(to: root.appendingPathComponent("\(name).txt"))
+        }
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        let support = supportDirectory(applicationName: applicationName)
+        defer { try? fileManager.removeItem(at: support) }
+        let index = compactingIndex(applicationName: applicationName)
+        index.updateOptimizedSortColumns([.name, .size])
+        index.setExactEmptyQuerySortLimitForTesting(1)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+        let gate = CompactionGate()
+        gate.install(on: index)
+        let added = root.appendingPathComponent("b.txt")
+        try Data(count: 30).write(to: added)
+        index.update(paths: [added.path])
+        #expect(gate.waitUntilBuilt())
+        gate.open(on: index)
+        try await waitUntil(timeout: .seconds(30)) { index.currentDiagnostics().recordStoreKind == .mapped }
+
+        func largest(_ index: FileIndex) -> [String] {
+            index.search(SearchRequest(query: "", sort: SortSpec(column: .size, ascending: false)), maxResults: 3)
+                .results.map(\.record.name)
+        }
+        #expect(largest(index) == ["z.txt", "b.txt", "a.txt"])
+        let orderURL = SnapshotLayout.packageURL(in: support).appendingPathComponent("sizeOrder.bin")
+        #expect(try Data(contentsOf: orderURL).count > 0)
+    }
+
+    @Test("changes lost to a damaged journal stay due for a full scan until one is saved")
+    func damagedJournalKeepsFullScanDue() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        try "x".write(to: root.appendingPathComponent("Base.txt"), atomically: true, encoding: .utf8)
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        let support = supportDirectory(applicationName: applicationName)
+        defer { try? fileManager.removeItem(at: support) }
+        do {
+            let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+            index.replaceRootsAndRebuild([root], mode: .fresh)
+            try await waitUntil(timeout: .seconds(30)) {
+                !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+            }
+        }
+        let missed = root.appendingPathComponent("Missed.txt")
+        try "x".write(to: missed, atomically: true, encoding: .utf8)
+        let store = StructuralDeltaStore(supportDirectory: support)
+        try Data("damaged".utf8).write(to: store.url)
+
+        // The scan that would find the file is cut off, as if the app had quit.
+        let interrupted = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        interrupted.withIndexQueueHeldForTesting {
+            _ = interrupted.loadSnapshotInBackground()
+        }
+        interrupted.failNextFileSystemLookupsForTesting(path: root.path, count: 1_000)
+        try await waitUntil(timeout: .seconds(30)) {
+            store.needsFullScan && !interrupted.currentStats().isIndexing && !interrupted.currentStats().isLoadingSnapshot
+        }
+
+        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        try await waitUntil(timeout: .seconds(30)) { !store.needsFullScan }
+        #expect(resultPaths(reloaded, "Missed") == [missed.path])
+    }
+
+    @Test("a scan that temporary errors cut short is reported as incomplete, but not forever")
+    func temporaryReadErrorsMakeAScanIncomplete() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        let folder = root.appendingPathComponent("folder", isDirectory: true)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        try "x".write(to: folder.appendingPathComponent("Known.txt"), atomically: true, encoding: .utf8)
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+        let missed = folder.appendingPathComponent("Missed.txt")
+        try "x".write(to: missed, atomically: true, encoding: .utf8)
+        func reconcile(failing: Bool, error: Int32 = EIO) async throws -> Bool? {
+            index.failNextFileSystemLookupsForTesting(path: folder.path, error: error, count: failing ? 3 : 0)
+            let outcomes = OperationOutcomes()
+            #expect(index.reconcileIndexedRootsInBackground { outcomes.record("done", $0) } == .started)
+            try await waitUntil(timeout: .seconds(30)) { outcomes.values.count == 1 }
+            return outcomes.values["done"]
+        }
+
+        for _ in 0..<3 {
+            #expect(try await reconcile(failing: true) == false)
+            #expect(!resultPaths(index, "Known").isEmpty)
+            #expect(resultPaths(index, "Missed").isEmpty)
+        }
+        #expect(try await reconcile(failing: true) == true)
+        #expect(try await reconcile(failing: false) == true)
+        #expect(resultPaths(index, "Missed") == [missed.path])
+        // Permission errors do not go away by scanning again.
+        #expect(try await reconcile(failing: true, error: EACCES) == true)
+    }
+
     @Test("a rebuild during a concurrent compaction wins over it")
     func rebuildSupersedesConcurrentCompaction() async throws {
         let fileManager = FileManager.default
@@ -1481,6 +1595,15 @@ struct FileIndexTests {
         index.update(exactPaths: [oldChild], recursivePaths: [])
         try await waitUntil(timeout: .seconds(30)) { index.currentDiagnostics().pendingRefreshPathCount == 0 }
         #expect(resultPaths(index, "child") == [newChild])
+
+        // A replay after a restart scans both names of a renamed folder.
+        #expect(rename((newChild as NSString).deletingLastPathComponent, (oldChild as NSString).deletingLastPathComponent) == 0)
+        let outcomes = OperationOutcomes()
+        index.reconcileIndexedRootsInBackground(rootURLs: [newChild, oldChild].map {
+            URL(fileURLWithPath: $0).deletingLastPathComponent()
+        }) { outcomes.record("done", $0) }
+        try await waitUntil(timeout: .seconds(30)) { outcomes.values == ["done": true] }
+        #expect(resultPaths(index, "child") == [oldChild])
     }
 
     @Test("event paths reach a root stored under a symbolic link", arguments: ["/private/tmp", "link"])
@@ -2281,6 +2404,35 @@ struct FileIndexTests {
         }
         try await waitUntil { completion.isMarked }
         #expect(searchPaths(in: index, query: "ext:resume") == [created.path])
+    }
+
+    @Test("a pending refresh does not reveal a file in a folder that Finder hides")
+    func pendingRefreshRespectsHiddenFolders() async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        let hidden = root.appendingPathComponent("library", isDirectory: true)
+        let newFolder = hidden.appendingPathComponent("new", isDirectory: true)
+        try manager.createDirectory(at: newFolder, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: root) }
+        #expect(chflags(hidden.path, UInt32(UF_HIDDEN)) == 0)
+        let index = FileIndex(applicationName: "AllTheThingsTests-\(UUID().uuidString)", loadsSnapshotImmediately: false)
+        defer { try? manager.removeItem(at: index.dataDirectoryURL) }
+        index.replaceRecordsForTesting([try #require(FileRecord(url: hidden))], roots: [root])
+        let files = [hidden, newFolder, root].map { $0.appendingPathComponent("pending.txt") }
+        for file in files { try "x".write(to: file, atomically: true, encoding: .utf8) }
+        let completion = CompletionFlag()
+        func found(includeHidden: Bool) -> Set<String> {
+            Set(index.search(SearchRequest(
+                query: "pending", sort: SortSpec(column: .name, ascending: true), includeHidden: includeHidden
+            )).results.map(\.record.path))
+        }
+        index.withIndexQueueHeldForTesting {
+            index.update(exactPaths: files.map(\.path), recursivePaths: []) { completion.mark() }
+            #expect(found(includeHidden: false) == [files[2].path])
+            #expect(found(includeHidden: true) == Set(files.map(\.path)))
+        }
+        try await waitUntil { completion.isMarked }
+        #expect(found(includeHidden: false) == [files[2].path])
     }
 
     @Test("unlimited result requests stay bounded by the available rows")

@@ -1589,6 +1589,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     private var pendingExplanationKeys = Set<ExplanationCacheKey>()
     private var scheduledSearchSignature: SearchSignature?
     private var displayedSearchSignature: SearchSignature?
+    /// False while the rows are a preview whose order can still change.
+    private var displayedResultsAreFinal = false
     /// The search whose first result opens as soon as its final response arrives.
     private var pendingOpenSignature: SearchSignature?
     private var displayedSearchSnapshotRevision: UInt64?
@@ -4349,6 +4351,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             return
         }
 
+        var completesSearch = isFinal
         if isFinal {
             activeSearchFullFinished = true
             token.cancel()
@@ -4364,11 +4367,12 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
                 pendingPreviewSearchToken = nil
             }
             if initialQueryElapsed == nil { initialQueryElapsed = elapsed }
-            let completesSearch = SearchRunReconciliation.previewApplicationCompletesSearch(
+            completesSearch = SearchRunReconciliation.previewApplicationCompletesSearch(
                 fullSearchAlreadyFinished: activeSearchFullFinished
             )
             if completesSearch {
                 let needsRetry = activeSearchNeedsRetryAfterPreview
+                completesSearch = !needsRetry
                 activeSearchNeedsRetryAfterPreview = false
                 activeSearchToken = nil
                 isRefiningSearchResults = false
@@ -4391,6 +4395,9 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         totalMatches = response.totalMatches
         displayedSearchCompleteness = response.completeness
         queryElapsed = elapsed
+        // A repeated search adds its preview to rows that were already final.
+        displayedResultsAreFinal = completesSearch
+            || (displayedResultsAreFinal && displayedSearchSignature == signature)
         displayedSearchSignature = signature
         displayedSearchSnapshotRevision = response.snapshotRevision
         scheduleVisibleExplanations()
@@ -4414,7 +4421,6 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
                     "query": .query(signature.query)
                 ]
             )
-            openPendingResult(for: signature)
         } else {
             DiagnosticLogger.shared.log(
                 category: "search",
@@ -4429,6 +4435,9 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
                     "query": .query(signature.query)
                 ]
             )
+        }
+        if completesSearch {
+            openPendingResult(for: signature)
         }
     }
 
@@ -4473,6 +4482,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             hasFinalSearchTiming = false
             activeSearchStartedAt = nil
             displayedSearchSignature = signature
+            displayedResultsAreFinal = true
             displayedSearchSnapshotRevision = indexStats.snapshotRevision
             tableView.reloadData()
             updateStatus()
@@ -5238,6 +5248,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         stopSearchStatusTimer()
         scheduledSearchSignature = nil
         displayedSearchSignature = nil
+        displayedResultsAreFinal = false
         displayedSearchSnapshotRevision = nil
         results.removeAll(keepingCapacity: true)
         totalMatches = 0
@@ -5413,7 +5424,11 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         activeIndexBuild = nil
         guard succeeded else {
             // Without a cursor, the next catch-up reconciles everything.
-            runPendingFSEventCatchUpIfNeeded(stats: indexStats)
+            if index.currentStats().phase == .ready {
+                retryFSEventCatchUpLater()
+            } else {
+                runPendingFSEventCatchUpIfNeeded(stats: indexStats)
+            }
             return
         }
         if let baselineEventID = build.baselineEventID {
@@ -6448,8 +6463,9 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
     private func openSelectedOrFirstResult() {
         let signature = currentSearchSignature()
-        guard displayedSearchSignature == signature else {
-            // The rows still belong to an earlier search.
+        // A selected row was chosen by the user, so it need not wait for the final order.
+        guard displayedSearchSignature == signature,
+              displayedResultsAreFinal || tableView.selectedRow >= 0 else {
             pendingOpenSignature = signature
             return
         }
@@ -6978,11 +6994,14 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
     @objc private func restoreDoubleClickedSearchHistoryEntry(_ sender: Any?) {
         guard searchHistoryTableView.clickedRow >= 0 else { return }
-        restoreSelectedSearchHistoryEntry(sender)
+        restoreSearchHistoryEntry(atRow: searchHistoryTableView.clickedRow)
     }
 
     @objc private func restoreSelectedSearchHistoryEntry(_ sender: Any?) {
-        let row = searchHistoryTableView.selectedRow
+        restoreSearchHistoryEntry(atRow: searchHistoryTableView.selectedRow)
+    }
+
+    private func restoreSearchHistoryEntry(atRow row: Int) {
         guard row >= 0, row < searchHistoryMatches.count else {
             NSSound.beep()
             return
@@ -7182,12 +7201,16 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
     /// Table views also send their double action for clicks on the column headers.
     @objc private func openDoubleClickedRow(_ sender: Any?) {
-        guard tableView.clickedRow >= 0 else { return }
-        openSelected(sender)
+        let row = tableView.clickedRow
+        guard row >= 0, row < results.count else { return }
+        open([results[row].record])
     }
 
     @objc private func openSelected(_ sender: Any?) {
-        let records = fileActionRecords()
+        open(fileActionRecords())
+    }
+
+    private func open(_ records: [FileRecord]) {
         guard !records.isEmpty else { return }
         index.recordFileAction(.open)
         var failedRecords: [FileRecord] = []

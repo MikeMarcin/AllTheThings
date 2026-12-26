@@ -368,6 +368,8 @@ struct FuzzyMatcherTests {
             #expect(names(matching: quote + "ไม" + quote, among: all) == ["ไม้.txt"])
             #expect(names(matching: quote + "❤" + quote, among: all) == ["❤️ list.txt"])
         }
-        #expect(names(matching: "-हिन्द", among: all) == ["ไม้.txt", "❤️ list.txt", "plain.txt"])
+        for query in ["-हिन्द", "-name:हिन्द"] {
+            #expect(names(matching: query, among: all) == ["ไม้.txt", "❤️ list.txt", "plain.txt"])
+        }
     }
 }

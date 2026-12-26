@@ -262,6 +262,7 @@ extension StructuralDeltaStoreError: LocalizedError {
 final class StructuralDeltaStore: @unchecked Sendable {
     static let fileName = "filename-index-structural-delta-v1.bin"
     private static let journalSuffix = ".journal"
+    private static let fullScanMarkerSuffix = ".needs-full-scan"
     private static let maximumJournalByteCount = 16 * 1024 * 1024
 
     let url: URL
@@ -276,6 +277,26 @@ final class StructuralDeltaStore: @unchecked Sendable {
 
     private var journalURL: URL {
         URL(fileURLWithPath: url.path + Self.journalSuffix, isDirectory: false)
+    }
+
+    private var fullScanMarkerURL: URL {
+        URL(fileURLWithPath: url.path + Self.fullScanMarkerSuffix, isDirectory: false)
+    }
+
+    /// Whether saved changes were dropped and no full scan has replaced them yet.
+    /// Lasts across launches, because the scan itself can be interrupted.
+    var needsFullScan: Bool {
+        fileManager.fileExists(atPath: fullScanMarkerURL.path)
+    }
+
+    /// Call before removing changes that cannot be read.
+    func markNeedsFullScan() throws {
+        try Data().write(to: fullScanMarkerURL)
+        Self.synchronizeDirectory(fullScanMarkerURL.deletingLastPathComponent())
+    }
+
+    func finishFullScan() {
+        try? fileManager.removeItem(at: fullScanMarkerURL)
     }
 
     init(url: URL, fileManager: FileManager = .default) {
@@ -419,13 +440,9 @@ final class StructuralDeltaStore: @unchecked Sendable {
             guard baseDelta.baseIdentity.matches(expectedBaseIdentity) else {
                 return .rejected(.baseIdentityMismatch(found: baseDelta.baseIdentity))
             }
-            switch try applyingJournalUnlocked(to: baseDelta) {
-            case let .success(delta):
-                cachedDelta = delta
-                return .loaded(delta)
-            case let .failure(rejection):
-                return .rejected(rejection)
-            }
+            let delta = try applyingJournalUnlocked(to: baseDelta)
+            cachedDelta = delta
+            return .loaded(delta)
         case let .failure(rejection):
             return .rejected(rejection)
         }
@@ -508,57 +525,59 @@ final class StructuralDeltaStore: @unchecked Sendable {
         }
     }
 
-    private func applyingJournalUnlocked(
-        to baseDelta: StructuralDelta
-    ) throws -> Result<StructuralDelta, StructuralDeltaLoadRejection> {
+    /// Applies the journal up to the first frame that cannot be read. An
+    /// interrupted append leaves such a frame at the end; everything before it was
+    /// already reported as saved.
+    private func applyingJournalUnlocked(to baseDelta: StructuralDelta) throws -> StructuralDelta {
         guard fileManager.fileExists(atPath: journalURL.path) else {
-            return .success(baseDelta)
+            return baseDelta
         }
         let data: Data
         do {
             data = try Data(contentsOf: journalURL, options: [.mappedIfSafe])
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            return .success(baseDelta)
+            return baseDelta
         }
         var offset = 0
         var delta = baseDelta
         while offset < data.count {
-            guard offset + 8 <= data.count else { return .failure(.corrupt) }
-            var rawLength: UInt64 = 0
-            for byteIndex in 0..<8 {
-                rawLength |= UInt64(data[offset + byteIndex]) << UInt64(byteIndex * 8)
-            }
-            offset += 8
-            guard let length = Int(exactly: rawLength),
-                  length >= 0,
-                  length <= data.count - offset else {
-                return .failure(.corrupt)
-            }
-            let payload = Data(data[offset..<(offset + length)])
-            offset += length
-            let frame: StructuralDelta
-            switch StructuralDeltaBinaryCodec.decode(payload) {
-            case let .success(decoded):
-                frame = decoded
-            case let .failure(rejection):
-                return .failure(rejection)
-            }
-            guard frame.baseIdentity.matches(delta.baseIdentity) else {
-                return .failure(.baseIdentityMismatch(found: frame.baseIdentity))
-            }
+            guard let (frame, end) = Self.journalFrame(in: data, at: offset),
+                  frame.baseIdentity.matches(delta.baseIdentity) else { break }
             var changes = frame.tombstones.map { StructuralDeltaChange.tombstone(path: $0) }
             changes.append(contentsOf: frame.upserts.map { StructuralDeltaChange.upsert($0) })
-            do {
-                try delta.apply(
-                    changes,
-                    fseventMetadata: frame.fseventMetadata,
-                    savedAt: max(delta.savedAt, frame.savedAt)
-                )
-            } catch {
-                return .failure(.corrupt)
-            }
+            var updated = delta
+            guard (try? updated.apply(
+                changes,
+                fseventMetadata: frame.fseventMetadata,
+                savedAt: max(delta.savedAt, frame.savedAt)
+            )) != nil else { break }
+            delta = updated
+            offset = end
         }
-        return .success(delta)
+        if offset < data.count {
+            // Later frames would otherwise be appended after the unreadable one.
+            try markNeedsFullScan()
+            let handle = try FileHandle(forWritingTo: journalURL)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: UInt64(offset))
+            try handle.synchronize()
+        }
+        return delta
+    }
+
+    private static func journalFrame(in data: Data, at start: Int) -> (frame: StructuralDelta, end: Int)? {
+        let payloadStart = start + 8
+        guard payloadStart <= data.count else { return nil }
+        var rawLength: UInt64 = 0
+        for byteIndex in 0..<8 {
+            rawLength |= UInt64(data[start + byteIndex]) << UInt64(byteIndex * 8)
+        }
+        guard let length = Int(exactly: rawLength), length <= data.count - payloadStart else { return nil }
+        let end = payloadStart + length
+        guard case let .success(frame) = StructuralDeltaBinaryCodec.decode(Data(data[payloadStart..<end])) else {
+            return nil
+        }
+        return (frame, end)
     }
 }
 

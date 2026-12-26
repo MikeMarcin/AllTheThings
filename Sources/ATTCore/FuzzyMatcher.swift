@@ -293,7 +293,7 @@ public enum FuzzyMatcher {
                         return record.normalizedName.containsNormalizedText(token)
                             || record.normalizedDirectoryPath.containsNormalizedText(token)
                     case .name:
-                        return record.normalizedName.contains(pattern.token)
+                        return record.normalizedName.containsNormalizedText(pattern.token)
                     case .path:
                         return record.normalizedDirectoryPath.containsNormalizedText(token)
                     }
