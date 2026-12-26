@@ -1102,6 +1102,8 @@ struct FileIndexTests {
         }
 
         index.replaceRootsAndRebuild([replacementRoot], mode: .fresh)
+        // The parked job would stay active for a minute, so reaching zero shows it was cancelled.
+        // The count is not checked again, because the new index may start its own background work.
         try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing
                 && index.currentDiagnostics().activeIndexJobs == 0
@@ -1111,7 +1113,6 @@ struct FileIndexTests {
                 ), maxResults: 10).results.contains { $0.record.path == replacementFile.path }
         }
         #expect(index.allRoots().map(\.standardizedFileURL.path) == [replacementRoot.standardizedFileURL.path])
-        #expect(index.currentDiagnostics().activeIndexJobs == 0)
     }
 
     @Test("partially overlapping reconciliation queues only uncovered catch up scopes")
