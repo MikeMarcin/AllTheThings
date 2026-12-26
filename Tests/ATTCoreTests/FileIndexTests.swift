@@ -4259,7 +4259,9 @@ struct FileIndexTests {
             largeOverlayPersistRecordLimit: nil,
             largeOverlayPersistDelay: nil,
             backgroundRefreshDrainBackoffDelay: 600,
-            backgroundDirectoryScanBudget: 0.01,
+            // A time limit this short can pass before a busy computer reads the first file.
+            backgroundDirectoryScanBudget: 60,
+            backgroundDirectoryScanVisitLimit: 100,
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)

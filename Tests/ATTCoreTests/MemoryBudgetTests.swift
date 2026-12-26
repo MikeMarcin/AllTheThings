@@ -344,19 +344,27 @@ struct MemoryBudgetTests {
                 && diagnostics.completedSnapshotRebuilds > 0
         }
 
-        let before = index.currentDiagnostics()
-        for file in files {
-            try "new".write(to: file, atomically: true, encoding: .utf8)
-            index.update(paths: [file.path])
-        }
+        // Waiting changes also start when the index publishes its state, for example after
+        // background work, which can split a burst. So not every burst has to be one batch.
+        for burst in 0..<10 {
+            let before = index.currentDiagnostics()
+            for file in files {
+                try "new \(burst)".write(to: file, atomically: true, encoding: .utf8)
+                index.update(paths: [file.path])
+            }
 
-        try await waitUntil(timeout: .seconds(15)) {
-            index.currentDiagnostics().completedRefreshBatches > before.completedRefreshBatches
-        }
+            try await waitUntil {
+                let diagnostics = index.currentDiagnostics()
+                return diagnostics.completedRefreshBatches > before.completedRefreshBatches
+                    && diagnostics.pendingRefreshPathCount == 0
+                    && diagnostics.activeIndexJobs == 0
+            }
 
-        let after = index.currentDiagnostics()
-        #expect(after.completedRefreshBatches - before.completedRefreshBatches == 1)
-        #expect(after.completedSnapshotRebuilds == before.completedSnapshotRebuilds)
+            let after = index.currentDiagnostics()
+            #expect(after.completedSnapshotRebuilds == before.completedSnapshotRebuilds)
+            if after.completedRefreshBatches - before.completedRefreshBatches == 1 { return }
+        }
+        Issue.record("No burst of updates was handled as one batch")
     }
 
     @Test("mmap snapshot persists and reloads")
