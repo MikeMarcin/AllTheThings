@@ -7369,7 +7369,17 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             identity = Identity(path: record.path)
         }
 
-        var isStillInPlace: Bool { Identity(path: record.path) == identity }
+        var isStillInPlace: Bool { identity != nil && Identity(path: record.path) == identity }
+    }
+
+    /// Whether renaming between `source` and `destination` could change which file one of
+    /// `trashedPaths` names.
+    nonisolated static func renameConflicts(
+        from source: String, to destination: String, trashedPaths: Set<String>
+    ) -> Bool {
+        trashedPaths.contains { trashed in
+            [source, destination].contains { trashed == $0 || trashed.hasPrefix($0 + "/") }
+        }
     }
 
     /// Requests wait for earlier ones, and another file can take a path meanwhile.
@@ -7502,6 +7512,21 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         }
 
         let destination = URL(fileURLWithPath: record.directoryPath, isDirectory: true).appendingPathComponent(newName)
+        guard !Self.renameConflicts(
+            from: record.path, to: destination.path, trashedPaths: pathsBeingTrashed
+        ) else {
+            logFileAction(
+                "renameRejected",
+                records: [record],
+                level: .warning,
+                extraFields: ["reason": .publicString("beingTrashed")]
+            )
+            presentError(
+                "Could not rename item.",
+                informativeText: "An item with this path is still being moved to the Trash. Try again in a moment."
+            )
+            return
+        }
         let isSameFileCaseOnlyRename: Bool
         if FileManager.default.fileExists(atPath: destination.path) {
             let sourceID = try? record.url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier

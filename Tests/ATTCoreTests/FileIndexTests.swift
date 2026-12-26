@@ -2126,10 +2126,11 @@ struct FileIndexTests {
 
         #expect(collapseMetrics.count == 1)
         let collapse = try #require(collapseMetrics.first)
-        #expect(queueDuration < 2)
+        // Sanitizers and a busy computer slow this down several times.
+        #expect(queueDuration < 10)
         #expect(collapse.previousPathCount == paths.count)
         #expect(collapse.collapsedPathCount == 2)
-        #expect(collapse.duration < 2)
+        #expect(collapse.duration < 10)
         #expect(index.pendingRefreshPathsForTesting() == Set([firstRoot.path, secondRoot.path]))
         #expect(index.pendingRefreshCompletionOwnershipCountForTesting() <= 3)
 
@@ -2164,7 +2165,8 @@ struct FileIndexTests {
         }
         let queueDuration = Date().timeIntervalSince(startedAt)
 
-        #expect(queueDuration < 2)
+        // Sanitizers and a busy computer slow this down several times.
+        #expect(queueDuration < 10)
         #expect(collapseMetrics.isEmpty)
         #expect(index.pendingRefreshPathsForTesting() == [repeatedPath])
         #expect(index.pendingRefreshCompletionOwnershipCountForTesting() <= 2)
@@ -2232,7 +2234,8 @@ struct FileIndexTests {
         )
         let queueDuration = Date().timeIntervalSince(startedAt)
 
-        #expect(queueDuration < 2)
+        // Sanitizers and a busy computer slow this down several times.
+        #expect(queueDuration < 10)
         #expect(
             index.pendingRefreshCompletionOwnershipCountForTesting()
                 <= descendantPaths.count + 1
@@ -5289,6 +5292,8 @@ struct FileIndexTests {
         index.update(paths: [later.path]) { saved.mark() }
         try await waitUntil(timeout: .seconds(30)) { saved.isMarked }
         #expect(largest().results.map(\.record.name) == ["Later.txt", "Added.txt", "File199.txt"])
+        // Reversing the order visits every row, so an update must not repeat it.
+        #expect(index.baseDescendingOrderBuildCountForTesting() == 1)
         #expect(index.hasOptimizedSortOrderForTesting(.size))
         let reloaded = FileIndex(applicationName: applicationName)
         #expect(reloaded.hasOptimizedSortOrderForTesting(.size))

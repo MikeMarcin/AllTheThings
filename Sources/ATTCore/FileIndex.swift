@@ -2316,6 +2316,11 @@ public final class FileIndex: @unchecked Sendable {
         private var cachedDescendingOrderKeys: [SortRankCacheKey] = []
         private var sortRankCache: [SortRankCacheKey: [Int32]] = [:]
         private var sortRankCacheOrder: [SortRankCacheKey] = []
+        private var descendingOrderBuilds = 0
+        /// The snapshot this one hides rows of. Its orders are used instead, because each
+        /// update hides other rows and would discard what was derived from them. Callers
+        /// skip hidden rows.
+        private var orderSource: SearchSnapshot?
         let gramIndex: MappedIntPostingIndex?
         let pathGramShards: [PathGramShard]
         let pathGramExpectedRowCount: Int
@@ -2822,11 +2827,15 @@ public final class FileIndex: @unchecked Sendable {
 
         func maskingRows(_ rows: PackedRowBitSet) -> SearchSnapshot {
             guard rows.setBitCount > 0 else { return self }
-            return SearchSnapshot(
+            let masked = SearchSnapshot(
                 reusingCore: self,
                 store: RowMaskingRecordStore(base: store, maskedRows: rows)
             )
+            masked.orderSource = orderSource ?? self
+            return masked
         }
+
+        var descendingOrderBuildCount: Int { sortOrderLock.withLock { descendingOrderBuilds } }
 
         /// The same rows with another set of them visible.
         func replacingVisibleRows(_ visibleRows: PackedRowBitSet) -> SearchSnapshot {
@@ -3172,6 +3181,12 @@ public final class FileIndex: @unchecked Sendable {
             includeHidden: Bool,
             optimizedSortColumns: Set<SortColumn> = Set(SortColumn.optimizedIndexColumns)
         ) -> [Int]? {
+            if let orderSource {
+                return orderSource.orderedIndices(
+                    for: sort, queryIsEmpty: queryIsEmpty, includeHidden: includeHidden,
+                    optimizedSortColumns: optimizedSortColumns
+                )
+            }
             switch sort.column {
             case .modified:
                 guard optimizedSortColumns.contains(.modified) else { return nil }
@@ -3212,6 +3227,11 @@ public final class FileIndex: @unchecked Sendable {
             includeHidden: Bool,
             optimizedSortColumns: Set<SortColumn> = Set(SortColumn.optimizedIndexColumns)
         ) -> [Int32]? {
+            if let orderSource {
+                return orderSource.sortRankMap(
+                    for: sort, includeHidden: includeHidden, optimizedSortColumns: optimizedSortColumns
+                )
+            }
             let key = SortRankCacheKey(
                 column: sort.column,
                 ascending: sort.ascending,
@@ -3366,6 +3386,7 @@ public final class FileIndex: @unchecked Sendable {
                 if let cached = cachedDescendingOrders[key] {
                     return cached
                 }
+                descendingOrderBuilds += 1
                 cachedDescendingOrders[key] = computed
                 cachedDescendingOrderKeys.removeAll { $0 == key }
                 cachedDescendingOrderKeys.append(key)
@@ -4218,7 +4239,9 @@ public final class FileIndex: @unchecked Sendable {
                 case .name:
                     return store.normalizedName(at: lhs) == store.normalizedName(at: rhs)
                 case .path:
-                    return store.normalizedPath(at: lhs) == store.normalizedPath(at: rhs)
+                    // Names are stored, but paths have to be built.
+                    return store.normalizedName(at: lhs) == store.normalizedName(at: rhs)
+                        && store.normalizedPath(at: lhs) == store.normalizedPath(at: rhs)
                 case .modified:
                     return store.modifiedTime(at: lhs) == store.modifiedTime(at: rhs)
                 case .created:
@@ -20358,6 +20381,11 @@ public final class FileIndex: @unchecked Sendable {
                 ($0.segmentCount, $0.maskedRowCount)
             }
         }
+    }
+
+    /// How often the base below recent changes had an order reversed.
+    func baseDescendingOrderBuildCountForTesting() -> Int? {
+        lock.withLock { compositeSearchState?.visibilityAdjustedBase.descendingOrderBuildCount }
     }
 
     func hasOptimizedSortOrderForTesting(_ column: SortColumn) -> Bool {

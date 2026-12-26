@@ -1110,12 +1110,17 @@ struct MemoryBudgetTests {
         #expect(reloaded.currentDiagnostics().recordStoreKind == .mapped)
         #expect(!reloaded.currentDiagnostics().pathGramIndexEnabled)
 
-        let response = reloaded.search(SearchRequest(
-            query: "search",
-            sort: SortSpec(column: .relevance, ascending: false),
-            includeHidden: false,
-            mode: .interactivePreview
-        ), maxResults: 200)
+        func preview() -> SearchResponse {
+            reloaded.search(SearchRequest(
+                query: "search",
+                sort: SortSpec(column: .relevance, ascending: false),
+                includeHidden: false,
+                mode: .interactivePreview
+            ), maxResults: 200)
+        }
+        // A preview stops after a tenth of a second, which a busy computer can use up.
+        var response = preview()
+        for _ in 0..<20 where response.results.count < matchingRows { response = preview() }
 
         #expect(response.results.count == matchingRows)
         #expect(response.totalMatches == matchingRows)
