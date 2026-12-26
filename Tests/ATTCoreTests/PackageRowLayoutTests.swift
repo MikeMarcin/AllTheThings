@@ -148,6 +148,25 @@ struct PackageRowLayoutTests {
         }
     }
 
+    @Test("a row is found by the path it is read with when its folder is spelled differently")
+    func findsRowsOfDifferentlySpelledFolders() throws {
+        try withTemporaryDirectory { directory in
+            let composed = "/a/caf\u{e9}"
+            let store = try write(
+                RecordPackageRecordSource(records: [
+                    Self.record("/a", isDirectory: true),
+                    Self.record(composed, isDirectory: true),
+                    Self.record("/a/cafe\u{301}/re\u{301}sume\u{301}.txt")
+                ]),
+                roots: ["/a"],
+                in: directory
+            )
+            let path = "\(composed)/re\u{301}sume\u{301}.txt"
+            #expect(store.path(at: 2).utf8.elementsEqual(path.utf8))
+            #expect(store.rowID(forPath: path) == 2)
+        }
+    }
+
     @Test("every store finds the start of a name that ends in combining marks")
     func storesMatchCombiningMarks() throws {
         try withTemporaryDirectory { directory in

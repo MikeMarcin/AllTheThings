@@ -257,7 +257,9 @@ struct ReleaseUpdaterTests {
     }
 
     enum UpdateLaunch: CaseIterable {
-        case refused, crashes, cannotBeConfirmed, startsSlowly, succeeds
+        case refused, crashes, cannotBeConfirmed, folderInPlaceOfReceipt, startsSlowly, succeeds
+
+        var opensUpdate: Bool { self != .cannotBeConfirmed && self != .folderInPlaceOfReceipt }
     }
 
     @Test("install helper restores the previous app unless the update launches", arguments: UpdateLaunch.allCases)
@@ -273,6 +275,9 @@ struct ReleaseUpdaterTests {
         let receipt = launch == .cannotBeConfirmed
             ? directory.appendingPathComponent("open.zsh/receipt.txt")
             : directory.appendingPathComponent("receipt.txt")
+        if launch == .folderInPlaceOfReceipt {
+            try fileManager.createDirectory(at: receipt, withIntermediateDirectories: true)
+        }
         let opened = directory.appendingPathComponent("opened.txt")
         let opener = directory.appendingPathComponent("open.zsh")
         try fileManager.createDirectory(at: installedApp, withIntermediateDirectories: true)
@@ -293,7 +298,7 @@ struct ReleaseUpdaterTests {
         let launchCommand = switch launch {
         case .refused: "exit 1"
         case .crashes: "\"$1/Contents/MacOS/New\" 1 &"
-        case .cannotBeConfirmed: "exit 0"
+        case .cannotBeConfirmed, .folderInPlaceOfReceipt: "exit 0"
         case .startsSlowly: "\"$1/Contents/MacOS/New\" 300 &"
         case .succeeds: "/bin/rm '\(receipt.path)'"
         }
@@ -332,9 +337,9 @@ struct ReleaseUpdaterTests {
         let leftovers = try fileManager.contentsOfDirectory(atPath: directory.path)
             .filter { $0.contains("previous-update") }
         #expect(version == (updateStays ? "new" : "old"))
-        #expect(openedVersions == (updateStays ? ["new"] : launch == .cannotBeConfirmed ? ["old"] : ["new", "old"]))
+        #expect(openedVersions == (updateStays ? ["new"] : launch.opensUpdate ? ["new", "old"] : ["old"]))
         #expect(process.terminationStatus == (updateStays ? 0 : 1))
-        #expect(fileManager.fileExists(atPath: receipt.path) == (launch == .startsSlowly))
+        #expect(fileManager.fileExists(atPath: receipt.path) == (launch == .startsSlowly || launch == .folderInPlaceOfReceipt))
         #expect(leftovers.isEmpty)
     }
 

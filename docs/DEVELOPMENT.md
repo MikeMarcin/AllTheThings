@@ -128,7 +128,7 @@ A delta names the snapshot it belongs to and is ignored for any other snapshot.
 
 **Compaction.** When the delta grows large, the index writes a new snapshot that contains it. Indexes with more than 200,000 records build the new package on a separate queue while updates and searches continue. Changes that arrive in the meantime are written into the package as `residualDelta.bin` before it replaces the old one, so no moment exists in which a crash loses them. If another writer installs a snapshot first, the new package is discarded.
 
-**Event cursors.** A cursor advances only after the index that contains its changes is saved. A fresh build removes the cursors of its roots when it starts and sets them when the new index is on disk. If a build is interrupted, the next launch resumes its checkpoint and catches up from the start of that build, or reconciles everything when there is no checkpoint. A catch-up that fails leaves the cursors alone and is repeated after 5 seconds, then with growing delays up to 30 minutes.
+**Event cursors.** A cursor advances only after the index that contains its changes is saved. A fresh build removes the cursors of its roots when it starts and sets them when the new index is on disk. If a build is interrupted, the next launch resumes its checkpoint and catches up from the start of that build, or reconciles everything when there is no checkpoint. A catch-up that fails leaves the cursors alone and is repeated after 5 seconds, then with growing delays up to 6 hours.
 
 **Paths.** File system events and requests can name a file through a symbolic link or with other letter case. `IndexedPathMapper` turns such paths into the spelling under which the root was indexed.
 

@@ -1509,12 +1509,11 @@ struct FileIndexTests {
             return outcomes.values["done"]
         }
 
-        for _ in 0..<3 {
+        for _ in 0..<5 {
             #expect(try await reconcile(failing: true) == false)
             #expect(!resultPaths(index, "Known").isEmpty)
             #expect(resultPaths(index, "Missed").isEmpty)
         }
-        #expect(try await reconcile(failing: true) == true)
         #expect(try await reconcile(failing: false) == true)
         #expect(resultPaths(index, "Missed") == [missed.path])
         // Permission errors do not go away by scanning again.
@@ -5018,16 +5017,22 @@ struct FileIndexTests {
         #expect(reconciled.values == ["done": true])
         #expect(savedNames() == ["SavedOne.swift", "SavedTwo.swift", "SavedThree.swift"])
 
-        // A reconciliation that a rebuild replaces reports that it did not finish.
+        // A reconciliation that a rebuild replaces reports that it did not finish, and so
+        // does one that was waiting for it, because the rebuild can be for other folders.
         let replaced = OperationOutcomes()
+        let folder = root.appendingPathComponent("folder", isDirectory: true)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         try "four".write(to: root.appendingPathComponent("SavedFour.swift"), atomically: true, encoding: .utf8)
         let rebuilt = OperationOutcomes()
         index.withIndexQueueHeldForTesting {
-            #expect(index.reconcileIndexedRootsInBackground { replaced.record("first", $0) } == .started)
+            #expect(index.reconcileIndexedRootsInBackground(rootURLs: [folder]) {
+                replaced.record("first", $0)
+            } == .started)
+            #expect(index.reconcileIndexedRootsInBackground { replaced.record("waiting", $0) } == .queued)
             index.replaceRootsAndRebuild([root], mode: .fresh) { rebuilt.record("rebuild", $0) }
         }
-        try await waitUntil(timeout: .seconds(20)) { replaced.values.count == 1 && rebuilt.values.count == 1 }
-        #expect(replaced.values == ["first": false])
+        try await waitUntil(timeout: .seconds(20)) { replaced.values.count == 2 && rebuilt.values.count == 1 }
+        #expect(replaced.values == ["first": false, "waiting": false])
         #expect(rebuilt.values == ["rebuild": true])
 
         // Discarding a rebuild that could not be saved is not a success.
@@ -5045,7 +5050,7 @@ struct FileIndexTests {
         }
         #expect(discarded.values == ["superseded": false])
         try permissions(0o700)
-        try index.clearPersistedIndexData()
+        try await waitUntil(timeout: .seconds(30)) { (try? index.clearPersistedIndexData()) != nil }
         #expect(discarded.values == ["superseded": false, "cleared": false])
     }
 

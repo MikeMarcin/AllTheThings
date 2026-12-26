@@ -90,7 +90,7 @@ struct FileSystemWatcherTests {
     @Test("a failed catch-up is repeated less and less often")
     func failedCatchUpBacksOff() {
         var backoff = FSEventCatchUpRetryBackoff()
-        #expect((0..<7).map { _ in backoff.nextDelay() } == [5, 30, 120, 600, 1_800, 1_800, 1_800])
+        #expect((0..<8).map { _ in backoff.nextDelay() } == [5, 30, 120, 600, 1_800, 7_200, 21_600, 21_600])
         backoff.reset()
         #expect(backoff.nextDelay() == 5)
     }

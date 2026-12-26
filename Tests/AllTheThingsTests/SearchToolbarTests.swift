@@ -751,6 +751,26 @@ struct SearchToolbarTests {
         try await wait { openedNames.count == 2 }
         #expect(openedNames == ["Beta.swift", "Beta.swift"])
 
+        // So does sorting by another column, even when the first order comes back.
+        type("alpha")
+        pressReturn()
+        let order = table.sortDescriptors
+        table.sortDescriptors = [NSSortDescriptor(key: "size", ascending: true)]
+        table.sortDescriptors = order
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(table.numberOfRows == 1)
+        #expect(openedNames.count == 2)
+
+        // And so does selecting a row.
+        type("swift")
+        try await wait { table.numberOfRows == 2 }
+        type("beta")
+        pressReturn()
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(table.numberOfRows == 1)
+        #expect(openedNames.count == 2)
+
         // Column headers also send the double action.
         #expect(table.clickedRow == -1)
         _ = table.target?.perform(table.doubleAction, with: table)

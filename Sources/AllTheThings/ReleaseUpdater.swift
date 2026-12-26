@@ -476,7 +476,8 @@ final class ReleaseUpdater {
     /// crashes earlier leaves the record to the one that is restored.
     func confirmLaunch() {
         recordCompletedInstallIfNeeded()
-        try? FileManager.default.removeItem(at: Self.installReceiptURL())
+        // Unlike `removeItem`, this never removes a folder and its contents.
+        unlink(Self.installReceiptURL().path)
         presentDeferredAlerts()
     }
 
@@ -1284,7 +1285,8 @@ final class ReleaseUpdater {
             /bin/mkdir -p "${receipt_dir}" 2>/dev/null || true
             replacement_duration=$(( replacement_finished - replacement_started ))
             # Without a receipt, nothing would tell whether the updated app launched.
-            if ! {
+            # A folder in its place would take the receipt in without an error.
+            if [[ -d "${receipt_path}" ]] || ! {
                 print -rl -- "installMethod=${install_method}" "replacementDuration=${replacement_duration}" \
                     > "${receipt_tmp}" && /bin/mv "${receipt_tmp}" "${receipt_path}"
             }; then
@@ -1295,7 +1297,7 @@ final class ReleaseUpdater {
             fi
             if ! "${open_command}" "${app_path}"; then
                 echo "The updated app did not open; restoring the previous version"
-                /bin/rm -f "${receipt_path}"
+                /bin/rm -f "${receipt_path}" || true
                 restore_previous_app
                 exit 1
             fi
@@ -1320,7 +1322,7 @@ final class ReleaseUpdater {
             done
             if [[ -e "${receipt_path}" ]] && ! app_is_running; then
                 echo "The updated app quit before it finished launching; restoring the previous version"
-                /bin/rm -f "${receipt_path}"
+                /bin/rm -f "${receipt_path}" || true
                 restore_previous_app
                 exit 1
             fi

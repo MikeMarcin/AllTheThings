@@ -837,7 +837,7 @@ struct FSEventCursorCommitGate {
 
 /// How long to wait before repeating a file system catch-up that failed.
 struct FSEventCatchUpRetryBackoff {
-    private static let delays: [TimeInterval] = [5, 30, 120, 600, 1_800]
+    private static let delays: [TimeInterval] = [5, 30, 120, 600, 1_800, 7_200, 21_600]
     private var failureCount = 0
 
     mutating func nextDelay() -> TimeInterval {
@@ -1593,6 +1593,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     private var displayedResultsAreFinal = false
     /// The search whose first result opens as soon as its final response arrives.
     private var pendingOpenSignature: SearchSignature?
+    private var isReplacingResults = false
     private var displayedSearchSnapshotRevision: UInt64?
     private var statusPreviewSearchText: String?
     private var searchHistory: SearchHistory
@@ -2189,6 +2190,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        // The user moved on from the result that Return was waiting for.
+        if !isReplacingResults { pendingOpenSignature = nil }
         updateActionButtons()
     }
 
@@ -2207,6 +2210,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         guard tableView === self.tableView else { return }
         guard let descriptor = tableView.sortDescriptors.first else { return }
         sortSpec = sortSpec(for: descriptor)
+        pendingOpenSignature = nil
         saveSortSpec()
         scheduleSearch(force: true)
     }
@@ -3762,6 +3766,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             sort: request.sort,
             includeHidden: request.includeHidden
         )
+        if pendingOpenSignature != signature { pendingOpenSignature = nil }
         if appSearchQuery == nil, shouldSuppressEmptySearchDuringIndexing(request: request) {
             suppressEmptySearchDuringIndexing(signature: signature)
             return
@@ -3783,7 +3788,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         }
 
         if appSearchQuery == nil {
-            if !trimmedQuery.isEmpty {
+            // Only name and date orders are always saved. Others are built when first used.
+            if !trimmedQuery.isEmpty || ![.relevance, .name, .modified].contains(request.sort.column) {
                 index.prioritizeSearchOptimization(for: request.sort.column)
             }
             updateScanSnapshotPublishingPreference(for: request)
@@ -6421,6 +6427,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             && selectedRow >= visibleRows.location
             && selectedRow < visibleRows.location + visibleRows.length
 
+        isReplacingResults = true
+        defer { isReplacingResults = false }
         results = newResults
         tableView.reloadData()
 
@@ -6516,6 +6524,11 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
     private func fileActionRecord() -> FileRecord? {
         fileActionRecords().first
+    }
+
+    private func recordFileAction(_ action: FileActionMetric) {
+        pendingOpenSignature = nil
+        index.recordFileAction(action)
     }
 
     private func fileActionRecords() -> [FileRecord] {
@@ -7214,7 +7227,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
     private func open(_ records: [FileRecord]) {
         guard !records.isEmpty else { return }
-        index.recordFileAction(.open)
+        recordFileAction(.open)
         var failedRecords: [FileRecord] = []
         for record in records where !openFile(record.url) {
             failedRecords.append(record)
@@ -7271,7 +7284,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         let urls = records.map(\.url)
         guard !urls.isEmpty else { return }
 
-        index.recordFileAction(.open)
+        recordFileAction(.open)
         logFileAction(
             "openWithApplication",
             records: records,
@@ -7294,7 +7307,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         let records = fileActionRecords()
         let urls = records.map(\.url)
         guard !urls.isEmpty else { return }
-        index.recordFileAction(.reveal)
+        recordFileAction(.reveal)
         logFileAction("reveal", records: records)
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
@@ -7367,7 +7380,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         }
 
         if !outcome.trashedRecords.isEmpty {
-            index.recordFileAction(.moveToTrash)
+            recordFileAction(.moveToTrash)
             logFileAction("moveToTrash", records: outcome.trashedRecords)
             if outcome.trashedRecords.contains(where: { Self.isApplicationBundle($0) || $0.isDirectory }) {
                 applicationSearchCatalog.invalidate()
@@ -7390,7 +7403,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     @objc private func getInfoSelected(_ sender: Any?) {
         guard let record = fileActionRecord() else { return }
         if FinderInfoPanel.show(path: record.path) {
-            index.recordFileAction(.getInfo)
+            recordFileAction(.getInfo)
             logFileAction("getInfo", records: [record])
         } else {
             logFileAction("getInfoFailed", records: [record], level: .error)
@@ -7486,7 +7499,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             } else {
                 try FileManager.default.moveItem(at: record.url, to: destination)
             }
-            index.recordFileAction(.rename)
+            recordFileAction(.rename)
             logFileAction(
                 "rename",
                 records: [record],
@@ -7525,7 +7538,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
         do {
             try process.run()
-            index.recordFileAction(.quickLook)
+            recordFileAction(.quickLook)
             logFileAction("quickLook", records: records)
         } catch {
             logFileAction(
@@ -7634,7 +7647,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         pasteboard.clearContents()
         pasteboard.writeObjects(records.map { $0.url as NSURL })
         pasteboard.setString(records.map(\.path).joined(separator: "\n"), forType: .string)
-        index.recordFileAction(.copyFile)
+        recordFileAction(.copyFile)
         logFileAction("copyFile", records: records)
     }
 
@@ -7644,7 +7657,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(records.map(\.path).joined(separator: "\n"), forType: .string)
-        index.recordFileAction(.copyPath)
+        recordFileAction(.copyPath)
         logFileAction("copyPath", records: records)
     }
 

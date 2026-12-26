@@ -18,13 +18,16 @@ struct PackageRowFields {
 }
 
 extension PackageRowFields {
-    init(record: FileRecord, isVirtual: Bool = false) {
+    /// A package stores only the name of a row that has a parent. The parent may spell
+    /// the folder in another Unicode form, and the path lookup must match what is read.
+    init(record: FileRecord, parentPath: String?, isVirtual: Bool = false) {
+        let directoryPath = parentPath ?? record.directoryPath
         self.init(
             id: record.id,
-            path: record.path,
+            path: parentPath.map { MappedRecordStore.join(directory: $0, name: record.name) } ?? record.path,
             name: record.name,
             normalizedName: record.normalizedName,
-            directoryPath: record.directoryPath,
+            directoryPath: directoryPath,
             fileExtension: record.fileExtension,
             sizeBytes: record.sizeBytes,
             modifiedTime: record.modifiedTime,
@@ -195,14 +198,15 @@ struct PackageRowLayout {
             if let mapped = source.base as? MappedRecordStore {
                 return mapped.packageRowFields(at: node, parentPath: parentPath)
             }
-            return PackageRowFields(record: source.base.record(at: node))
+            return PackageRowFields(record: source.base.record(at: node), parentPath: parentPath)
         }
         let appendedIndex = node - baseCount
         if appendedIndex < source.appended.count {
-            return PackageRowFields(record: source.appended[appendedIndex])
+            return PackageRowFields(record: source.appended[appendedIndex], parentPath: parentPath)
         }
         return PackageRowFields(
             record: virtualDirectories[appendedIndex - source.appended.count],
+            parentPath: parentPath,
             isVirtual: true
         )
     }

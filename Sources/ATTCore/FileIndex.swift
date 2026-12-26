@@ -681,7 +681,6 @@ public final class FileIndex: @unchecked Sendable {
     private static let backgroundRefreshDrainBackoffDefaultDelay: TimeInterval = 60
     private static let backgroundRefreshRetryMaximumDelay: TimeInterval = 60 * 60
     private static let fullScanRetryLimit = 3
-    private static let incompleteScanRetryLimit = 3
     private static let backgroundDirectoryScanBudgetDefault: TimeInterval = 1.5
     private static let backgroundDirectoryScanVisitDefaultLimit = 2_048
     private static let backgroundDirectoryScanEntryDefaultLimit = 8_192
@@ -4826,7 +4825,6 @@ public final class FileIndex: @unchecked Sendable {
     /// A reconciliation also starts a new generation but builds on the last result.
     private var oldestKeptGeneration: UInt64 = 0
     private var incompleteScanGeneration: UInt64?
-    private var consecutiveIncompleteScans = 0
     /// Completions of the rebuild or reconciliation running under each generation.
     private var operationCompletionsByGeneration: [UInt64: [IndexOperationCompletion]] = [:]
     private var activeReconciliationPaths = Set<String>()
@@ -5354,8 +5352,8 @@ public final class FileIndex: @unchecked Sendable {
                 supersededOperations: [IndexOperationCompletion]
             ) in
             // Saving the new index says nothing about one that was never saved.
-            let supersededOperations = pendingOperationDurabilityCompletions
-            pendingOperationDurabilityCompletions.removeAll(keepingCapacity: false)
+            // A waiting reconciliation still runs, but perhaps for other roots.
+            let supersededOperations = takeUnfinishedOperationCompletionsWithoutLock()
             let supersededWorks: [PendingRefreshWork]
             if mode == .fresh {
                 // The fresh scan supersedes earlier refreshes. Holding the lock while
@@ -5466,7 +5464,8 @@ public final class FileIndex: @unchecked Sendable {
     private func requestReconciliation(
         rootURLs requestedRootURLs: [URL]?,
         activityPresentation requestedPresentation: IndexActivityPresentation,
-        completions: [IndexOperationCompletion]
+        completions: [IndexOperationCompletion],
+        unlessDiscardedSince expectedOldestKeptGeneration: UInt64? = nil
     ) -> ReconciliationRequestResult {
         let reconcileStarted = Date()
         let standardizedRequestedPaths = requestedRootURLs.map { urls in
@@ -5493,6 +5492,10 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         let plan = lock.withLock { () -> ReconcilePlan in
+            // A rebuild or deletion since then has replaced what was to be reconciled.
+            if let expectedOldestKeptGeneration, expectedOldestKeptGeneration != oldestKeptGeneration {
+                return .ignored
+            }
             let rootPaths = roots
             let exclusions = exclusionRules
             let allRootURLs = rootPaths.map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -5943,15 +5946,9 @@ public final class FileIndex: @unchecked Sendable {
                 return ([], didApply)
             }
             guard operationGeneration >= oldestKeptGeneration else { return (completions, false) }
-            var succeeded = didApply
-            if didApply {
-                // The caller repeats a scan that temporary errors cut short. A disk that
-                // keeps failing must not make it scan forever, so accept it in the end.
-                let isIncomplete = incompleteScanGeneration == operationGeneration
-                consecutiveIncompleteScans = isIncomplete ? consecutiveIncompleteScans + 1 : 0
-                succeeded = !isIncomplete
-                    || consecutiveIncompleteScans > Self.incompleteScanRetryLimit
-            }
+            // A scan that temporary errors cut short may have missed changes. However
+            // often that happens, the caller has to find them with another scan.
+            let succeeded = didApply && incompleteScanGeneration != operationGeneration
             guard succeeded, hasUnpersistedSnapshotChanges else { return (completions, succeeded) }
             // A large rebuild is searchable before its package is written.
             pendingOperationDurabilityCompletions.append(contentsOf: completions)
@@ -6032,7 +6029,8 @@ public final class FileIndex: @unchecked Sendable {
         typealias PendingReconciliation = (
             scopeURLs: [URL],
             activityPresentation: IndexActivityPresentation,
-            completions: [IndexOperationCompletion]
+            completions: [IndexOperationCompletion],
+            oldestKeptGeneration: UInt64
         )
         let pending = lock.withLock { () -> PendingReconciliation? in
             guard
@@ -6055,7 +6053,7 @@ public final class FileIndex: @unchecked Sendable {
 
             let urls = Self.reconciliationScopeURLs(for: requestedPaths, within: roots)
             isReconciliationDrainScheduled = !urls.isEmpty
-            return (urls, presentation, completions)
+            return (urls, presentation, completions, oldestKeptGeneration)
         }
 
         guard let pending else { return }
@@ -6073,7 +6071,8 @@ public final class FileIndex: @unchecked Sendable {
             let result = self.requestReconciliation(
                 rootURLs: pending.scopeURLs,
                 activityPresentation: pending.activityPresentation,
-                completions: pending.completions
+                completions: pending.completions,
+                unlessDiscardedSince: pending.oldestKeptGeneration
             )
             if result == .ignored || result == .coveredByActive {
                 for completion in pending.completions {
@@ -12791,6 +12790,8 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public func deleteSnapshot() {
+        // Holding the package lock keeps a finishing compaction from restoring the index.
+        snapshotPackageLock.lock()
         let (drainedPendingWorks, drainedDurabilityCompletions, droppedOperationCompletions) = lock.withLock {
             () -> ([PendingRefreshWork], [PendingRefreshCompletion], [IndexOperationCompletion]) in
             generation &+= 1
@@ -12832,6 +12833,10 @@ public final class FileIndex: @unchecked Sendable {
             resumedFromCheckpoint = false
             return (pendingWorks, durabilityCompletions, operationCompletions)
         }
+        try? fileManager.removeItem(at: snapshotURL)
+        try? structuralDeltaStore.clear()
+        structuralDeltaStore.finishFullScan()
+        snapshotPackageLock.unlock()
         wakeBackgroundReconciliation()
         Self.completeSupersededPendingRefreshWorks(drainedPendingWorks)
         for completion in drainedDurabilityCompletions {
@@ -12839,11 +12844,6 @@ public final class FileIndex: @unchecked Sendable {
         }
         for completion in droppedOperationCompletions {
             completion(false)
-        }
-        snapshotPackageLock.withLock {
-            try? fileManager.removeItem(at: snapshotURL)
-            try? structuralDeltaStore.clear()
-            structuralDeltaStore.finishFullScan()
         }
         removeScanCheckpoint()
         cleanupObsoleteIndexFiles()

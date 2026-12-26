@@ -2103,7 +2103,7 @@ extension String {
     /// `हिन्दी`, where a vowel sign joins the last letter. The gram index and mapped
     /// stores compare bytes, and search results must not depend on the store.
     func containsNormalizedText(_ token: String) -> Bool {
-        guard !token.isEmpty else { return false }
+        guard !isEmpty, !token.isEmpty else { return false }
         var text = self
         var token = token
         return text.withUTF8 { textBytes in

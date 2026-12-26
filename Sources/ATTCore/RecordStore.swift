@@ -2726,7 +2726,7 @@ final class MappedRecordStore: RecordStore {
         }
     }
 
-    private static func join(directory: String, name: String) -> String {
+    static func join(directory: String, name: String) -> String {
         if directory.isEmpty {
             return name
         }
