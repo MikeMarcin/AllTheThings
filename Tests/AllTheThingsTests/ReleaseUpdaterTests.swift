@@ -266,13 +266,21 @@ struct ReleaseUpdaterTests {
         case replacedBeforeBackup
         /// Another app appears just as the update is moved, so the update lands inside it.
         case replacedDuringInstall
+        /// Another app takes the place of the update right after it was moved there.
+        case replacedAfterInstall
+        /// Another app takes the place of the old one before the helper starts.
+        case replacedBeforeHelper
 
         var isReplaced: Bool {
             switch self {
-            case .crashesAfterBeingReplaced, .replacedBeforeInstall, .replacedBeforeBackup, .replacedDuringInstall: true
+            case .crashesAfterBeingReplaced, .replacedBeforeInstall, .replacedBeforeBackup, .replacedDuringInstall,
+                 .replacedAfterInstall, .replacedBeforeHelper: true
             default: false
             }
         }
+
+        /// The old app was moved away by someone else, so the helper has nothing to keep.
+        var isReplacedBeforeBackup: Bool { self == .replacedBeforeBackup || self == .replacedBeforeHelper }
 
         var opensUpdate: Bool { self != .cannotBeConfirmed && self != .folderInPlaceOfReceipt }
     }
@@ -284,7 +292,9 @@ struct ReleaseUpdaterTests {
         let directory = fileManager.temporaryDirectory
             .appendingPathComponent("AllTheThingsTests-Update-Rollback-\(UUID().uuidString)", isDirectory: true)
         let workDirectory = directory.appendingPathComponent("work", isDirectory: true)
-        let installedApp = directory.appendingPathComponent("Installed.app", isDirectory: true)
+        // The name must not matter, even if the helper uses it for something else.
+        let installedApp = directory
+            .appendingPathComponent(launch == .crashes ? "failed.app" : "previous.app", isDirectory: true)
         let newApp = workDirectory.appendingPathComponent("New.app", isDirectory: true)
         // A file in place of the receipt's folder makes the receipt impossible to write.
         let receipt = launch == .cannotBeConfirmed
@@ -310,13 +320,19 @@ struct ReleaseUpdaterTests {
         let executable = newApp.appendingPathComponent("Contents/MacOS/New")
         try fileManager.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fileManager.createSymbolicLink(at: executable, withDestinationURL: URL(fileURLWithPath: "/bin/sleep"))
+        try fileManager.createDirectory(
+            at: installedApp.appendingPathComponent("Contents"), withIntermediateDirectories: true
+        )
+        for app in [installedApp, newApp] {
+            try Data().write(to: app.appendingPathComponent("Contents/Info.plist"))
+        }
         let launchCommand = switch launch {
         case .refused: "exit 1"
         case .crashes: "\"$1/Contents/MacOS/New\" 1 &"
         case .crashesAfterBeingReplaced:
             "\"$1/Contents/MacOS/New\" 1 & /bin/sleep 0.3; /bin/mv \"$1\" \"$1.moved\"; /bin/mkdir \"$1\"; print -n other > \"$1/version\""
         case .cannotBeConfirmed, .folderInPlaceOfReceipt, .replacedBeforeInstall, .replacedBeforeBackup,
-             .replacedDuringInstall: "exit 0"
+             .replacedDuringInstall, .replacedAfterInstall, .replacedBeforeHelper: "exit 0"
         case .startsSlowly: "\"$1/Contents/MacOS/New\" 300 &"
         case .succeeds: "/bin/rm '\(receipt.path)'"
         }
@@ -352,6 +368,11 @@ struct ReleaseUpdaterTests {
             put_other_app
         fi
         /bin/mv "$@" || exit 1
+        if [[ '\(launch)' == replacedAfterInstall && "$3" == "${app}" && ! -e "${app}.first" ]]; then
+            /usr/bin/touch "${app}.first"
+            /bin/mv "${app}" "${app}.moved"
+            put_other_app
+        fi
         if (( replaces_app )) && [[ '\(launch)' == replacedBeforeInstall ]]; then
             put_other_app
         fi
@@ -365,7 +386,9 @@ struct ReleaseUpdaterTests {
 
         let helper = try ReleaseUpdater.writeInstallHelperForTesting(
             preparedAppURL: newApp,
+            preparedIdentity: try #require(ReleaseUpdater.appIdentity(at: newApp)),
             currentAppURL: installedApp,
+            currentIdentity: try #require(ReleaseUpdater.appIdentity(at: installedApp)),
             workDirectory: workDirectory,
             receiptURL: receipt,
             exitedProcessIdentifier: exitedProcess.processIdentifier,
@@ -373,6 +396,11 @@ struct ReleaseUpdaterTests {
             moveCommandURL: mover,
             launchTimeout: 3
         )
+        if launch == .replacedBeforeHelper {
+            try fileManager.moveItem(at: installedApp, to: directory.appendingPathComponent("previous.app.moved"))
+            try fileManager.createDirectory(at: installedApp, withIntermediateDirectories: true)
+            try "other".write(to: installedApp.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
         process.arguments = [helper.path]
@@ -389,10 +417,10 @@ struct ReleaseUpdaterTests {
             #expect(openedVersions == (launch == .crashesAfterBeingReplaced ? ["new"] : []))
             #expect(process.terminationStatus == 1)
             // Without the old app at hand, there is nothing to keep.
-            #expect(leftovers.count == (launch == .replacedBeforeBackup ? 0 : 1))
-            let backup = launch == .replacedBeforeBackup
-                ? directory.appendingPathComponent("Installed.app.moved/version")
-                : directory.appendingPathComponent(leftovers.first ?? "").appendingPathComponent("Installed.app/version")
+            #expect(leftovers.count == (launch.isReplacedBeforeBackup ? 0 : 1))
+            let backup = launch.isReplacedBeforeBackup
+                ? directory.appendingPathComponent("previous.app.moved/version")
+                : directory.appendingPathComponent(leftovers.first ?? "").appendingPathComponent("previous.app/version")
             #expect(try String(contentsOf: backup, encoding: .utf8) == "old")
             return
         }
@@ -401,6 +429,80 @@ struct ReleaseUpdaterTests {
         #expect(process.terminationStatus == (updateStays ? 0 : 1))
         #expect(fileManager.fileExists(atPath: receipt.path) == (launch == .startsSlowly || launch == .folderInPlaceOfReceipt))
         #expect(leftovers.isEmpty)
+        if launch == .startsSlowly {
+            // Only the app that was installed may confirm that it launched.
+            let identity = ReleaseUpdater.appIdentity(at: installedApp)
+            #expect(!ReleaseUpdater.isReceiptOfOtherApp(at: receipt, identity: identity))
+            #expect(ReleaseUpdater.isReceiptOfOtherApp(at: receipt, identity: "1:2,1:3,"))
+            // By then, no helper waits for it.
+            let later = Date().addingTimeInterval(3_600)
+            #expect(!ReleaseUpdater.isReceiptOfOtherApp(at: receipt, identity: "1:2,1:3,", now: later))
+            // Earlier versions do not write which app they installed.
+            try "installMethod=move".write(to: receipt, atomically: true, encoding: .utf8)
+            #expect(!ReleaseUpdater.isReceiptOfOtherApp(at: receipt, identity: "1:2,1:3,"))
+        }
+    }
+
+    @Test("install helper copies an update from another volume", arguments: [true, false])
+    func installHelperCopiesFromAnotherVolume(launches: Bool) throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-Update-Volume-\(UUID().uuidString)", isDirectory: true)
+        let volume = directory.appendingPathComponent("volume", isDirectory: true)
+        try fileManager.createDirectory(at: volume, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: directory) }
+        let image = directory.appendingPathComponent("volume.dmg").path
+        func run(_ command: String, _ arguments: String...) throws {
+            _ = try ReleaseUpdater.runCommandForTesting(command, arguments: arguments)
+        }
+        try run("/usr/bin/hdiutil", "create", "-size", "8m", "-fs", "HFS+", "-volname", "ATTUpdateTest", image)
+        try run("/usr/bin/hdiutil", "attach", image, "-nobrowse", "-mountpoint", volume.path)
+        defer { try? run("/usr/bin/hdiutil", "detach", volume.path, "-force") }
+
+        let installedApp = directory.appendingPathComponent("incoming.app", isDirectory: true)
+        let newApp = volume.appendingPathComponent("New.app", isDirectory: true)
+        for (app, version) in [(installedApp, "old"), (newApp, "new")] {
+            try fileManager.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+            try Data().write(to: app.appendingPathComponent("Contents/Info.plist"))
+            try version.write(to: app.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        }
+        let receipt = directory.appendingPathComponent("receipt.txt")
+        let copiedReceipt = directory.appendingPathComponent("copied-receipt.txt")
+        let opener = directory.appendingPathComponent("open.zsh")
+        try """
+        #!/bin/zsh
+        [[ "$(<"$1/version")" == old ]] && exit 0
+        /bin/mv '\(receipt.path)' '\(copiedReceipt.path)'
+        exit \(launches ? 0 : 1)
+        """.write(to: opener, atomically: true, encoding: .utf8)
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: opener.path)
+        let exitedProcess = Process()
+        exitedProcess.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try exitedProcess.run()
+        exitedProcess.waitUntilExit()
+
+        let helper = try ReleaseUpdater.writeInstallHelperForTesting(
+            preparedAppURL: newApp,
+            preparedIdentity: try #require(ReleaseUpdater.appIdentity(at: newApp)),
+            currentAppURL: installedApp,
+            currentIdentity: try #require(ReleaseUpdater.appIdentity(at: installedApp)),
+            workDirectory: directory.appendingPathComponent("volume", isDirectory: true),
+            receiptURL: receipt,
+            exitedProcessIdentifier: exitedProcess.processIdentifier,
+            openCommandURL: opener,
+            moveCommandURL: URL(fileURLWithPath: "/bin/mv"),
+            launchTimeout: 3
+        )
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = [helper.path]
+        try process.run()
+        process.waitUntilExit()
+
+        #expect(try String(contentsOf: copiedReceipt, encoding: .utf8).contains("installMethod=copy"))
+        let version = try String(contentsOf: installedApp.appendingPathComponent("version"), encoding: .utf8)
+        #expect(version == (launches ? "new" : "old"))
+        #expect(try !fileManager.contentsOfDirectory(atPath: directory.path).contains { $0.contains("previous-update") })
     }
 
     @Test("updates that cannot run on this Mac are rejected")

@@ -4821,6 +4821,9 @@ public final class FileIndex: @unchecked Sendable {
     private var searchSnapshotRevision: UInt64 = 0
     private var roots: [String] = []
     private var cachedPathMapper: IndexedPathMapper?
+    private var pathMapperRevision = 0
+    /// Saved changes were lost, and no complete scan has replaced them yet.
+    private var lostChangesScanIsDue = false
     private var exclusionRules: FileExclusionRules
     private var optimizedSortColumns = Set(SortColumn.optimizedIndexColumns)
     private var exclusionEvaluationMode: ExclusionEvaluationMode = .compiledQuery
@@ -5407,10 +5410,10 @@ public final class FileIndex: @unchecked Sendable {
             ]
         )
         var completions = completion.map { [$0] } ?? []
-        if structuralDeltaStore.needsFullScan {
+        if structuralDeltaStore.needsFullScan || lock.withLock({ lostChangesScanIsDue }) {
             completions.append { [weak self] succeeded in
                 guard succeeded else { return }
-                self?.structuralDeltaStore.finishFullScan()
+                self?.finishScanAfterLostChanges()
             }
         }
         let rebuildStarted = Date()
@@ -5734,15 +5737,26 @@ public final class FileIndex: @unchecked Sendable {
         )
     }
 
+    /// Call when a root, or a folder or link above it, was replaced or appeared.
+    @_spi(ATTInternal)
+    public func resolveRootsAgain() {
+        lock.withLock {
+            cachedPathMapper = nil
+            pathMapperRevision &+= 1
+        }
+    }
+
     private func currentPathMapper() -> IndexedPathMapper {
-        let state = lock.withLock { (roots: roots, mapper: cachedPathMapper) }
+        let state = lock.withLock { (roots: roots, mapper: cachedPathMapper, revision: pathMapperRevision) }
         if let mapper = state.mapper, mapper.rootPaths == state.roots {
             return mapper
         }
         // Resolving a root touches its volume, so never do it while holding the lock.
         let mapper = IndexedPathMapper(rootPaths: state.roots)
         if mapper.unresolvedRootPaths.isEmpty {
-            lock.withLock { cachedPathMapper = mapper }
+            lock.withLock {
+                if pathMapperRevision == state.revision { cachedPathMapper = mapper }
+            }
         }
         return mapper
     }
@@ -5997,18 +6011,30 @@ public final class FileIndex: @unchecked Sendable {
     /// Finds changes that were saved but could not be read back. The event cursors are
     /// already past them, so only a complete scan can, and it is repeated until it succeeds.
     private func scanAfterLostChanges(retryDelay: TimeInterval = 5) {
-        reconcileIndexedRootsInBackground(activityPresentation: .foreground) { [weak self] succeeded in
-            guard let self else { return }
-            guard !succeeded else {
-                self.structuralDeltaStore.finishFullScan()
-                return
-            }
-            self.indexQueue.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
+        lock.withLock { lostChangesScanIsDue = true }
+        let scanAgainLater: @Sendable () -> Void = { [weak self] in
+            self?.indexQueue.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
                 // A rebuild may have found them meanwhile.
-                guard let self, self.structuralDeltaStore.needsFullScan else { return }
+                guard let self, self.lock.withLock({ self.lostChangesScanIsDue }) else { return }
                 self.scanAfterLostChanges(retryDelay: min(retryDelay * 5, 6 * 60 * 60))
             }
         }
+        let result = reconcileIndexedRootsInBackground(activityPresentation: .foreground) { [weak self] succeeded in
+            if succeeded {
+                self?.finishScanAfterLostChanges()
+            } else {
+                scanAgainLater()
+            }
+        }
+        // These never call the completion.
+        if result == .ignored || result == .coveredByActive {
+            scanAgainLater()
+        }
+    }
+
+    private func finishScanAfterLostChanges() {
+        lock.withLock { lostChangesScanIsDue = false }
+        structuralDeltaStore.finishFullScan()
     }
 
     private func requestBackgroundReconciliation() {
@@ -19284,6 +19310,11 @@ public final class FileIndex: @unchecked Sendable {
                     "error": .errorText(error.localizedDescription)
                 ]
             )
+            // Otherwise every later save would fail to read them too.
+            if (try? structuralDeltaStore.markNeedsFullScan()) != nil {
+                try? structuralDeltaStore.clear()
+                try? fileManager.removeItem(at: residualDeltaURL)
+            }
             return LoadedStructuralSnapshot(
                 snapshot: baseSnapshot,
                 delta: nil,

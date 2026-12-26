@@ -50,7 +50,7 @@ struct InstanceDataDirectoryTests {
         let cursors = try #require(first?.url).appendingPathComponent(InstanceDataDirectory.cursorFileName)
         try "cursors".write(to: cursors, atomically: true, encoding: .utf8)
 
-        let second = InstanceDataDirectory.claim(applicationName: applicationName)
+        let second = try #require(InstanceDataDirectory.claim(applicationName: applicationName))
         #expect(!second.isShared)
         #expect(second.name.hasPrefix("\(applicationName)/"))
         #expect(second.url == supportRoot.appendingPathComponent(second.name, isDirectory: true))
@@ -74,7 +74,7 @@ struct InstanceDataDirectoryTests {
         let crashedURL = try #require(crashed?.url)
         crashed = nil
         #expect(fileManager.fileExists(atPath: crashedURL.path))
-        let fourth = InstanceDataDirectory.claim(applicationName: applicationName)
+        let fourth = try #require(InstanceDataDirectory.claim(applicationName: applicationName))
         #expect(!fileManager.fileExists(atPath: crashedURL.path))
         #expect(fileManager.fileExists(atPath: second.url.path))
         fourth.removeIfTemporary()
@@ -82,12 +82,42 @@ struct InstanceDataDirectoryTests {
         first?.removeIfTemporary()
         #expect(fileManager.fileExists(atPath: cursors.path))
         first = nil
-        #expect(InstanceDataDirectory.claim(applicationName: applicationName).isShared)
+        #expect(InstanceDataDirectory.claim(applicationName: applicationName)?.isShared == true)
 
         // A copy that is about to quit still holds the lock for a moment.
         let held = open(cursors.deletingLastPathComponent().appendingPathComponent("instance.lock").path, O_RDWR | O_EXLOCK)
         #expect(held >= 0)
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { close(held) }
-        #expect(InstanceDataDirectory.claim(applicationName: applicationName, timeout: 20).isShared)
+        #expect(InstanceDataDirectory.claim(applicationName: applicationName, timeout: 20)?.isShared == true)
+    }
+
+    @Test("a copy that cannot have its own folder never shares the one in use")
+    func copyWithoutOwnFolderIsRefused() throws {
+        let fileManager = FileManager.default
+        let supportRoot = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        let shared = supportRoot.appendingPathComponent("App", isDirectory: true)
+        try fileManager.createDirectory(at: shared, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: supportRoot) }
+        // A file in place of the folder for further copies.
+        try "x".write(
+            to: shared.appendingPathComponent(InstanceDataDirectory.instancesFolderName), atomically: true, encoding: .utf8
+        )
+        func claim(otherCopyIsRunning: Bool) -> InstanceDataDirectory? {
+            InstanceDataDirectory.claim(
+                applicationName: "App", otherCopyIsRunning: otherCopyIsRunning, supportRoot: supportRoot
+            )
+        }
+        var first = claim(otherCopyIsRunning: false)
+        #expect(first?.isShared == true)
+        #expect(claim(otherCopyIsRunning: true) == nil)
+        first = nil
+
+        // Without locks, only a copy that runs alone may use the shared folder.
+        let lockFile = shared.appendingPathComponent(InstanceDataDirectory.lockFileName)
+        try fileManager.removeItem(at: lockFile)
+        try fileManager.createDirectory(at: lockFile, withIntermediateDirectories: true)
+        #expect(claim(otherCopyIsRunning: true) == nil)
+        #expect(claim(otherCopyIsRunning: false)?.isShared == true)
     }
 }

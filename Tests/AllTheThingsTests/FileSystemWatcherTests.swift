@@ -287,7 +287,7 @@ struct FileSystemWatcherTests {
         defer { watcher.stop() }
         var paths = Set<String>()
         func start() {
-            watcher.start(roots: [root]) { events in
+            watcher.start(roots: [root], rootsMayHaveMoved: true) { events in
                 if events.contains(where: \.mayIntroduceRoot) { start() }
                 paths.formUnion(events.map(\.path))
             }
@@ -306,6 +306,26 @@ struct FileSystemWatcherTests {
         try await Task.sleep(for: .seconds(1))
         try "x".write(to: nested.appendingPathComponent("File.txt"), atomically: false, encoding: .utf8)
         try await wait(for: root.appendingPathComponent("nested/File.txt").path)
+
+        // The link then leads to another folder that has the same root. That alone causes
+        // no event, but a change of the folder it led to before does.
+        let other = directory.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: other.appendingPathComponent("late/nested"), withIntermediateDirectories: true
+        )
+        paths.removeAll()
+        #expect(rename(try makeLink(to: other, in: directory).path, link.path) == 0)
+        try FileManager.default.moveItem(at: real, to: directory.appendingPathComponent("old"))
+        try await wait(for: root.path)
+        try await Task.sleep(for: .seconds(1))
+        try "x".write(to: other.appendingPathComponent("late/nested/Other.txt"), atomically: false, encoding: .utf8)
+        try await wait(for: root.appendingPathComponent("nested/Other.txt").path)
+    }
+
+    private func makeLink(to destination: URL, in directory: URL) throws -> URL {
+        let link = directory.appendingPathComponent("new-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: destination)
+        return link
     }
 
     @Test("application catalog invalidates for stream-wide control events")

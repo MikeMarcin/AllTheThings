@@ -66,6 +66,8 @@ fi
 
 # Previews stop after a tenth of a second, which sanitizers and a busy computer use up.
 export ATT_PREVIEW_SEARCH_SECONDS="${ATT_PREVIEW_SEARCH_SECONDS:-10}"
+# Tests wait this many times longer for the index, because sanitizers slow it down a lot.
+export ATT_TEST_TIMEOUT_SCALE="${ATT_TEST_TIMEOUT_SCALE:-4}"
 
 cd "${ROOT_DIR}"
 require_command rg

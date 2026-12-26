@@ -1085,6 +1085,7 @@ final class FileSystemWatcher {
         roots: [URL],
         configuration: StreamConfiguration = .interactive,
         sinceWhen requestedSinceWhen: FSEventStreamEventId = FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+        rootsMayHaveMoved: Bool = false,
         eventHandler: @escaping @MainActor @Sendable ([FileSystemEvent]) -> Void
     ) {
         let paths = roots.map { $0.standardizedFileURL.path }
@@ -1095,7 +1096,7 @@ final class FileSystemWatcher {
                paths == rootPaths,
                configuration == streamConfiguration,
                requestedSinceWhen == streamSinceWhen,
-               !unresolvedRootsHaveChanged() {
+               !resolvedRootsHaveChanged(rootsMayHaveMoved: rootsMayHaveMoved) {
                 return
             }
 
@@ -1163,9 +1164,15 @@ final class FileSystemWatcher {
     }
 
     /// A stream reports changes only below the real paths its roots had when it started.
-    private func unresolvedRootsHaveChanged() -> Bool {
-        guard let pathMapper = eventSink?.pathMapper, !pathMapper.unresolvedRootPaths.isEmpty else { return false }
-        return IndexedPathMapper(rootPaths: rootPaths).unresolvedRootPaths != pathMapper.unresolvedRootPaths
+    /// Resolving waits for the volume, so roots that were found stay as they are until an
+    /// event says otherwise.
+    private func resolvedRootsHaveChanged(rootsMayHaveMoved: Bool) -> Bool {
+        guard let pathMapper = eventSink?.pathMapper,
+              rootsMayHaveMoved || !pathMapper.unresolvedRootPaths.isEmpty
+        else {
+            return false
+        }
+        return IndexedPathMapper(rootPaths: rootPaths) != pathMapper
     }
 
     func stop() {

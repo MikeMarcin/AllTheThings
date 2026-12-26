@@ -12,7 +12,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
 
     private let defaults = UserDefaults.standard
     // With no other copy running, the previous one can still be finishing its exit.
-    private lazy var dataDirectory = InstanceDataDirectory.claim(timeout: existingInstance() == nil ? 5 : 0)
+    private lazy var dataDirectory: InstanceDataDirectory = {
+        let otherCopyIsRunning = existingInstance() != nil
+        guard let directory = InstanceDataDirectory.claim(
+            timeout: otherCopyIsRunning ? 0 : 5,
+            otherCopyIsRunning: otherCopyIsRunning
+        ) else {
+            Self.quitWithoutDataDirectory()
+        }
+        return directory
+    }()
     private lazy var fileIndex = FileIndex(
         applicationName: dataDirectory.name,
         loadsSnapshotImmediately: false,
@@ -233,6 +242,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
         FSEventCursorStore.default.flushPendingUpdates()
         DiagnosticLogger.shared.flush()
         dataDirectory.removeIfTemporary()
+    }
+
+    /// Two copies that write to the same index would damage it.
+    private static func quitWithoutDataDirectory() -> Never {
+        MainActor.assumeIsolated {
+            let alert = NSAlert()
+            alert.alertStyle = .critical
+            alert.messageText = "Another copy of AllTheThings is running"
+            alert.informativeText = "This copy could not create an index of its own, so it will quit. Check that the startup disk has free space, or quit the other copy first."
+            alert.addButton(withTitle: "Quit")
+            NSApp.activate()
+            alert.runModal()
+        }
+        exit(EXIT_FAILURE)
     }
 
     private var allowsMultipleInstances: Bool {

@@ -1427,8 +1427,12 @@ struct FileIndexTests {
         let package = SnapshotLayout.packageURL(in: support)
         let orderURL = package.appendingPathComponent(SnapshotLayout.FileName.sizeOrder)
         let createdOrderURL = package.appendingPathComponent(SnapshotLayout.FileName.createdOrder)
-        index.prioritizeSearchOptimization(for: .size)
-        try await waitUntil(timeout: .seconds(30)) { (try? Data(contentsOf: orderURL).isEmpty) == false }
+        // A request is dropped while the index is being replaced. The window repeats it
+        // with every search.
+        try await waitUntil(timeout: .seconds(30)) {
+            index.prioritizeSearchOptimization(for: .size)
+            return (try? Data(contentsOf: orderURL).isEmpty) == false
+        }
         let gate = CompactionGate()
         gate.install(on: index)
         let added = root.appendingPathComponent("b.txt")
@@ -1496,6 +1500,24 @@ struct FileIndexTests {
         repeating.failNextFileSystemLookupsForTesting(path: root.path, count: 3)
         try await waitUntil(timeout: .seconds(40)) { !store.needsFullScan }
         #expect(resultPaths(repeating, "MissedAgain") == [missedAgain.path])
+
+        // The same goes for a journal that only could not be read for a moment.
+        let journal = URL(fileURLWithPath: store.url.path + ".journal")
+        try? fileManager.removeItem(at: store.url)
+        try? fileManager.removeItem(at: journal)
+        try "x".write(to: store.url, atomically: true, encoding: .utf8)
+        try fileManager.setAttributes([.posixPermissions: 0], ofItemAtPath: store.url.path)
+        let unread = root.appendingPathComponent("Unread.txt")
+        try "x".write(to: unread, atomically: true, encoding: .utf8)
+        let recovering = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        recovering.withIndexQueueHeldForTesting {
+            _ = recovering.loadSnapshotInBackground()
+        }
+        recovering.failNextFileSystemLookupsForTesting(path: root.path, count: 3)
+        try await waitUntil(timeout: .seconds(40)) { store.needsFullScan }
+        #expect(store.needsFullScan)
+        try await waitUntil(timeout: .seconds(40)) { !store.needsFullScan }
+        #expect(resultPaths(recovering, "Unread") == [unread.path])
     }
 
     @Test("a scan that temporary errors cut short is reported as incomplete, but not forever")
@@ -4235,12 +4257,12 @@ struct FileIndexTests {
             loadsSnapshotImmediately: false,
             largeOverlayPersistRecordLimit: nil,
             largeOverlayPersistDelay: nil,
-            backgroundRefreshDrainBackoffDelay: 60,
+            backgroundRefreshDrainBackoffDelay: 600,
             backgroundDirectoryScanBudget: 0.01,
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(20)) {
+        try await waitUntil(timeout: .seconds(60)) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.optimizedCount == diagnostics.indexedCount
@@ -4270,7 +4292,7 @@ struct FileIndexTests {
 
         index.promoteBackgroundMaintenance()
         // Shorter than the backoff above, which a missed promotion would wait for.
-        try await waitUntil(timeout: .seconds(50)) {
+        try await waitUntil(timeout: .seconds(120)) {
             let response = index.search(SearchRequest(
                 query: "CreatedDuringCatchup",
                 sort: SortSpec(column: .relevance, ascending: false)
@@ -8611,7 +8633,8 @@ struct FileIndexTests {
         sourceLocation: SourceLocation = #_sourceLocation,
         _ condition: () -> Bool
     ) async throws {
-        let deadline = ContinuousClock.now + timeout
+        let scale = ProcessInfo.processInfo.environment["ATT_TEST_TIMEOUT_SCALE"].flatMap(Int.init) ?? 1
+        let deadline = ContinuousClock.now + timeout * scale
 
         while ContinuousClock.now < deadline {
             if condition() {

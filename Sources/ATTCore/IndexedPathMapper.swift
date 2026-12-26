@@ -8,8 +8,8 @@ import Foundation
 /// whether the file exists: `standardizedFileURL` drops `/private` only for files
 /// that still exist, so a deletion would keep a path that matches nothing.
 @_spi(ATTInternal)
-public struct IndexedPathMapper: Sendable {
-    private struct Alias: Sendable {
+public struct IndexedPathMapper: Equatable, Sendable {
+    private struct Alias: Equatable, Sendable {
         let realPath: String
         let rootPath: String
         /// The root is a link the scanner records without following.

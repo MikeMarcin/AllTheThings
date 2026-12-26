@@ -1681,6 +1681,9 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     private var didRequestInitialSnapshotLoad = false
     private var didRequestInitialRebuild = false
     private var attemptedZeroRowRootRecoveryPaths = Set<String>()
+    /// Changes whenever the recovery starts over, so that older results are ignored.
+    private var zeroRowRootRecoveryID = UUID()
+    private var zeroRowRootRecoveryBackoff = FSEventCatchUpRetryBackoff()
     private var zeroRowRootRecoveryCandidatePaths: [String] = []
     private var zeroRowRootRecoveryCandidateSnapshotRevision: UInt64?
     private nonisolated(unsafe) var pendingZeroRowRootRecoveryWorkItem: DispatchWorkItem?
@@ -5318,6 +5321,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     private func resetZeroRowRootRecoveryState() {
+        zeroRowRootRecoveryID = UUID()
+        zeroRowRootRecoveryBackoff.reset()
         pendingZeroRowRootRecoveryWorkItem?.cancel()
         pendingZeroRowRootRecoveryWorkItem = nil
         attemptedZeroRowRootRecoveryPaths.removeAll(keepingCapacity: false)
@@ -5388,9 +5393,32 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
                 "roots": .pathArray(unattemptedPaths)
             ]
         )
+        let recoveryID = zeroRowRootRecoveryID
         index.reconcileIndexedRootsInBackground(
             rootURLs: unattemptedPaths.map { URL(fileURLWithPath: $0, isDirectory: true) }
-        )
+        ) { [weak self] succeeded in
+            Task { @MainActor [weak self] in
+                guard let self, self.zeroRowRootRecoveryID == recoveryID else { return }
+                if succeeded {
+                    self.zeroRowRootRecoveryBackoff.reset()
+                } else {
+                    self.retryZeroRowRootRecoveryLater(unattemptedPaths)
+                }
+            }
+        }
+    }
+
+    /// Until then, the roots stay marked as attempted, so that other changes of the
+    /// index do not repeat the scan sooner.
+    private func retryZeroRowRootRecoveryLater(_ paths: [String]) {
+        let recoveryID = zeroRowRootRecoveryID
+        DispatchQueue.main.asyncAfter(deadline: .now() + zeroRowRootRecoveryBackoff.nextDelay()) { [weak self] in
+            guard let self, self.zeroRowRootRecoveryID == recoveryID else { return }
+            self.attemptedZeroRowRootRecoveryPaths.subtract(paths)
+            self.zeroRowRootRecoveryCandidateSnapshotRevision = nil
+            self.refreshZeroRowRootRecoveryCandidatesIfNeeded(stats: self.indexStats)
+            self.scheduleZeroRowRootRecoveryIfNeeded()
+        }
     }
 
     private func pathsIncludingReadableZeroRowRecoveryCandidates(_ paths: [String]) -> [String] {
@@ -5434,8 +5462,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             // Without a cursor, the next catch-up reconciles everything.
             switch index.currentStats().phase {
             case .ready: retryFSEventCatchUpLater()
-            case .failed: retryIndexBuildLater(build)
-            default: runPendingFSEventCatchUpIfNeeded(stats: indexStats)
+            // A change that is being indexed already says nothing about the build.
+            default: retryIndexBuildLater(build)
             }
             return
         }
@@ -5596,7 +5624,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         runFSEventsBackedReconciliation(roots: roots)
     }
 
-    private func startWatchingIfNeeded() {
+    private func startWatchingIfNeeded(rootsMayHaveMoved: Bool = false) {
         guard AppSettings.indexingSetupCompleted(defaults: defaults), !indexedRoots.isEmpty else {
             rawFSEventFilterDebounce?.cancel()
             rawFSEventFilterDebounce = nil
@@ -5615,7 +5643,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         // The live stream must not replay the same persisted cursor on the main actor.
         watcher.start(
             roots: indexedRoots,
-            configuration: energyMode.watcherConfiguration
+            configuration: energyMode.watcherConfiguration,
+            rootsMayHaveMoved: rootsMayHaveMoved
         ) { @MainActor @Sendable [weak self] events in
             self?.coalesceFSEvents(events)
         }
@@ -5931,7 +5960,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         }
 
         if events.contains(where: \.mayIntroduceRoot) {
-            startWatchingIfNeeded()
+            index.resolveRootsAgain()
+            startWatchingIfNeeded(rootsMayHaveMoved: true)
         }
 
         pendingRawFSEventCount += events.count

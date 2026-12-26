@@ -107,6 +107,7 @@ final class ReleaseUpdater {
         case commandFailed(command: String, status: Int32, output: String)
         case codeSignatureInvalid(URL, OSStatus)
         case installPathNotWritable(URL)
+        case installedAppChanged(URL)
         case helperLaunchFailed(Error)
 
         var errorDescription: String? {
@@ -146,6 +147,8 @@ final class ReleaseUpdater {
                 return "The downloaded app failed code signature verification: \(url.lastPathComponent) (\(ReleaseUpdater.securityErrorDescription(status)))."
             case .installPathNotWritable(let url):
                 return "AllTheThings cannot replace the app at \(url.path). Move it to a writable folder, such as /Applications for your user account, then try again."
+            case .installedAppChanged(let url):
+                return "The app at \(url.path) was replaced or moved after it was opened. Quit AllTheThings, open it again, then try again."
             case .helperLaunchFailed(let error):
                 return "Could not start the installer: \(error.localizedDescription)"
             }
@@ -383,6 +386,8 @@ final class ReleaseUpdater {
     private var deferredRelease: GitHubRelease?
     /// The version that the last update should have installed but did not.
     private var failedInstallVersion: String?
+    /// Tells this app from another one that is put at the same path later.
+    private let launchIdentity = ReleaseUpdater.appIdentity(at: Bundle.main.bundleURL)
     private var isPresentingAlert = false
 
     var automaticallyChecksForUpdates: Bool {
@@ -420,7 +425,7 @@ final class ReleaseUpdater {
 
     private func recordCompletedInstallIfNeeded() {
         let currentVersion = currentBundleVersion()
-        let receipt = Self.loadInstallReceipt()
+        let receipt = Self.loadInstallReceipt(at: Self.installReceiptURL())
         guard let summary = completePendingInstallTelemetry(
             currentVersion: currentVersion,
             completedAt: Date(),
@@ -475,10 +480,38 @@ final class ReleaseUpdater {
     /// this version started, so that it can remove the previous one. A version that
     /// crashes earlier leaves the record to the one that is restored.
     func confirmLaunch() {
-        recordCompletedInstallIfNeeded()
-        // Unlike `removeItem`, this never removes a folder and its contents.
-        unlink(Self.installReceiptURL().path)
+        let receiptURL = Self.installReceiptURL()
+        // Another copy may start while the helper waits for the updated one.
+        if !Self.isReceiptOfOtherApp(at: receiptURL, identity: launchIdentity) {
+            recordCompletedInstallIfNeeded()
+            // Unlike `removeItem`, this never removes a folder and its contents.
+            unlink(receiptURL.path)
+        }
         presentDeferredAlerts()
+    }
+
+    /// Only a recent receipt counts, because no helper waits for long. Helpers of
+    /// earlier versions do not write which app they installed.
+    nonisolated static func isReceiptOfOtherApp(at url: URL, identity: String?, now: Date = Date()) -> Bool {
+        guard let identity,
+              let installed = loadInstallReceipt(at: url)?["appIdentity"],
+              let written = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        else {
+            return false
+        }
+        return installed != identity && abs(now.timeIntervalSince(written)) < 600
+    }
+
+    /// The volume and file numbers of the bundle and its Info.plist, or nil without both.
+    /// The install helper builds the same text.
+    nonisolated static func appIdentity(at url: URL) -> String? {
+        var identity = ""
+        for path in [url.path, url.appendingPathComponent("Contents/Info.plist").path] {
+            var info = stat()
+            guard lstat(path, &info) == 0 else { return nil }
+            identity += "\(info.st_dev):\(info.st_ino),"
+        }
+        return identity
     }
 
     private func completePendingInstallTelemetry(
@@ -869,6 +902,9 @@ final class ReleaseUpdater {
                 throw UpdateError.missingBundleIdentifier(currentAppURL)
             }
 
+            guard let preparedIdentity = Self.appIdentity(at: prepared.appURL) else {
+                throw UpdateError.appBundleNotFound
+            }
             let validationStartedAt = Date()
             let downloadedVersion = try await Task.detached(priority: .userInitiated) {
                 try Self.validatePreparedApp(
@@ -885,13 +921,18 @@ final class ReleaseUpdater {
             )
 
             try Self.preflightInstallPermissions(currentAppURL: currentAppURL)
+            guard let launchIdentity, Self.appIdentity(at: currentAppURL) == launchIdentity else {
+                throw UpdateError.installedAppChanged(currentAppURL)
+            }
 
             try Task.checkCancellation()
             progressWindowController?.disableCancellation()
             progressWindowController?.updateStatus("Installing and restarting...")
             let helperURL = try Self.writeInstallHelper(
                 preparedAppURL: prepared.appURL,
+                preparedIdentity: preparedIdentity,
                 currentAppURL: currentAppURL,
+                currentIdentity: launchIdentity,
                 workDirectory: prepared.workDirectory,
                 receiptURL: Self.installReceiptURL()
             )
@@ -1192,7 +1233,9 @@ final class ReleaseUpdater {
 
     private nonisolated static func writeInstallHelper(
         preparedAppURL: URL,
+        preparedIdentity: String,
         currentAppURL: URL,
+        currentIdentity: String,
         workDirectory: URL,
         receiptURL: URL,
         processIdentifier: Int32 = ProcessInfo.processInfo.processIdentifier,
@@ -1206,7 +1249,9 @@ final class ReleaseUpdater {
         set -euo pipefail
 
         app_path=\(shellQuoted(currentAppURL.path))
+        previous_identity=\(shellQuoted(currentIdentity))
         new_app=\(shellQuoted(preparedAppURL.path))
+        installed_identity=\(shellQuoted(preparedIdentity))
         work_dir=\(shellQuoted(workDirectory.path))
         receipt_path=\(shellQuoted(receiptURL.path))
         receipt_dir=\(shellQuoted(receiptURL.deletingLastPathComponent().path))
@@ -1216,9 +1261,12 @@ final class ReleaseUpdater {
         log_path="${work_dir}/install.log"
         wait_deadline=$(( $(/bin/date +%s) + 15 ))
 
-        # Tells an app from another item put at the same path.
+        # Tells an app from another item put at the same path. Empty for anything else.
         app_identity() {
-            /usr/bin/stat -f %d:%i "$1" "$1/Contents/Info.plist" 2>/dev/null || true
+            local identity
+            if identity="$(/usr/bin/stat -n -f '%d:%i,' "$1" "$1/Contents/Info.plist" 2>/dev/null)"; then
+                print -r -- "${identity}"
+            fi
         }
 
         # Moves the app with an identity to a free path on the same volume. If anything
@@ -1237,6 +1285,9 @@ final class ReleaseUpdater {
             if [[ "$(app_identity "${target}/${source:t}")" == "${identity}" ]]; then
                 # A folder that appeared at the target took the app in.
                 misplaced="${target}/${source:t}"
+            elif [[ "${target}" == "${app_path}" ]]; then
+                # Another item took the place of the app after the move. It stays there.
+                return 1
             fi
             # Otherwise, another item took the place of the source and was moved instead.
             if [[ -e "${source}" || -L "${source}" ]] || ! "${move_command}" -n "${misplaced}" "${source}"; then
@@ -1249,7 +1300,6 @@ final class ReleaseUpdater {
             [[ -e "${app_path}" || -L "${app_path}" ]]
         }
 
-        previous_identity="$(app_identity "${app_path}")"
         keeps_private_dir=0
 
         {
@@ -1276,8 +1326,8 @@ final class ReleaseUpdater {
 
             # Only this script uses this folder, so everything but the app path is private.
             private_dir="$(/usr/bin/mktemp -d "${app_path}.previous-update-XXXXXX")"
-            backup_path="${private_dir}/${app_path:t}"
-            copied_app="${private_dir}/new.app"
+            backup_path="${private_dir}/previous.app"
+            copied_app="${private_dir}/incoming.app"
             failed_app="${private_dir}/failed.app"
 
             remove_private_dir() {
@@ -1295,7 +1345,7 @@ final class ReleaseUpdater {
             replacement_started=$(/bin/date +%s)
             install_method="copy"
             installed=0
-            installed_identity="$(app_identity "${new_app}")"
+            /usr/bin/xattr -dr com.apple.quarantine "${new_app}" 2>/dev/null || true
             new_device=$(/usr/bin/stat -f %d "${new_app}" 2>/dev/null || true)
             target_device=$(/usr/bin/stat -f %d "${private_dir}" 2>/dev/null || true)
             if [[ -n "${new_device}" && "${new_device}" == "${target_device}" ]]; then
@@ -1303,9 +1353,9 @@ final class ReleaseUpdater {
                     install_method="move"
                     installed=1
                 fi
-            fi
-
-            if (( installed == 0 )) && ! app_is_present && /usr/bin/ditto "${new_app}" "${copied_app}"; then
+            elif ! app_is_present && [[ "$(app_identity "${new_app}")" == "${installed_identity}" ]] \\
+                && /usr/bin/ditto "${new_app}" "${copied_app}" \\
+                && [[ "$(app_identity "${new_app}")" == "${installed_identity}" ]]; then
                 installed_identity="$(app_identity "${copied_app}")"
                 if move_app "${copied_app}" "${app_path}" "${installed_identity}"; then
                     installed=1
@@ -1334,7 +1384,6 @@ final class ReleaseUpdater {
                 exit 1
             fi
 
-            /usr/bin/xattr -dr com.apple.quarantine "${app_path}" 2>/dev/null || true
             replacement_finished=$(/bin/date +%s)
             receipt_tmp="${receipt_path}.tmp.$$"
             /bin/mkdir -p "${receipt_dir}" 2>/dev/null || true
@@ -1342,7 +1391,8 @@ final class ReleaseUpdater {
             # Without a receipt, nothing would tell whether the updated app launched.
             # A folder in its place would take the receipt in without an error.
             if [[ -d "${receipt_path}" ]] || ! {
-                print -rl -- "installMethod=${install_method}" "replacementDuration=${replacement_duration}" \
+                print -rl -- "installMethod=${install_method}" "replacementDuration=${replacement_duration}" \\
+                    "appIdentity=${installed_identity}" \\
                     > "${receipt_tmp}" && /bin/mv "${receipt_tmp}" "${receipt_path}"
             }; then
                 echo "The install receipt could not be written; restoring the previous version"
@@ -1350,7 +1400,8 @@ final class ReleaseUpdater {
                 restore_previous_app
                 exit 1
             fi
-            if ! "${open_command}" "${app_path}"; then
+            if [[ "$(app_identity "${app_path}")" != "${installed_identity}" ]] \\
+                || ! "${open_command}" "${app_path}"; then
                 echo "The updated app did not open; restoring the previous version"
                 /bin/rm -f "${receipt_path}" || true
                 restore_previous_app
@@ -1731,8 +1782,8 @@ final class ReleaseUpdater {
             .appendingPathComponent("update-install-receipt.txt", isDirectory: false)
     }
 
-    private nonisolated static func loadInstallReceipt(fileManager: FileManager = .default) -> [String: String]? {
-        guard let contents = try? String(contentsOf: installReceiptURL(fileManager: fileManager), encoding: .utf8) else {
+    private nonisolated static func loadInstallReceipt(at url: URL) -> [String: String]? {
+        guard let contents = try? String(contentsOf: url, encoding: .utf8) else {
             return nil
         }
 
@@ -1969,7 +2020,9 @@ final class ReleaseUpdater {
     ) throws -> String {
         let helperURL = try writeInstallHelper(
             preparedAppURL: preparedAppURL,
+            preparedIdentity: "1:2,1:3,",
             currentAppURL: currentAppURL,
+            currentIdentity: "1:4,1:5,",
             workDirectory: workDirectory,
             receiptURL: workDirectory.appendingPathComponent("receipt.txt")
         )
@@ -1978,7 +2031,9 @@ final class ReleaseUpdater {
 
     nonisolated static func writeInstallHelperForTesting(
         preparedAppURL: URL,
+        preparedIdentity: String,
         currentAppURL: URL,
+        currentIdentity: String,
         workDirectory: URL,
         receiptURL: URL,
         exitedProcessIdentifier: Int32,
@@ -1988,7 +2043,9 @@ final class ReleaseUpdater {
     ) throws -> URL {
         try writeInstallHelper(
             preparedAppURL: preparedAppURL,
+            preparedIdentity: preparedIdentity,
             currentAppURL: currentAppURL,
+            currentIdentity: currentIdentity,
             workDirectory: workDirectory,
             receiptURL: receiptURL,
             processIdentifier: exitedProcessIdentifier,

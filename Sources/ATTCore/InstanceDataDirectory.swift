@@ -32,11 +32,13 @@ public final class InstanceDataDirectory {
 
     /// The claim lasts as long as the returned object, and ends with the process.
     /// `timeout` is how long to wait for a copy that may be about to quit.
+    /// Returns nil when another copy uses the shared folder and this one cannot have its own.
     public static func claim(
         applicationName: String = "AllTheThings",
         timeout: TimeInterval = 0,
+        otherCopyIsRunning: Bool = false,
         supportRoot: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-    ) -> InstanceDataDirectory {
+    ) -> InstanceDataDirectory? {
         let root = supportRoot ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         let shared = root.appendingPathComponent(applicationName, isDirectory: true)
         let instances = shared.appendingPathComponent(instancesFolderName, isDirectory: true)
@@ -47,7 +49,13 @@ public final class InstanceDataDirectory {
             sharedLock = lock(shared)
         }
         removeUnusedInstances(in: instances)
-        if case .inUse = sharedLock {
+        switch sharedLock {
+        case .acquired(let descriptor):
+            return InstanceDataDirectory(name: applicationName, url: shared, isShared: true, lockDescriptor: descriptor)
+        case .unavailable where !otherCopyIsRunning:
+            // Some network volumes have no locks. One copy alone does not need any.
+            return InstanceDataDirectory(name: applicationName, url: shared, isShared: true, lockDescriptor: nil)
+        case .inUse, .unavailable:
             // A copy that starts at the same time can remove the new folder as unused.
             for _ in 0..<5 {
                 let folderName = UUID().uuidString
@@ -61,10 +69,8 @@ public final class InstanceDataDirectory {
                     lockDescriptor: descriptor
                 )
             }
+            return nil
         }
-        // Without locks, as on some network volumes, copies cannot be told apart.
-        let descriptor: Int32? = if case .acquired(let descriptor) = sharedLock { descriptor } else { nil }
-        return InstanceDataDirectory(name: applicationName, url: shared, isShared: true, lockDescriptor: descriptor)
     }
 
     /// Call when the app quits. The next copy to start does this for one that crashed.

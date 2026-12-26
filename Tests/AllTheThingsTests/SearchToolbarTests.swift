@@ -867,9 +867,9 @@ struct SearchToolbarTests {
         #expect(controller.window?.isVisible == false)
     }
 
-    @Test("a first build that could not read any folder is repeated")
+    @Test("a first build that could not read any folder is repeated", .serialized, arguments: [false, true])
     @MainActor
-    func unreadableFirstBuildIsRepeated() async throws {
+    func unreadableFirstBuildIsRepeated(updatesAtOnce: Bool) async throws {
         let (defaults, suiteName) = try makeDefaults()
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let root = FileManager.default.temporaryDirectory
@@ -877,6 +877,13 @@ struct SearchToolbarTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try "one".write(to: root.appendingPathComponent("Repeated.swift"), atomically: true, encoding: .utf8)
+        let folder = root.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        if updatesAtOnce {
+            for number in 0..<500 {
+                try Data().write(to: folder.appendingPathComponent("Other\(number).txt"))
+            }
+        }
         AppSettings.saveIndexedRoots([root], defaults: defaults)
         AppSettings.markIndexingSetupCompleted(defaults: defaults)
 
@@ -893,13 +900,22 @@ struct SearchToolbarTests {
             ), maxResults: 10).results.map(\.record.name))
         }
         func wait(until condition: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(40)
+            // Without a window, a scan can pause for a minute.
+            let deadline = ContinuousClock.now + .seconds(150)
             while ContinuousClock.now < deadline, !condition() {
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
-        try await wait { index.currentStats().phase == .failed }
-        #expect(index.currentStats().phase == .failed)
+        if updatesAtOnce {
+            // The next update has already started when the window learns of the failure.
+            try await wait { index.currentStats().isIndexing }
+            index.update(paths: [folder.path])
+            let deadline = ContinuousClock.now + .seconds(2)
+            while ContinuousClock.now < deadline, !index.currentStats().isUpdating { usleep(100) }
+        } else {
+            try await wait { index.currentStats().phase == .failed }
+            #expect(index.currentStats().phase == .failed)
+        }
         // A change that is indexed first does not stand for the rest of the folder.
         try "two".write(to: root.appendingPathComponent("RepeatedLater.swift"), atomically: true, encoding: .utf8)
         try await wait { names().contains("Repeated.swift") }
