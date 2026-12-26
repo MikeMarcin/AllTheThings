@@ -65,9 +65,9 @@ struct InstanceDataDirectoryTests {
         let third = try add("Shared3.txt")
         try await update(secondIndex, third)
         secondIndex.persistSnapshotForTesting()
-        #expect(names(FileIndex(applicationName: applicationName)) == ["Shared1.txt", "Shared2.txt"])
+        #expect(names(.reopenedWithoutScan(applicationName: applicationName)) == ["Shared1.txt", "Shared2.txt"])
         try await update(firstIndex, third)
-        #expect(names(FileIndex(applicationName: applicationName)) == ["Shared1.txt", "Shared2.txt", "Shared3.txt"])
+        #expect(names(.reopenedWithoutScan(applicationName: applicationName)) == ["Shared1.txt", "Shared2.txt", "Shared3.txt"])
 
         // A copy that quits removes its clone, and one that crashed is cleaned up later.
         var crashed: InstanceDataDirectory? = InstanceDataDirectory.claim(applicationName: applicationName)

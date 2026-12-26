@@ -477,7 +477,7 @@ struct FileIndexTests {
                 && diagnostics.optimizedCount == diagnostics.indexedCount
         }
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let reloadedPaths = allIndexedPaths(in: reloaded)
         #expect(reloadedPaths == allIndexedPaths(in: index))
     }
@@ -1351,7 +1351,7 @@ struct FileIndexTests {
         }
         expectFinalState(index)
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         expectFinalState(reloaded)
     }
 
@@ -1399,7 +1399,7 @@ struct FileIndexTests {
         )
 
         for _ in 0..<2 {
-            let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+            let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
             #expect(resultPaths(reloaded, "Base").isEmpty)
             #expect(!fileManager.fileExists(atPath: residualURL.path))
         }
@@ -2114,7 +2114,7 @@ struct FileIndexTests {
         #expect(afterPersist.completedSnapshotRebuilds == before.completedSnapshotRebuilds)
         #expect(recorder.snapshot().contains { $0.phase == .saving })
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let reloadedDiagnostics = reloaded.currentDiagnostics()
         #expect(reloadedDiagnostics.recordStoreKind == .overlay)
         #expect(reloadedDiagnostics.overlayCount == 1)
@@ -2621,7 +2621,7 @@ struct FileIndexTests {
             .appendingPathComponent(StructuralDeltaStore.fileName)
             .path))
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(reloaded.currentDiagnostics().recordStoreKind == .overlay)
         #expect(reloaded.currentDiagnostics().optimizedCount == reloaded.currentDiagnostics().indexedCount)
         let preview = reloaded.search(
@@ -2722,7 +2722,7 @@ struct FileIndexTests {
             sort: SortSpec(column: .relevance, ascending: false)
         ), maxResults: 10).results.contains { $0.record.path == addedFile.path })
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(reloaded.currentDiagnostics().recordStoreKind == .overlay)
         #expect(reloaded.search(SearchRequest(
             query: "ForegroundDelta",
@@ -2825,7 +2825,7 @@ struct FileIndexTests {
                 && !index.hasPendingDurabilityForTesting()
         }
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let response = reloaded.search(
             SearchRequest(
                 query: "DebtMustPersist",
@@ -2906,7 +2906,7 @@ struct FileIndexTests {
         try await waitUntil { ancestorCompletion.isMarked }
         #expect(!allIndexedPaths(in: index).contains(onlyChild.path))
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let reloadedPaths = allIndexedPaths(in: reloaded)
         #expect(!reloadedPaths.contains(folder.path))
         #expect(!reloadedPaths.contains(originalFile.path))
@@ -2967,7 +2967,7 @@ struct FileIndexTests {
                 && diagnostics.activeIndexJobs == 0
         }
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let response = reloaded.search(SearchRequest(
             query: "Updated",
             sort: SortSpec(column: .relevance, ascending: false)
@@ -5022,7 +5022,7 @@ struct FileIndexTests {
         defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
         let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
         func savedNames() -> Set<String> {
-            let saved = FileIndex(applicationName: applicationName)
+            let saved = FileIndex.reopenedWithoutScan(applicationName: applicationName)
             return Set(saved.search(SearchRequest(
                 query: "name:Saved",
                 sort: SortSpec(column: .name, ascending: true)
@@ -5148,7 +5148,7 @@ struct FileIndexTests {
 
         try permissions(0o700)
         try await waitUntil(timeout: .seconds(60)) { laterSaved.isMarked }
-        let saved = FileIndex(applicationName: applicationName)
+        let saved = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(saved.search(SearchRequest(
             query: "name:SavedLater", sort: SortSpec(column: .name, ascending: true)
         ), maxResults: 10).totalMatches == 1)
@@ -5189,7 +5189,7 @@ struct FileIndexTests {
         try await waitUntil(timeout: .seconds(30)) { outcomes.values.count == 2 }
         #expect(outcomes.values["found"] == true)
         #expect(names(in: index) == ["FoundOne.swift", "FoundTwo.swift"])
-        #expect(names(in: FileIndex(applicationName: applicationName)) == ["FoundOne.swift", "FoundTwo.swift"])
+        #expect(names(in: FileIndex.reopenedWithoutScan(applicationName: applicationName)) == ["FoundOne.swift", "FoundTwo.swift"])
     }
 
     @Test("search applies name sort to small result sets")
@@ -5345,7 +5345,7 @@ struct FileIndexTests {
         let createdOrderURL = packageURL.appendingPathComponent(SnapshotLayout.FileName.createdOrder)
         try Data().write(to: createdOrderURL)
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         reloaded.setExactEmptyQuerySortLimitForTesting(100)
         let response = reloaded.search(SearchRequest(
             query: "",
@@ -5423,7 +5423,7 @@ struct FileIndexTests {
         index.updateOptimizedSortColumns([.name, .modified, .size, .created])
         try await waitUntil(timeout: .seconds(30)) { index.hasOptimizedSortOrderForTesting(.created) }
         #expect(index.currentDiagnostics().recordStoreKind == .overlay)
-        let reloaded = FileIndex(applicationName: applicationName)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(reloaded.hasOptimizedSortOrderForTesting(.size))
     }
 
@@ -5451,7 +5451,7 @@ struct FileIndexTests {
         let createdOrderURL = packageURL.appendingPathComponent(SnapshotLayout.FileName.createdOrder)
         try Data().write(to: createdOrderURL)
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(reloaded.allOptimizedSortColumns().contains(.created))
         #expect(fileSize(at: createdOrderURL) == 0)
 
@@ -5496,7 +5496,7 @@ struct FileIndexTests {
         #expect(response.results.map(\.record.path) == expectedPaths)
         #expect(index.currentDiagnostics().virtualRowCount > 0)
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let reloadedResponse = reloaded.search(SearchRequest(
             query: "",
             sort: SortSpec(column: .path, ascending: true),
@@ -6285,7 +6285,7 @@ struct FileIndexTests {
             roots: [URL(fileURLWithPath: rootPath, isDirectory: true)]
         )
         index.persistSnapshotForTesting()
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
 
         let response = reloaded.search(SearchRequest(
             query: "NeedleFolder",
@@ -6419,7 +6419,7 @@ struct FileIndexTests {
         }
         index.replaceRecordsForTesting(literalRecords + unrelatedRecords)
         index.persistSnapshotForTesting()
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
 
         for optimizedColumns: Set<SortColumn> in [Set(SortColumn.optimizedIndexColumns), [.name, .modified]] {
             reloaded.updateOptimizedSortColumns(optimizedColumns)
@@ -6645,7 +6645,7 @@ struct FileIndexTests {
         records.append(makeRecord(path: target))
         index.replaceRecordsForTesting(records)
         index.persistSnapshotForTesting()
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         for query in [filename, filename + "\""] {
             for sortColumn in [SortColumn.relevance, .name, .modified, .path, .size] {
                 for mode in [SearchMode.interactivePreview, .complete] {
@@ -6732,7 +6732,7 @@ struct FileIndexTests {
         ])
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let diagnostics = reloaded.currentDiagnostics()
 
         #expect(diagnostics.recordStoreKind == .mapped)
@@ -6771,7 +6771,7 @@ struct FileIndexTests {
         index.completePathGramIndexForTesting()
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let diagnostics = reloaded.currentDiagnostics()
 
         #expect(diagnostics.recordStoreKind == .mapped)
@@ -6848,7 +6848,7 @@ struct FileIndexTests {
         let packageURL = SnapshotLayout.packageURL(in: supportDirectory)
         try FileManager.default.removeItem(at: packageURL.appendingPathComponent(SnapshotLayout.FileName.modifiedOrder))
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let diagnostics = reloaded.currentDiagnostics()
         #expect(diagnostics.indexedCount == 1)
         #expect(diagnostics.recordStoreKind == .mapped)
@@ -6881,7 +6881,7 @@ struct FileIndexTests {
         let packageURL = SnapshotLayout.packageURL(in: supportDirectory)
         try Data().write(to: packageURL.appendingPathComponent(SnapshotLayout.FileName.namePostings))
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let diagnostics = reloaded.currentDiagnostics()
         #expect(diagnostics.indexedCount == 1)
         #expect(diagnostics.recordStoreKind == .mapped)
@@ -6930,7 +6930,7 @@ struct FileIndexTests {
         )
         #expect((componentMarkerAttributes[.size] as? NSNumber)?.intValue ?? -1 == 0)
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let response = reloaded.search(SearchRequest(
             query: "test",
             sort: SortSpec(column: .size, ascending: false)
@@ -7454,6 +7454,9 @@ struct FileIndexTests {
             return !index.currentStats().isIndexing
                 && diagnostics.recordStoreKind == .mapped
                 && diagnostics.optimizedCount == diagnostics.indexedCount
+                // The path index is added in the background, as a revision of its own.
+                && diagnostics.pathGramTotalRowCount > 0
+                && diagnostics.pathGramCoveredRowCount == diagnostics.pathGramTotalRowCount
         }
 
         let before = index.currentDiagnostics()
@@ -7643,7 +7646,7 @@ struct FileIndexTests {
         #expect(response.results.contains { $0.record.path == retainedFile.path })
         #expect(!response.results.contains { $0.record.path == deletedFile.path })
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let reloadedDiagnostics = reloaded.currentDiagnostics()
         #expect(reloadedDiagnostics.recordStoreKind == .overlay)
         #expect(reloadedDiagnostics.virtualRowCount > 0)
@@ -7733,7 +7736,7 @@ struct FileIndexTests {
         index.replaceRecordsForTesting([hiddenParent, hiddenChild, visibleChild])
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
 
         var response = reloaded.search(SearchRequest(
             query: "Child",
@@ -8195,7 +8198,7 @@ struct FileIndexTests {
         let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
         index.replaceRecordsForTesting(records)
         index.persistSnapshotForTesting()
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(!reloaded.currentDiagnostics().pathGramIndexEnabled)
 
         let previewResponse = reloaded.search(SearchRequest(
@@ -8258,7 +8261,7 @@ struct FileIndexTests {
         #expect(optimizedCompleteResponse.executionProfile.scannedRowCount <= recordCount)
 
         index.persistSnapshotForTesting()
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(!reloaded.currentDiagnostics().pathGramIndexEnabled)
 
         let previewResponse = reloaded.search(SearchRequest(
@@ -8306,7 +8309,7 @@ struct FileIndexTests {
         index.replaceRecordsForTesting(records)
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(!reloaded.currentDiagnostics().pathGramIndexEnabled)
 
         let previewResponse = reloaded.search(SearchRequest(
@@ -8362,7 +8365,7 @@ struct FileIndexTests {
         index.replaceRecordsForTesting(records)
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(!reloaded.currentDiagnostics().pathGramIndexEnabled)
 
         let response = reloaded.search(SearchRequest(
@@ -8604,7 +8607,7 @@ struct FileIndexTests {
         index.addPathGramShardForTesting(range: 1..<4)
         verify(index)
         index.persistSnapshotForTesting()
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         verify(reloaded)
     }
 

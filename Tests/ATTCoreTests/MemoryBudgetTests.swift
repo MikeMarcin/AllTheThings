@@ -375,7 +375,7 @@ struct MemoryBudgetTests {
         index.replaceRecordsForTesting(records)
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(reloaded.currentStats().indexedCount == records.count)
         #expect(reloaded.currentDiagnostics().recordStoreKind == .mapped)
         #expect(reloaded.currentDiagnostics().mappedByteSize > 0)
@@ -790,7 +790,7 @@ struct MemoryBudgetTests {
         #expect(legacyComponentByteCount == 0)
         #expect(try fileSize(at: componentSupplementURL, fileManager: fileManager) == 0)
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let diagnostics = reloaded.currentDiagnostics()
 
         #expect(diagnostics.schemaVersion == SnapshotLayout.schemaVersion)
@@ -845,7 +845,7 @@ struct MemoryBudgetTests {
             try fileManager.removeItem(at: supplementURL)
         }
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let ancestorResponse = reloaded.search(SearchRequest(
             query: "catalog",
             sort: SortSpec(column: .name, ascending: true),
@@ -878,7 +878,7 @@ struct MemoryBudgetTests {
         try JSONEncoder().encode(manifest).write(to: packageURL.appendingPathComponent(SnapshotLayout.FileName.manifest))
         try Data([1, 2, 3]).write(to: packageURL.appendingPathComponent(SnapshotLayout.FileName.records))
 
-        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let index = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(index.currentStats().indexedCount == 0)
         #expect(!FileManager.default.fileExists(atPath: packageURL.path))
     }
@@ -1009,7 +1009,7 @@ struct MemoryBudgetTests {
         #expect(!index.currentDiagnostics().pathGramIndexEnabled)
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let diagnostics = reloaded.currentDiagnostics()
         #expect(diagnostics.recordStoreKind == .mapped)
         #expect(!diagnostics.pathGramIndexEnabled)
@@ -1059,7 +1059,7 @@ struct MemoryBudgetTests {
         #expect(!index.currentDiagnostics().pathGramIndexEnabled)
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         let diagnostics = reloaded.currentDiagnostics()
         #expect(diagnostics.recordStoreKind == .mapped)
         #expect(!diagnostics.pathGramIndexEnabled)
@@ -1114,7 +1114,7 @@ struct MemoryBudgetTests {
         #expect(!index.currentDiagnostics().pathGramIndexEnabled)
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(reloaded.currentDiagnostics().recordStoreKind == .mapped)
         #expect(!reloaded.currentDiagnostics().pathGramIndexEnabled)
 
@@ -1169,7 +1169,7 @@ struct MemoryBudgetTests {
         #expect(!index.currentDiagnostics().pathGramIndexEnabled)
         index.persistSnapshotForTesting()
 
-        let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
+        let reloaded = FileIndex.reopenedWithoutScan(applicationName: applicationName)
         #expect(reloaded.currentDiagnostics().recordStoreKind == .mapped)
         #expect(!reloaded.currentDiagnostics().pathGramIndexEnabled)
 
