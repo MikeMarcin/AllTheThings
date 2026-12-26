@@ -686,6 +686,127 @@ struct SearchToolbarTests {
         #expect(table.numberOfRows == 1)
     }
 
+    @Test("Return opens a result of the typed query, not of the rows still shown")
+    @MainActor
+    func returnWaitsForResultsOfTheTypedQuery() async throws {
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let index = FileIndex(applicationName: suiteName, loadsSnapshotImmediately: false)
+        defer { try? FileManager.default.removeItem(at: index.dataDirectoryURL) }
+        index.replaceRecordsForTesting(["Alpha.swift", "Beta.swift"].map { name in
+            let path = "/tmp/att-return/\(name)"
+            return FileRecord(
+                id: FileRecord.stableID(for: path), path: path, name: name,
+                directoryPath: "/tmp/att-return", fileExtension: "swift", sizeBytes: 1,
+                modifiedTime: 0, createdTime: nil, isDirectory: false, isHidden: false,
+                volumeName: "Test", normalizedName: name.lowercased(), normalizedPath: path.lowercased()
+            )
+        })
+        let controller = SearchWindowController(index: index, defaults: defaults)
+        defer { controller.close() }
+        let viewController = try #require(controller.window?.contentViewController as? SearchViewController)
+        var openedNames: [String] = []
+        viewController.openFile = { url in
+            openedNames.append(url.lastPathComponent)
+            return true
+        }
+        let table = try #require(tableViews(in: viewController.view).first { !($0 is SearchHistoryTableView) })
+        let searchField = try #require(textFields(in: viewController.view).compactMap { $0 as? SearchQueryField }.first)
+        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        #expect(controller.window?.makeFirstResponder(searchField) == true)
+        let editor = try #require(searchField.currentEditor() as? NSTextView)
+        func type(_ text: String) {
+            editor.selectAll(nil)
+            editor.insertText(text, replacementRange: editor.selectedRange)
+        }
+        func pressReturn() {
+            _ = viewController.control(
+                searchField, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:))
+            )
+        }
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while ContinuousClock.now < deadline, !condition() {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        type("alpha")
+        try await wait { table.numberOfRows == 1 }
+        #expect(table.numberOfRows == 1)
+
+        type("beta")
+        pressReturn()
+        #expect(openedNames.isEmpty)
+        try await wait { !openedNames.isEmpty }
+        #expect(openedNames == ["Beta.swift"])
+
+        // Typing on cancels the request.
+        type("alpha")
+        pressReturn()
+        type("beta")
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(openedNames == ["Beta.swift"])
+        pressReturn()
+        try await wait { openedNames.count == 2 }
+        #expect(openedNames == ["Beta.swift", "Beta.swift"])
+
+        // Column headers also send the double action.
+        #expect(table.clickedRow == -1)
+        _ = table.target?.perform(table.doubleAction, with: table)
+        #expect(openedNames.count == 2)
+    }
+
+    @Test("the index is built, saved and watched while the window stays closed")
+    @MainActor
+    func indexIsBuiltAndWatchedWhileTheWindowStaysClosed() async throws {
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(suiteName, isDirectory: true).standardizedFileURL
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "one".write(to: root.appendingPathComponent("ClosedOne.swift"), atomically: true, encoding: .utf8)
+        AppSettings.saveIndexedRoots([root], defaults: defaults)
+        AppSettings.markIndexingSetupCompleted(defaults: defaults)
+
+        let index = FileIndex(applicationName: suiteName, loadsSnapshotImmediately: false)
+        defer { try? FileManager.default.removeItem(at: index.dataDirectoryURL) }
+        func savedCursor() -> UInt64? {
+            FSEventCursorStore(url: index.dataDirectoryURL.appendingPathComponent("fsevents-cursors.json"))
+                .eventID(for: root.path)
+        }
+        func indexedNames() -> Set<String> {
+            Set(index.search(SearchRequest(
+                query: "name:Closed", sort: SortSpec(column: .name, ascending: true)
+            ), maxResults: 10).results.map(\.record.name))
+        }
+        func wait(until condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(20)
+            while ContinuousClock.now < deadline, !condition() {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+        }
+
+        let controller = SearchWindowController(index: index, defaults: defaults)
+        defer { controller.close() }
+        var cursorDuringBuild: UInt64?
+        index.withIndexQueueHeldForTesting {
+            controller.startIndexingWithoutWindow()
+            // Snapshot loading waits for the index queue, so nothing is saved yet.
+            cursorDuringBuild = savedCursor()
+        }
+        #expect(cursorDuringBuild == nil)
+        try await wait { savedCursor() != nil }
+        #expect(savedCursor() != nil)
+        #expect(indexedNames() == ["ClosedOne.swift"])
+
+        try "two".write(to: root.appendingPathComponent("ClosedTwo.swift"), atomically: true, encoding: .utf8)
+        try await wait { indexedNames().count == 2 }
+        #expect(indexedNames() == ["ClosedOne.swift", "ClosedTwo.swift"])
+        #expect(controller.window?.isVisible == false)
+    }
+
     @Test("search timing presentation stays available independent of query text")
     func searchTimingPresentationStaysAvailableIndependentOfQueryText() {
         #expect(SearchWindowPresentation.shownResultsText(

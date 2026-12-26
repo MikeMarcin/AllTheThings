@@ -1085,7 +1085,7 @@ private final class PassthroughTitlebarLabel: NSTextField {
     }
 }
 
-private final class SearchViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate, NSToolbarDelegate, NSToolbarItemValidation, NSMenuItemValidation {
+final class SearchViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuDelegate, NSToolbarDelegate, NSToolbarItemValidation, NSMenuItemValidation {
     private enum Palette {
         static let searchBandBackground = NSColor(name: nil) { appearance in
             if appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua {
@@ -1527,6 +1527,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         queue: DispatchQueue(label: "att.search.preview", qos: .userInteractive)
     )
     private let explanationQueue = DispatchQueue(label: "att.search.explain", qos: .utility)
+    /// Tests replace this to see what would open.
+    var openFile: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
     private let fileActionQueue = DispatchQueue(label: "att.file-actions", qos: .userInitiated)
     private var pathsBeingTrashed = Set<String>()
     private let fseventFilterQueue = DispatchQueue(label: "att.fsevents.filter", qos: .utility)
@@ -7189,7 +7191,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         guard !records.isEmpty else { return }
         index.recordFileAction(.open)
         var failedRecords: [FileRecord] = []
-        for record in records where !NSWorkspace.shared.open(record.url) {
+        for record in records where !openFile(record.url) {
             failedRecords.append(record)
         }
         logFileAction(

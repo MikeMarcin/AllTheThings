@@ -4812,6 +4812,18 @@ struct FileIndexTests {
         try await waitUntil(timeout: .seconds(20)) { reconciled.values.count == 1 }
         #expect(reconciled.values == ["done": true])
         #expect(savedNames() == ["SavedOne.swift", "SavedTwo.swift", "SavedThree.swift"])
+
+        // A reconciliation that a rebuild replaces reports that it did not finish.
+        let replaced = OperationOutcomes()
+        try "four".write(to: root.appendingPathComponent("SavedFour.swift"), atomically: true, encoding: .utf8)
+        let rebuilt = OperationOutcomes()
+        index.withIndexQueueHeldForTesting {
+            #expect(index.reconcileIndexedRootsInBackground { replaced.record("first", $0) } == .started)
+            index.replaceRootsAndRebuild([root], mode: .fresh) { rebuilt.record("rebuild", $0) }
+        }
+        try await waitUntil(timeout: .seconds(20)) { replaced.values.count == 1 && rebuilt.values.count == 1 }
+        #expect(replaced.values == ["first": false])
+        #expect(rebuilt.values == ["rebuild": true])
     }
 
     @Test("search applies name sort to small result sets")

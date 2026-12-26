@@ -116,14 +116,26 @@ FSEvents refresh pipeline
 
 The core is isolated in `Sources/ATTCore` so the mmap snapshot and refresh-overlay backend can evolve without rewriting the AppKit table experience.
 
+## Index Storage
+
+The index lives in the application support directory:
+
+- `filename-index-v8.attindex` is the memory-mapped snapshot package: record rows, path lookup data, search postings, and sorted orders.
+- `filename-index-structural-delta-v1.bin` and its `.journal` hold the changes since that snapshot. The journal is an append-only log, so a file change is saved without rewriting the snapshot.
+- `fsevents-cursors.json` holds, for each root, the last file system event whose changes are saved.
+
+A delta names the snapshot it belongs to and is ignored for any other snapshot.
+
+**Compaction.** When the delta grows large, the index writes a new snapshot that contains it. Indexes with more than 200,000 records build the new package on a separate queue while updates and searches continue. Changes that arrive in the meantime are written into the package as `residualDelta.bin` before it replaces the old one, so no moment exists in which a crash loses them. If another writer installs a snapshot first, the new package is discarded.
+
+**Event cursors.** A cursor advances only after the index that contains its changes is saved. A fresh build removes the cursors of its roots when it starts and sets them when the new index is on disk. If a build is interrupted, the next launch resumes its checkpoint and catches up from the start of that build, or reconciles everything when there is no checkpoint. A catch-up that fails leaves the cursors alone and is repeated after 5 seconds, then with growing delays up to 30 minutes.
+
+**Paths.** File system events and requests can name a file through a symbolic link or with other letter case. `IndexedPathMapper` turns such paths into the spelling under which the root was indexed.
+
 ## Current Limits
 
-This is a working MVP, not the final high-performance engine described in the product design.
-
-- The initial crawler uses Foundation APIs rather than `getattrlistbulk`.
-- The saved snapshot is a v6 `filename-index-v6.attindex` package with mapped record rows, string/path lookup data, visibility sidecars, component namespace rows, and persisted search structures.
-- Search scores lightweight record views and only materializes `FileRecord` values for returned rows, with persisted indexes and sorted orders for common fast paths.
-- FSEvents are treated as dirty-path refresh signals, but there is not yet a WAL or full reconciliation scheduler.
+- The crawler reads directories with `readdir` and `lstat` rather than `getattrlistbulk`.
+- Search returns at most 2,000 rows.
 - Full Disk Access status is informational and conservative; indexing behavior has not been overhauled around macOS privacy prompts yet.
 
 ## Memory Diagnostics
