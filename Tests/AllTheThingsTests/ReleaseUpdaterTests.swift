@@ -245,10 +245,10 @@ struct ReleaseUpdaterTests {
         )
 
         #expect(contents.contains("/usr/bin/stat -f %d"))
-        #expect(contents.contains("/bin/mv \"${new_app}\" \"${app_path}\""))
-        #expect(contents.contains("/usr/bin/ditto \"${new_app}\" \"${app_path}\""))
+        #expect(contents.contains("move_app \"${new_app}\" \"${app_path}\""))
+        #expect(contents.contains("/usr/bin/ditto \"${new_app}\" \"${copied_app}\""))
         #expect(contents.contains("replacementDuration="))
-        #expect(contents.contains("/bin/mv \"${backup_path}\" \"${app_path}\""))
+        #expect(contents.contains("move_app \"${backup_path}\" \"${app_path}\""))
         #expect(!contents.contains("-force"))
         _ = try ReleaseUpdater.runCommandForTesting(
             "/bin/zsh",
@@ -260,6 +260,8 @@ struct ReleaseUpdaterTests {
         case refused, crashes, cannotBeConfirmed, folderInPlaceOfReceipt, startsSlowly, succeeds
         /// It crashes too, but by then another app has taken its place.
         case crashesAfterBeingReplaced
+        /// Another app takes the place of the old one before the update is installed.
+        case replacedBeforeInstall
 
         var opensUpdate: Bool { self != .cannotBeConfirmed && self != .folderInPlaceOfReceipt }
     }
@@ -302,7 +304,7 @@ struct ReleaseUpdaterTests {
         case .crashes: "\"$1/Contents/MacOS/New\" 1 &"
         case .crashesAfterBeingReplaced:
             "\"$1/Contents/MacOS/New\" 1 & /bin/sleep 0.3; /bin/mv \"$1\" \"$1.moved\"; /bin/mkdir \"$1\"; print -n other > \"$1/version\""
-        case .cannotBeConfirmed, .folderInPlaceOfReceipt: "exit 0"
+        case .cannotBeConfirmed, .folderInPlaceOfReceipt, .replacedBeforeInstall: "exit 0"
         case .startsSlowly: "\"$1/Contents/MacOS/New\" 300 &"
         case .succeeds: "/bin/rm '\(receipt.path)'"
         }
@@ -316,6 +318,17 @@ struct ReleaseUpdaterTests {
         """.write(to: opener, atomically: true, encoding: .utf8)
         try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: opener.path)
 
+        let mover = directory.appendingPathComponent("mv.zsh")
+        try """
+        #!/bin/zsh
+        /bin/mv "$@" || exit 1
+        if [[ '\(launch)' == replacedBeforeInstall && "$1" == '\(installedApp.path)' ]]; then
+            /bin/mkdir "$1"
+            print -n other > "$1/version"
+        fi
+        """.write(to: mover, atomically: true, encoding: .utf8)
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: mover.path)
+
         let exitedProcess = Process()
         exitedProcess.executableURL = URL(fileURLWithPath: "/usr/bin/true")
         try exitedProcess.run()
@@ -328,6 +341,7 @@ struct ReleaseUpdaterTests {
             receiptURL: receipt,
             exitedProcessIdentifier: exitedProcess.processIdentifier,
             openCommandURL: opener,
+            moveCommandURL: mover,
             launchTimeout: 3
         )
         let process = Process()
@@ -337,12 +351,13 @@ struct ReleaseUpdaterTests {
         process.waitUntilExit()
 
         let version = try String(contentsOf: installedApp.appendingPathComponent("version"), encoding: .utf8)
-        let openedVersions = try String(contentsOf: opened, encoding: .utf8).split(separator: "\n")
+        let openedVersions = ((try? String(contentsOf: opened, encoding: .utf8)) ?? "").split(separator: "\n")
         let leftovers = try fileManager.contentsOfDirectory(atPath: directory.path)
             .filter { $0.contains("previous-update") }
-        if launch == .crashesAfterBeingReplaced {
+        if launch == .crashesAfterBeingReplaced || launch == .replacedBeforeInstall {
             #expect(version == "other")
-            #expect(openedVersions == ["new"])
+            #expect(try fileManager.contentsOfDirectory(atPath: installedApp.path) == ["version"])
+            #expect(openedVersions == (launch == .replacedBeforeInstall ? [] : ["new"]))
             #expect(process.terminationStatus == 1)
             #expect(leftovers.count == 1)
             let backup = directory.appendingPathComponent(leftovers.first ?? "").appendingPathComponent("version")

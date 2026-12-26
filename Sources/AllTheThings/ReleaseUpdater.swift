@@ -1197,6 +1197,7 @@ final class ReleaseUpdater {
         receiptURL: URL,
         processIdentifier: Int32 = ProcessInfo.processInfo.processIdentifier,
         openCommandURL: URL = URL(fileURLWithPath: "/usr/bin/open"),
+        moveCommandURL: URL = URL(fileURLWithPath: "/bin/mv"),
         launchTimeout: Int = 60
     ) throws -> URL {
         let helperURL = workDirectory.appendingPathComponent("install-update.zsh", isDirectory: false)
@@ -1210,6 +1211,7 @@ final class ReleaseUpdater {
         receipt_path=\(shellQuoted(receiptURL.path))
         receipt_dir=\(shellQuoted(receiptURL.deletingLastPathComponent().path))
         open_command=\(shellQuoted(openCommandURL.path))
+        move_command=\(shellQuoted(moveCommandURL.path))
         pid=\(processIdentifier)
         backup_path="${app_path}.previous-update-$(date +%Y%m%d%H%M%S)"
         log_path="${work_dir}/install.log"
@@ -1237,51 +1239,83 @@ final class ReleaseUpdater {
                 exit 1
             fi
 
-            if [[ -e "${backup_path}" ]]; then
-                /bin/rm -rf "${backup_path}"
-            fi
+            while [[ -e "${backup_path}" || -L "${backup_path}" ]]; do
+                backup_path+="+"
+            done
 
-            if [[ -e "${app_path}" ]]; then
-                /bin/mv "${app_path}" "${backup_path}"
+            # Tells an app from another item put at the same path.
+            app_identity() {
+                /usr/bin/stat -f %d:%i "$1" "$1/Contents/Info.plist" 2>/dev/null || true
+            }
+
+            # Moves an app within a volume. If another item is at the target, both stay.
+            move_app() {
+                local identity="$(app_identity "$1")"
+                if [[ -z "${identity}" || -e "$2" || -L "$2" ]] || ! "${move_command}" "$1" "$2"; then
+                    return 1
+                fi
+                if [[ "$(app_identity "$2")" != "${identity}" ]]; then
+                    # A folder that appeared at the target meanwhile took the app in.
+                    if [[ "$(app_identity "$2/${1:t}")" == "${identity}" ]]; then
+                        "${move_command}" "$2/${1:t}" "$1" || true
+                    fi
+                    return 1
+                fi
+            }
+
+            if [[ -e "${app_path}" || -L "${app_path}" ]]; then
+                "${move_command}" "${app_path}" "${backup_path}"
             fi
 
             replacement_started=$(/bin/date +%s)
             install_method="copy"
             installed=0
+            installed_identity=""
             new_device=$(/usr/bin/stat -f %d "${new_app}" 2>/dev/null || true)
             target_device=$(/usr/bin/stat -f %d "${app_path:h}" 2>/dev/null || true)
             if [[ -n "${new_device}" && "${new_device}" == "${target_device}" ]]; then
-                if /bin/mv "${new_app}" "${app_path}"; then
+                installed_identity="$(app_identity "${new_app}")"
+                if move_app "${new_app}" "${app_path}"; then
                     install_method="move"
                     installed=1
                 fi
             fi
 
             if (( installed == 0 )); then
-                if [[ -e "${app_path}" || -L "${app_path}" ]]; then
-                    echo "Another item was put at ${app_path}; it and the previous version at ${backup_path} are kept"
-                    exit 1
-                fi
-                if /usr/bin/ditto "${new_app}" "${app_path}"; then
-                    installed=1
+                copied_app="${backup_path}.new"
+                if [[ ! -e "${copied_app}" && ! -L "${copied_app}" ]]; then
+                    if /usr/bin/ditto "${new_app}" "${copied_app}"; then
+                        installed_identity="$(app_identity "${copied_app}")"
+                        if move_app "${copied_app}" "${app_path}"; then
+                            installed=1
+                        fi
+                    fi
+                    /bin/rm -rf "${copied_app}"
                 fi
             fi
 
-            # Tells the installed app from another one put at the same path later.
-            app_identity() {
-                /usr/bin/stat -f %d:%i "${app_path}" "${app_path}/Contents/Info.plist" 2>/dev/null || true
-            }
-            installed_identity="$(app_identity)"
-
             restore_previous_app() {
-                if [[ "$(app_identity)" != "${installed_identity}" && ( -e "${app_path}" || -L "${app_path}" ) ]]; then
-                    echo "Another item was put at ${app_path}; it and the previous version at ${backup_path} are kept"
-                    return 0
+                local failed_app="${backup_path}.failed"
+                if [[ -e "${app_path}" || -L "${app_path}" ]]; then
+                    # Only the app installed above is removed, and only once it is out of the way.
+                    if [[ "$(app_identity "${app_path}")" != "${installed_identity}" ]] \
+                        || ! move_app "${app_path}" "${failed_app}"; then
+                        echo "Another item is at ${app_path}; the previous version is kept at ${backup_path}"
+                        return 0
+                    fi
+                    if [[ "$(app_identity "${failed_app}")" != "${installed_identity}" ]]; then
+                        move_app "${failed_app}" "${app_path}" || true
+                        echo "Another item is at ${app_path}; the previous version is kept at ${backup_path}"
+                        return 0
+                    fi
+                    /bin/rm -rf "${failed_app}"
                 fi
                 if [[ -d "${backup_path}" ]]; then
-                    /bin/rm -rf "${app_path}"
-                    /bin/mv "${backup_path}" "${app_path}"
-                    "${open_command}" "${app_path}" || true
+                    if move_app "${backup_path}" "${app_path}"; then
+                        "${open_command}" "${app_path}" || true
+                    else
+                        echo "Another item is at ${app_path}; the previous version is kept at ${backup_path}"
+                    fi
                 fi
             }
 
@@ -1940,6 +1974,7 @@ final class ReleaseUpdater {
         receiptURL: URL,
         exitedProcessIdentifier: Int32,
         openCommandURL: URL,
+        moveCommandURL: URL,
         launchTimeout: Int
     ) throws -> URL {
         try writeInstallHelper(
@@ -1949,6 +1984,7 @@ final class ReleaseUpdater {
             receiptURL: receiptURL,
             processIdentifier: exitedProcessIdentifier,
             openCommandURL: openCommandURL,
+            moveCommandURL: moveCommandURL,
             launchTimeout: launchTimeout
         )
     }

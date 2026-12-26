@@ -5432,10 +5432,10 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         activeIndexBuild = nil
         guard succeeded else {
             // Without a cursor, the next catch-up reconciles everything.
-            if index.currentStats().phase == .ready {
-                retryFSEventCatchUpLater()
-            } else {
-                runPendingFSEventCatchUpIfNeeded(stats: indexStats)
+            switch index.currentStats().phase {
+            case .ready: retryFSEventCatchUpLater()
+            case .failed: retryIndexBuildLater(build)
+            default: runPendingFSEventCatchUpIfNeeded(stats: indexStats)
             }
             return
         }
@@ -5464,12 +5464,31 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     private func retryFSEventCatchUpLater() {
         ensureFSEventCatchUpCursorBarrier()
         pendingFSEventCatchUpRoots = indexedRoots
+        scheduleIndexRetry { $0.runPendingFSEventCatchUpIfNeeded(stats: $0.indexStats) }
+    }
+
+    /// Repeats a build that left nothing to search, such as when no folder could be read.
+    private func retryIndexBuildLater(_ build: IndexBuild) {
+        scheduleIndexRetry { controller in
+            guard
+                controller.activeIndexBuild == nil,
+                !controller.indexStats.isIndexing,
+                controller.index.currentStats().phase == .failed
+            else {
+                controller.runPendingFSEventCatchUpIfNeeded(stats: controller.indexStats)
+                return
+            }
+            controller.startIndexBuild(mode: .fresh, baselineEventID: build.baselineEventID)
+        }
+    }
+
+    private func scheduleIndexRetry(_ retry: @escaping @MainActor (SearchViewController) -> Void) {
         fseventCatchUpRetryWorkItem?.cancel()
         let delay = fseventCatchUpRetryBackoff.nextDelay()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.fseventCatchUpRetryWorkItem = nil
-            self.runPendingFSEventCatchUpIfNeeded(stats: self.indexStats)
+            retry(self)
         }
         fseventCatchUpRetryWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
@@ -7317,7 +7336,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
-    private static func deduplicatedTrashTargets(_ records: [FileRecord]) -> [FileRecord] {
+    private static func deduplicatedChosenFiles(_ records: [FileRecord]) -> [FileRecord] {
         let sorted = records.sorted { lhs, rhs in
             if lhs.path.count != rhs.path.count {
                 return lhs.path.count < rhs.path.count
@@ -7347,8 +7366,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         var failures: [(record: FileRecord, message: String)] = []
     }
 
-    /// The file that was at a path when the user chose it.
-    struct TrashTarget: Sendable {
+    /// The file that was at a path when the user chose it for an action that comes later.
+    struct ChosenFile: Sendable {
         let record: FileRecord
         private let identity: Identity?
 
@@ -7373,7 +7392,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     /// Requests wait for earlier ones, and another file can take a path meanwhile.
-    nonisolated static func moveToTrash(_ targets: [TrashTarget]) -> TrashOutcome {
+    nonisolated static func moveToTrash(_ targets: [ChosenFile]) -> TrashOutcome {
         var outcome = TrashOutcome()
         for target in targets {
             guard target.isStillInPlace else {
@@ -7394,13 +7413,13 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     @objc private func moveSelectedToTrash(_ sender: Any?) {
-        let records = Self.deduplicatedTrashTargets(beginFileAction())
+        let records = Self.deduplicatedChosenFiles(beginFileAction())
             .filter { !pathsBeingTrashed.contains($0.path) }
         guard !records.isEmpty else { return }
         pathsBeingTrashed.formUnion(records.map(\.path))
 
         // The Trash of another volume can take long to answer.
-        let targets = records.map(TrashTarget.init)
+        let targets = records.map(ChosenFile.init)
         fileActionQueue.async { [weak self] in
             let outcome = Self.moveToTrash(targets)
             DispatchQueue.main.async { [weak self] in
@@ -7460,6 +7479,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
     @objc private func renameSelected(_ sender: Any?) {
         guard let record = beginFileAction().first else { return }
+        let chosenFile = ChosenFile(record: record)
 
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
         field.stringValue = record.name
@@ -7474,7 +7494,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
         let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
             guard response == .alertFirstButtonReturn else { return }
-            self?.rename(record: record, to: field.stringValue)
+            self?.rename(chosenFile, to: field.stringValue)
         }
 
         if let window = view.window {
@@ -7484,7 +7504,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         }
     }
 
-    private func rename(record: FileRecord, to rawName: String) {
+    private func rename(_ chosenFile: ChosenFile, to rawName: String) {
+        let record = chosenFile.record
         let newName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !newName.isEmpty, newName != record.name else { return }
         guard !newName.contains("/") else {
@@ -7514,6 +7535,19 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             presentError(
                 "Could not rename item.",
                 informativeText: "Other items are still being moved to the Trash. Try again when that is done."
+            )
+            return
+        }
+        guard chosenFile.isStillInPlace else {
+            logFileAction(
+                "renameRejected",
+                records: [record],
+                level: .warning,
+                extraFields: ["reason": .publicString("replaced")]
+            )
+            presentError(
+                "Could not rename item.",
+                informativeText: "\"\(record.name)\" was moved or replaced before it could be renamed."
             )
             return
         }

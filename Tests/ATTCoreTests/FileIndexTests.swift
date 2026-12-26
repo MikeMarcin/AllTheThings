@@ -4257,7 +4257,8 @@ struct FileIndexTests {
         #expect(progressAfterDuplicate.requiresFollowUp)
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(20)) {
+        // Shorter than the backoff above, which a missed promotion would wait for.
+        try await waitUntil(timeout: .seconds(50)) {
             let response = index.search(SearchRequest(
                 query: "CreatedDuringCatchup",
                 sort: SortSpec(column: .relevance, ascending: false)
@@ -5114,6 +5115,44 @@ struct FileIndexTests {
         #expect(saved.search(SearchRequest(
             query: "name:SavedLater", sort: SortSpec(column: .name, ascending: true)
         ), maxResults: 10).totalMatches == 1)
+    }
+
+    @Test("a folder that is missing during a build is indexed once it appears", arguments: [true, false])
+    func missingRootIsIndexedOnceItAppears(reconciles: Bool) async throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true).standardizedFileURL
+        let present = directory.appendingPathComponent("present", isDirectory: true)
+        let missing = directory.appendingPathComponent("missing", isDirectory: true)
+        try fileManager.createDirectory(at: present, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: directory) }
+        try "one".write(to: present.appendingPathComponent("FoundOne.swift"), atomically: true, encoding: .utf8)
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        func names(in index: FileIndex) -> [String] {
+            index.search(SearchRequest(
+                query: "name:Found", sort: SortSpec(column: .name, ascending: true)
+            ), maxResults: 10).results.map(\.record.name)
+        }
+        let outcomes = OperationOutcomes()
+        index.replaceRootsAndRebuild([present, missing, present], mode: .fresh) { outcomes.record("rebuild", $0) }
+        try await waitUntil(timeout: .seconds(30)) { outcomes.values.count == 1 }
+        #expect(outcomes.values == ["rebuild": true])
+        #expect(index.allRoots().map(\.path) == [present.path, missing.path])
+        #expect(names(in: index) == ["FoundOne.swift"])
+
+        try fileManager.createDirectory(at: missing, withIntermediateDirectories: true)
+        try "two".write(to: missing.appendingPathComponent("FoundTwo.swift"), atomically: true, encoding: .utf8)
+        if reconciles {
+            #expect(index.reconcileIndexedRootsInBackground { outcomes.record("found", $0) } == .started)
+        } else {
+            index.update(paths: [missing.path]) { outcomes.record("found", true) }
+        }
+        try await waitUntil(timeout: .seconds(30)) { outcomes.values.count == 2 }
+        #expect(outcomes.values["found"] == true)
+        #expect(names(in: index) == ["FoundOne.swift", "FoundTwo.swift"])
+        #expect(names(in: FileIndex(applicationName: applicationName)) == ["FoundOne.swift", "FoundTwo.swift"])
     }
 
     @Test("search applies name sort to small result sets")

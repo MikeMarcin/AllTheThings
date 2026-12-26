@@ -802,7 +802,7 @@ struct SearchToolbarTests {
             modifiedTime: 0, createdTime: nil, isDirectory: false, isHidden: false,
             volumeName: "Test", normalizedName: "chosen.txt", normalizedPath: chosen.path.lowercased()
         )
-        let target = SearchViewController.TrashTarget(record: record)
+        let target = SearchViewController.ChosenFile(record: record)
         #expect(target.isStillInPlace)
         try fileManager.moveItem(at: chosen, to: directory.appendingPathComponent("Renamed.txt"))
         try fileManager.moveItem(at: other, to: chosen)
@@ -814,7 +814,7 @@ struct SearchToolbarTests {
 
         // A file that was already gone names nothing that could be moved.
         try fileManager.removeItem(at: chosen)
-        #expect(!SearchViewController.TrashTarget(record: record).isStillInPlace)
+        #expect(!SearchViewController.ChosenFile(record: record).isStillInPlace)
     }
 
     @Test("the index is built, saved and watched while the window stays closed")
@@ -865,6 +865,38 @@ struct SearchToolbarTests {
         try await wait { indexedNames().count == 2 }
         #expect(indexedNames() == ["ClosedOne.swift", "ClosedTwo.swift"])
         #expect(controller.window?.isVisible == false)
+    }
+
+    @Test("a first build that could not read any folder is repeated")
+    @MainActor
+    func unreadableFirstBuildIsRepeated() async throws {
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(suiteName, isDirectory: true).standardizedFileURL
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "one".write(to: root.appendingPathComponent("Repeated.swift"), atomically: true, encoding: .utf8)
+        AppSettings.saveIndexedRoots([root], defaults: defaults)
+        AppSettings.markIndexingSetupCompleted(defaults: defaults)
+
+        let index = FileIndex(applicationName: suiteName, loadsSnapshotImmediately: false)
+        defer { try? FileManager.default.removeItem(at: index.dataDirectoryURL) }
+        index.failNextFileSystemLookupsForTesting(path: root.path, count: 3)
+        let controller = SearchWindowController(index: index, defaults: defaults)
+        defer { controller.close() }
+        controller.startIndexingWithoutWindow()
+
+        var failed = false
+        let deadline = ContinuousClock.now + .seconds(40)
+        while ContinuousClock.now < deadline, index.currentStats().indexedCount == 0 {
+            failed = failed || index.currentStats().phase == .failed
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(failed)
+        #expect(index.search(SearchRequest(
+            query: "name:Repeated", sort: SortSpec(column: .name, ascending: true)
+        ), maxResults: 10).totalMatches == 1)
     }
 
     @Test("search timing presentation stays available independent of query text")

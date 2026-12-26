@@ -21384,16 +21384,11 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
+    /// Keeps folders that are missing now, such as those on a disk that is not connected.
+    /// They have no rows until then, but changes in them have to be accepted later.
     private func canonicalizedRoots(_ urls: [URL]) -> [URL] {
         var seen = Set<String>()
-        return urls.compactMap { url in
-            let standardized = url.standardizedFileURL
-            guard fileManager.fileExists(atPath: standardized.path), !seen.contains(standardized.path) else {
-                return nil
-            }
-            seen.insert(standardized.path)
-            return standardized
-        }
+        return urls.map(\.standardizedFileURL).filter { seen.insert($0.path).inserted }
     }
 
     private static func path(_ path: String, isWithin prefix: String) -> Bool {
