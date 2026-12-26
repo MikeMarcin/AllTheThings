@@ -835,6 +835,22 @@ struct FSEventCursorCommitGate {
     }
 }
 
+/// How long to wait before repeating a file system catch-up that failed.
+struct FSEventCatchUpRetryBackoff {
+    private static let delays: [TimeInterval] = [5, 30, 120, 600, 1_800]
+    private var failureCount = 0
+
+    mutating func nextDelay() -> TimeInterval {
+        let delay = Self.delays[min(failureCount, Self.delays.count - 1)]
+        failureCount += 1
+        return delay
+    }
+
+    mutating func reset() {
+        failureCount = 0
+    }
+}
+
 enum SearchSortPersistence {
     static let sortColumnKey = "ATTSortColumn"
     static let sortAscendingKey = "ATTSortAscending"
@@ -991,6 +1007,13 @@ final class SearchWindowController: NSWindowController {
     func suppressNextSearchFieldFocusOnAppear() {
         guard let viewController = window?.contentViewController as? SearchViewController else { return }
         viewController.suppressNextSearchFieldFocusOnAppear()
+    }
+
+    /// Loads and watches the index while the window stays closed.
+    @MainActor
+    func startIndexingWithoutWindow() {
+        guard let viewController = window?.contentViewController as? SearchViewController else { return }
+        viewController.startIndexingWhileWindowIsClosed()
     }
 
     @MainActor
@@ -1495,7 +1518,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     private let index: FileIndex
-    private let fseventCursorStore = FSEventCursorStore.default
+    private let fseventCursorStore: FSEventCursorStore
     private lazy var watcher = FileSystemWatcher()
     private lazy var applicationWatcher = FileSystemWatcher()
     private lazy var fseventReconciler = FSEventReconciliationCoordinator(cursorStore: fseventCursorStore)
@@ -1504,6 +1527,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         queue: DispatchQueue(label: "att.search.preview", qos: .userInteractive)
     )
     private let explanationQueue = DispatchQueue(label: "att.search.explain", qos: .utility)
+    private let fileActionQueue = DispatchQueue(label: "att.file-actions", qos: .userInitiated)
+    private var pathsBeingTrashed = Set<String>()
     private let fseventFilterQueue = DispatchQueue(label: "att.fsevents.filter", qos: .utility)
     private let applicationSearchCatalog = ApplicationSearchCatalog()
     private let defaults: UserDefaults
@@ -1562,6 +1587,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     private var pendingExplanationKeys = Set<ExplanationCacheKey>()
     private var scheduledSearchSignature: SearchSignature?
     private var displayedSearchSignature: SearchSignature?
+    /// The search whose first result opens as soon as its final response arrives.
+    private var pendingOpenSignature: SearchSignature?
     private var displayedSearchSnapshotRevision: UInt64?
     private var statusPreviewSearchText: String?
     private var searchHistory: SearchHistory
@@ -1610,8 +1637,18 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         let cursorEpoch: UInt64
     }
 
-    private var activeFSEventScopedCatchUpBaseline: ScopedFSEventCatchUpBaseline?
-    private var queuedFSEventScopedCatchUpBaseline: ScopedFSEventCatchUpBaseline?
+    /// Identifies the index reconciliation that the running catch-up waits for.
+    private var activeFSEventCatchUpReconcileID: UUID?
+    private var fseventCatchUpRetryBackoff = FSEventCatchUpRetryBackoff()
+    private nonisolated(unsafe) var fseventCatchUpRetryWorkItem: DispatchWorkItem?
+    private struct IndexBuild {
+        let id: UUID
+        let rootPaths: [String]
+        /// The event ID from which the saved index must catch up, if it is known.
+        var baselineEventID: UInt64?
+    }
+
+    private var activeIndexBuild: IndexBuild?
     private var memoryStatusTask: Task<Void, Never>?
     private var memoryStatusText = ProcessMemoryFormatter.label(for: ProcessMemorySampler.currentUsage())
     private var processResourceTask: Task<Void, Never>?
@@ -1797,6 +1834,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             maximumEntryCount: searchHistoryRetention.maximumEntryCount
         )
         self.highlightsSearchText = defaults.bool(forKey: AppSettings.highlightSearchTextKey)
+        self.fseventCursorStore = FSEventCursorStore.store(inDataDirectory: index.dataDirectoryURL)
         self.showsHiddenFiles = defaults.bool(forKey: AppSettings.showHiddenFilesKey)
         self.statusFooterMode = AppSettings.statusFooterMode(defaults: defaults)
         self.appFontFamilyName = AppSettings.appFontFamilyName(defaults: defaults)
@@ -1821,6 +1859,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         rawFSEventFilterDebounce = nil
         eventDebounce?.cancel()
         eventDebounce = nil
+        fseventCatchUpRetryWorkItem?.cancel()
         memoryStatusTask?.cancel()
         processResourceTask?.cancel()
         activeExplanationToken.cancel()
@@ -1946,7 +1985,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         }
 
         DispatchQueue.main.async { [weak self] in
-            self?.startIndexingAfterFirstPaint()
+            self?.startIndexing()
         }
     }
 
@@ -2491,7 +2530,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         tableView.setDraggingSourceOperationMask(.copy, forLocal: false)
         tableView.allowsColumnReordering = true
         tableView.allowsColumnResizing = true
-        tableView.doubleAction = #selector(openSelected(_:))
+        tableView.doubleAction = #selector(openDoubleClickedRow(_:))
         tableView.target = self
         tableView.openAction = { [weak self] in
             self?.openSelected(nil)
@@ -2719,7 +2758,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         searchHistoryTableView.allowsColumnResizing = true
         searchHistoryTableView.nextKeyView = searchField
         searchHistoryTableView.target = self
-        searchHistoryTableView.doubleAction = #selector(restoreSelectedSearchHistoryEntry(_:))
+        searchHistoryTableView.doubleAction = #selector(restoreDoubleClickedSearchHistoryEntry(_:))
         searchHistoryTableView.restoreAction = { [weak self] in
             self?.restoreSelectedSearchHistoryEntry(nil)
         }
@@ -4373,6 +4412,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                     "query": .query(signature.query)
                 ]
             )
+            openPendingResult(for: signature)
         } else {
             DiagnosticLogger.shared.log(
                 category: "search",
@@ -4450,9 +4490,6 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         indexStats = stats
         activeIndexRootPaths = rootPaths
         activeIndexExclusionPatterns = exclusionPatterns
-        markFSEventBaselineIfNeeded(previous: previousStats, current: stats)
-        activateQueuedFSEventCatchUpBaselineIfNeeded(previous: previousStats, current: stats)
-        markScopedFSEventCatchUpBaselineIfNeeded(previous: previousStats, current: stats)
         runPendingFSEventCatchUpIfNeeded(stats: stats)
         handleMascotTransition(from: previousStats, to: stats)
         updateStatus()
@@ -4538,7 +4575,14 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             && unoptimizedWorkActive
     }
 
-    private func startIndexingAfterFirstPaint() {
+    func startIndexingWhileWindowIsClosed() {
+        isWindowHiddenByLifecycle = true
+        applyMascotPlaybackSuspension()
+        startIndexing()
+    }
+
+    /// Loads the saved index and catches up with file changes. Does nothing the second time.
+    func startIndexing() {
         guard !didRequestInitialSnapshotLoad else { return }
         didRequestInitialSnapshotLoad = true
         updateLoadingOverlay()
@@ -4582,11 +4626,19 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
         didRequestInitialRebuild = true
         resetZeroRowRootRecoveryState()
-        if !index.hasResumableCheckpoint(for: indexedRoots) {
-            prepareFSEventsForFreshIndexBuild()
-        }
         updateScanSnapshotPublishingPreference()
-        index.replaceRootsAndRebuild(indexedRoots, mode: .resumeIfAvailable)
+        if index.hasResumableCheckpoint(for: indexedRoots) {
+            ensureFSEventCatchUpCursorBarrier()
+            startIndexBuild(
+                mode: .resumeIfAvailable,
+                baselineEventID: fseventCursorStore.interruptedIndexBuildEventID(for: rootPaths(indexedRoots))
+            )
+        } else {
+            startIndexBuild(
+                mode: .resumeIfAvailable,
+                baselineEventID: prepareFSEventsForFreshIndexBuild()
+            )
+        }
     }
 
     private func updateLoadingOverlay() {
@@ -5104,6 +5156,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func deferActiveSearchUntilInteractive() {
+        pendingOpenSignature = nil
         guard activeSearchToken != nil || pendingExactSearchRetrySignature != nil || isRefiningSearchResults else {
             return
         }
@@ -5208,9 +5261,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         didRequestInitialSnapshotLoad = true
         didRequestInitialRebuild = true
         resetZeroRowRootRecoveryState()
-        prepareFSEventsForFreshIndexBuild()
         updateScanSnapshotPublishingPreference()
-        index.replaceRootsAndRebuild(indexedRoots, mode: .fresh)
+        startIndexBuild(mode: .fresh, baselineEventID: prepareFSEventsForFreshIndexBuild())
     }
 
     func reindexConfiguredRootsFromSettings() {
@@ -5224,9 +5276,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         didRequestInitialSnapshotLoad = true
         didRequestInitialRebuild = true
         resetZeroRowRootRecoveryState()
-        prepareFSEventsForFreshIndexBuild()
         updateScanSnapshotPublishingPreference()
-        index.replaceRootsAndRebuild(indexedRoots, mode: .fresh)
+        startIndexBuild(mode: .fresh, baselineEventID: prepareFSEventsForFreshIndexBuild())
     }
 
     private func indexSettingsMatchConfiguredSettings() -> Bool {
@@ -5345,66 +5396,64 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         rootDisplayNames = Self.rootDisplayNames(for: rootPaths(indexedRoots))
     }
 
-    private func markFSEventBaselineIfNeeded(previous: IndexStats, current: IndexStats) {
-        guard
-            previous.isIndexing,
-            !current.isIndexing,
-            current.phase == .ready,
-            current.status.hasPrefix("Indexed"),
-            !previous.resumedFromCheckpoint
-        else {
+    private func startIndexBuild(mode: RebuildMode, baselineEventID: UInt64?) {
+        let build = IndexBuild(id: UUID(), rootPaths: rootPaths(indexedRoots), baselineEventID: baselineEventID)
+        activeIndexBuild = build
+        index.replaceRootsAndRebuild(indexedRoots, mode: mode) { [weak self] succeeded in
+            Task { @MainActor [weak self] in
+                self?.finishIndexBuild(id: build.id, succeeded: succeeded)
+            }
+        }
+    }
+
+    private func finishIndexBuild(id: UUID, succeeded: Bool) {
+        guard let build = activeIndexBuild, build.id == id else { return }
+        activeIndexBuild = nil
+        guard succeeded else {
+            // Without a cursor, the next catch-up reconciles everything.
+            runPendingFSEventCatchUpIfNeeded(stats: indexStats)
             return
         }
-
-        let rootPaths = rootPaths(indexedRoots)
-        guard !rootPaths.isEmpty else { return }
+        if let baselineEventID = build.baselineEventID {
+            fseventCursorStore.markBaseline(for: build.rootPaths, eventID: baselineEventID)
+        }
         runFSEventsBackedReconciliation(roots: indexedRoots)
     }
 
-    private func activateQueuedFSEventCatchUpBaselineIfNeeded(previous: IndexStats, current: IndexStats) {
-        guard
-            !previous.isIndexing,
-            current.isIndexing,
-            current.activityPresentation == .backgroundCatchUp,
-            activeFSEventScopedCatchUpBaseline == nil,
-            let queuedBaseline = queuedFSEventScopedCatchUpBaseline
-        else {
-            return
-        }
-
-        queuedFSEventScopedCatchUpBaseline = nil
-        activeFSEventScopedCatchUpBaseline = queuedBaseline
-    }
-
-    private func markScopedFSEventCatchUpBaselineIfNeeded(previous: IndexStats, current: IndexStats) {
-        guard
-            previous.isIndexing,
-            !current.isIndexing,
-            let baseline = activeFSEventScopedCatchUpBaseline
-        else {
-            return
-        }
-
-        activeFSEventScopedCatchUpBaseline = nil
-        if current.phase == .ready,
-           current.activityPresentation == .backgroundCatchUp,
-           current.status.hasPrefix("Caught up") {
+    private func finishFSEventCatchUpReconcile(
+        id: UUID,
+        baseline: ScopedFSEventCatchUpBaseline,
+        succeeded: Bool
+    ) {
+        guard activeFSEventCatchUpReconcileID == id, baseline.cursorEpoch == fseventCursorEpoch else { return }
+        activeFSEventCatchUpReconcileID = nil
+        if succeeded {
             finishScopedFSEventCatchUp(baseline)
         } else {
-            releaseFSEventCatchUpCursorBarrierWithoutCommit(cursorEpoch: baseline.cursorEpoch)
+            retryFSEventCatchUpLater()
         }
     }
 
-    private func releaseFSEventCatchUpCursorBarrierWithoutCommit(cursorEpoch: UInt64) {
-        guard cursorEpoch == fseventCursorEpoch else { return }
-        if let barrierID = activeFSEventCatchUpCursorBarrierID {
-            activeFSEventCatchUpCursorBarrierID = nil
-            commitReadyFSEventCursorBatches([barrierID])
+    /// Repeats a failed catch-up. Until it succeeds, the saved cursor stays where it
+    /// is, so the missed changes are found again even after a restart.
+    private func retryFSEventCatchUpLater() {
+        ensureFSEventCatchUpCursorBarrier()
+        pendingFSEventCatchUpRoots = indexedRoots
+        fseventCatchUpRetryWorkItem?.cancel()
+        let delay = fseventCatchUpRetryBackoff.nextDelay()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.fseventCatchUpRetryWorkItem = nil
+            self.runPendingFSEventCatchUpIfNeeded(stats: self.indexStats)
         }
-        startWatchingIfNeeded()
-        scheduleZeroRowRootRecoveryIfNeeded()
-        runPendingFSEventCatchUpIfNeeded(stats: indexStats)
-        resumeFSEventCursorCommitsIfCatchUpFinished()
+        fseventCatchUpRetryWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
+        DiagnosticLogger.shared.log(
+            level: .warning,
+            category: "fsevents",
+            event: "fsevents.reconciliationRetryScheduled",
+            fields: ["delaySeconds": .publicDouble(delay)]
+        )
     }
 
     private func finishScopedFSEventCatchUp(_ baseline: ScopedFSEventCatchUpBaseline) {
@@ -5456,6 +5505,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             guard activeFSEventCatchUpFinalUpdateID == finalUpdateID else { return }
             activeFSEventCatchUpFinalUpdateID = nil
         }
+        fseventCatchUpRetryBackoff.reset()
         fseventCursorStore.markBaseline(for: rootPaths, eventID: eventID)
         if let barrierID = activeFSEventCatchUpCursorBarrierID {
             activeFSEventCatchUpCursorBarrierID = nil
@@ -5470,11 +5520,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     private func resumeFSEventCursorCommitsIfCatchUpFinished() {
         guard
             fseventCursorCommitGate.isSuspended,
-            activeFSEventReplay == nil,
-            activeFSEventReconciliationID == nil,
-            activeFSEventScopedCatchUpBaseline == nil,
-            queuedFSEventScopedCatchUpBaseline == nil,
-            activeFSEventCatchUpFinalUpdateID == nil,
+            activeIndexBuild == nil,
+            !isFSEventCatchUpRunning,
             activeFSEventCatchUpCursorBarrierID == nil,
             pendingFSEventCatchUpRoots == nil
         else {
@@ -5484,13 +5531,20 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         fseventCursorStore.updateDeferred(fseventCursorCommitGate.resume())
     }
 
+    private var isFSEventCatchUpRunning: Bool {
+        activeFSEventReplay != nil
+            || activeFSEventReconciliationID != nil
+            || activeFSEventCatchUpReconcileID != nil
+            || activeFSEventCatchUpFinalUpdateID != nil
+    }
+
     private func runPendingFSEventCatchUpIfNeeded(stats: IndexStats) {
         guard
             !stats.isIndexing,
             !stats.isLoadingSnapshot,
-            activeFSEventReplay == nil,
-            activeFSEventReconciliationID == nil,
-            activeFSEventCatchUpFinalUpdateID == nil,
+            activeIndexBuild == nil,
+            fseventCatchUpRetryWorkItem == nil,
+            !isFSEventCatchUpRunning,
             let roots = pendingFSEventCatchUpRoots
         else {
             return
@@ -5510,6 +5564,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             fseventCursorCommitQueue.removeAll()
             fseventCursorEpoch &+= 1
             cancelFSEventCatchUp()
+            activeIndexBuild = nil
             watcher.stop()
             return
         }
@@ -5548,7 +5603,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         scheduleSearch(force: true)
     }
 
-    private func prepareFSEventsForFreshIndexBuild() {
+    /// Returns the event ID from which the new index must catch up once it is saved.
+    private func prepareFSEventsForFreshIndexBuild() -> UInt64 {
         // Invalidate queued callbacks from the old stream before establishing the new baseline.
         watcher.stop()
         rawFSEventFilterDebounce?.cancel()
@@ -5562,8 +5618,12 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         fseventCursorCommitQueue.removeAll()
         fseventCursorEpoch &+= 1
         cancelFSEventCatchUp()
-        fseventCursorStore.markBaseline(for: rootPaths(indexedRoots))
+        activeIndexBuild = nil
+        let baselineEventID = UInt64(FSEventsGetCurrentEventId())
+        fseventCursorStore.beginIndexBuild(for: rootPaths(indexedRoots), eventID: baselineEventID)
+        ensureFSEventCatchUpCursorBarrier()
         startWatchingIfNeeded()
+        return baselineEventID
     }
 
     private func runFSEventsBackedReconciliation(roots: [URL]) {
@@ -5582,8 +5642,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         guard
             !indexStats.isIndexing,
             !indexStats.isLoadingSnapshot,
-            activeFSEventReplay == nil,
-            activeFSEventReconciliationID == nil
+            activeIndexBuild == nil,
+            !isFSEventCatchUpRunning
         else {
             pendingFSEventCatchUpRoots = roots
             DiagnosticLogger.shared.log(
@@ -5592,7 +5652,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                 fields: [
                     "rootCount": .publicInt(roots.count),
                     "indexing": .publicBool(indexStats.isIndexing),
-                    "replayActive": .publicBool(activeFSEventReplay != nil || activeFSEventReconciliationID != nil)
+                    "replayActive": .publicBool(isFSEventCatchUpRunning)
                 ],
                 diagnosticFields: [
                     "roots": .pathArray(rootPaths(roots))
@@ -5601,6 +5661,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             return
         }
 
+        pendingFSEventCatchUpRoots = nil
+        fseventCatchUpRetryWorkItem?.cancel()
+        fseventCatchUpRetryWorkItem = nil
         let reconciliationID = UUID()
         let cursorEpoch = fseventCursorEpoch
         activeFSEventReconciliationID = reconciliationID
@@ -5634,6 +5697,8 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             case let .reconcile(paths, baselineEventID):
                 let rootPaths = self.rootPaths(roots)
                 let candidatePaths = self.zeroRowRootRecoveryCandidatePaths
+                // The catch-up keeps running while its paths are routed.
+                self.activeFSEventReconciliationID = reconciliationID
                 self.fseventFilterQueue.async { [weak self] in
                     let mergedPaths = Self.pathsIncludingReadableZeroRowRecoveryCandidates(
                         paths,
@@ -5641,7 +5706,14 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                     )
                     let routedScopes = FSEventReconciliationScopeRouter.route(paths: mergedPaths)
                     DispatchQueue.main.async { [weak self] in
-                        guard let self, self.fseventCursorEpoch == cursorEpoch else { return }
+                        guard
+                            let self,
+                            self.activeFSEventReconciliationID == reconciliationID,
+                            self.fseventCursorEpoch == cursorEpoch
+                        else {
+                            return
+                        }
+                        self.activeFSEventReconciliationID = nil
                         DiagnosticLogger.shared.log(
                             category: "fsevents",
                             event: "fsevents.reconciliationReconcile",
@@ -5676,16 +5748,14 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                             }
                             self.updateStatus()
                         } else {
-                            let result = self.index.reconcileIndexedRootsInBackground(
+                            self.startFSEventCatchUpReconcile(
                                 rootURLs: routedScopes.directoryPaths.map { URL(fileURLWithPath: $0, isDirectory: true) },
-                                activityPresentation: .backgroundCatchUp
-                            )
-                            self.handleScopedFSEventCatchUpRequestResult(
-                                result,
-                                roots: roots,
-                                baselineEventID: baselineEventID,
-                                deferredUpdatePaths: routedScopes.updatePaths,
-                                cursorEpoch: cursorEpoch
+                                baseline: ScopedFSEventCatchUpBaseline(
+                                    rootPaths: rootPaths,
+                                    eventID: baselineEventID,
+                                    deferredUpdatePaths: routedScopes.updatePaths,
+                                    cursorEpoch: cursorEpoch
+                                )
                             )
                         }
                     }
@@ -5705,8 +5775,6 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                 )
                 self.updateStatus()
             case let .fullReconcile(paths, baselineEventID):
-                self.activeFSEventScopedCatchUpBaseline = nil
-                self.queuedFSEventScopedCatchUpBaseline = nil
                 DiagnosticLogger.shared.log(
                     level: .warning,
                     category: "fsevents",
@@ -5720,101 +5788,61 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                 self.index.recordRecursiveRescan()
                 let rootURLs = paths.map(self.pathsIncludingReadableZeroRowRecoveryCandidates)?
                     .map { URL(fileURLWithPath: $0, isDirectory: true) }
-                let result = self.index.reconcileIndexedRootsInBackground(
+                self.startFSEventCatchUpReconcile(
                     rootURLs: rootURLs,
-                    activityPresentation: .backgroundCatchUp
-                )
-                self.handleScopedFSEventCatchUpRequestResult(
-                    result,
-                    roots: roots,
-                    baselineEventID: baselineEventID,
-                    cursorEpoch: cursorEpoch
+                    baseline: ScopedFSEventCatchUpBaseline(
+                        rootPaths: self.rootPaths(roots),
+                        eventID: baselineEventID,
+                        deferredUpdatePaths: [],
+                        cursorEpoch: cursorEpoch
+                    )
                 )
             }
         }
     }
 
-    private func handleScopedFSEventCatchUpRequestResult(
-        _ result: ReconciliationRequestResult,
-        roots: [URL],
-        baselineEventID: UInt64,
-        deferredUpdatePaths: [String] = [],
-        cursorEpoch: UInt64
-    ) {
+    private func startFSEventCatchUpReconcile(rootURLs: [URL]?, baseline: ScopedFSEventCatchUpBaseline) {
+        let reconcileID = UUID()
+        activeFSEventCatchUpReconcileID = reconcileID
+        let result = index.reconcileIndexedRootsInBackground(
+            rootURLs: rootURLs,
+            activityPresentation: .backgroundCatchUp
+        ) { [weak self] succeeded in
+            Task { @MainActor [weak self] in
+                self?.finishFSEventCatchUpReconcile(id: reconcileID, baseline: baseline, succeeded: succeeded)
+            }
+        }
         switch result {
-        case .started:
-            let rootPaths = rootPaths(roots)
-            activeFSEventScopedCatchUpBaseline = mergedFSEventScopedCatchUpBaseline(
-                activeFSEventScopedCatchUpBaseline,
-                rootPaths: rootPaths,
-                eventID: baselineEventID,
-                deferredUpdatePaths: deferredUpdatePaths,
-                cursorEpoch: cursorEpoch
-            )
-        case .queued:
-            let rootPaths = rootPaths(roots)
-            queuedFSEventScopedCatchUpBaseline = mergedFSEventScopedCatchUpBaseline(
-                queuedFSEventScopedCatchUpBaseline,
-                rootPaths: rootPaths,
-                eventID: baselineEventID,
-                deferredUpdatePaths: deferredUpdatePaths,
-                cursorEpoch: cursorEpoch
-            )
+        case .started, .queued:
+            break
         case .coveredByActive:
-            let rootPaths = rootPaths(roots)
-            pendingFSEventCatchUpRoots = roots
+            // The active scan may have passed the changed folders already.
+            activeFSEventCatchUpReconcileID = nil
+            pendingFSEventCatchUpRoots = indexedRoots
             DiagnosticLogger.shared.log(
                 category: "fsevents",
                 event: "fsevents.reconciliationSuppressedDuplicate",
                 fields: [
-                    "rootCount": .publicInt(roots.count),
-                    "baselineEventID": .publicUInt64(baselineEventID)
+                    "rootCount": .publicInt(baseline.rootPaths.count),
+                    "baselineEventID": .publicUInt64(baseline.eventID)
                 ],
                 diagnosticFields: [
-                    "roots": .pathArray(rootPaths)
+                    "roots": .pathArray(baseline.rootPaths)
                 ]
             )
         case .ignored:
+            activeFSEventCatchUpReconcileID = nil
             DiagnosticLogger.shared.log(
                 level: .warning,
                 category: "fsevents",
                 event: "fsevents.reconciliationScopeIgnored",
                 fields: [
-                    "rootCount": .publicInt(roots.count),
-                    "baselineEventID": .publicUInt64(baselineEventID)
+                    "rootCount": .publicInt(baseline.rootPaths.count),
+                    "baselineEventID": .publicUInt64(baseline.eventID)
                 ]
             )
-            releaseFSEventCatchUpCursorBarrierWithoutCommit(cursorEpoch: cursorEpoch)
+            retryFSEventCatchUpLater()
         }
-    }
-
-    private func mergedFSEventScopedCatchUpBaseline(
-        _ existing: ScopedFSEventCatchUpBaseline?,
-        rootPaths: [String],
-        eventID: UInt64,
-        deferredUpdatePaths: [String],
-        cursorEpoch: UInt64
-    ) -> ScopedFSEventCatchUpBaseline {
-        guard
-            let existing,
-            existing.rootPaths == rootPaths,
-            existing.cursorEpoch == cursorEpoch
-        else {
-            return ScopedFSEventCatchUpBaseline(
-                rootPaths: rootPaths,
-                eventID: eventID,
-                deferredUpdatePaths: deferredUpdatePaths,
-                cursorEpoch: cursorEpoch
-            )
-        }
-        return ScopedFSEventCatchUpBaseline(
-            rootPaths: rootPaths,
-            eventID: max(existing.eventID, eventID),
-            deferredUpdatePaths: Array(
-                Set(existing.deferredUpdatePaths).union(deferredUpdatePaths)
-            ).sorted(),
-            cursorEpoch: cursorEpoch
-        )
     }
 
     private func cancelFSEventCatchUp() {
@@ -5823,8 +5851,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         activeFSEventReconciliationID = nil
         fseventCatchUpStartedAt = nil
         pendingFSEventCatchUpRoots = nil
-        activeFSEventScopedCatchUpBaseline = nil
-        queuedFSEventScopedCatchUpBaseline = nil
+        fseventCatchUpRetryWorkItem?.cancel()
+        fseventCatchUpRetryWorkItem = nil
+        activeFSEventCatchUpReconcileID = nil
         activeFSEventCatchUpFinalUpdateID = nil
         fseventCursorCommitGate.reset()
         if activeFSEventCatchUpCursorBarrierID != nil {
@@ -5837,6 +5866,9 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     private func coalesceFSEvents(_ events: [FileSystemEvent]) {
         if events.contains(where: \.eventIDsWrapped) {
             let roots = rootPaths(indexedRoots)
+            // Changes that a catch-up had yet to apply can no longer be replayed.
+            let needsFullCatchUp = fseventCursorCommitGate.isSuspended
+            activeIndexBuild?.baselineEventID = nil
             fseventCursorStore.invalidate(roots: roots)
             fseventCursorCommitQueue.removeAll()
             pendingFSEventCursorBatchIDs.removeAll(keepingCapacity: false)
@@ -5848,6 +5880,11 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
                 event: "fsevents.cursorEpochReset",
                 fields: ["rootCount": .publicInt(roots.count)]
             )
+            if needsFullCatchUp {
+                ensureFSEventCatchUpCursorBarrier()
+                pendingFSEventCatchUpRoots = indexedRoots
+                runPendingFSEventCatchUpIfNeeded(stats: indexStats)
+            }
         }
 
         pendingRawFSEventCount += events.count
@@ -6392,6 +6429,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func moveResultSelection(delta: Int) {
+        pendingOpenSignature = nil
         guard !results.isEmpty else { return }
 
         let row: Int
@@ -6407,6 +6445,13 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     }
 
     private func openSelectedOrFirstResult() {
+        let signature = currentSearchSignature()
+        guard displayedSearchSignature == signature else {
+            // The rows still belong to an earlier search.
+            pendingOpenSignature = signature
+            return
+        }
+        pendingOpenSignature = nil
         guard !results.isEmpty else {
             recordCurrentSearchInHistory()
             return
@@ -6416,6 +6461,17 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
             selectResultRow(0)
         }
         openSelected(nil)
+    }
+
+    private func currentSearchSignature() -> SearchSignature {
+        SearchSignature(query: currentSearchText(), sort: sortSpec, includeHidden: showsHiddenFiles)
+    }
+
+    private func openPendingResult(for signature: SearchSignature) {
+        guard pendingOpenSignature == signature else { return }
+        pendingOpenSignature = nil
+        guard signature == currentSearchSignature() else { return }
+        openSelectedOrFirstResult()
     }
 
     private func selectResultRow(_ row: Int) {
@@ -6462,6 +6518,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         )
         return FileActionTargeting.rowIndexes(
             contextMenuTargetRow: contextMenuTargetRow,
+            contextMenuTargetIsGone: contextMenuTargetRecordID != nil && contextMenuTargetRow == nil,
             selectedRowIndexes: tableView.selectedRowIndexes,
             rowCount: results.count
         )
@@ -6784,6 +6841,7 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
     private func handleSearchTextChange(preservesHistoryNavigation: Bool = false) {
         guard !isApplyingSearchHistory else { return }
         lastHandledSearchText = untrimmedSearchText()
+        pendingOpenSignature = nil
 
         if !preservesHistoryNavigation {
             resetSearchHistoryNavigation()
@@ -6914,6 +6972,11 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
 
         searchHistoryTableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         searchHistoryTableView.scrollRowToVisible(row)
+    }
+
+    @objc private func restoreDoubleClickedSearchHistoryEntry(_ sender: Any?) {
+        guard searchHistoryTableView.clickedRow >= 0 else { return }
+        restoreSelectedSearchHistoryEntry(sender)
     }
 
     @objc private func restoreSelectedSearchHistoryEntry(_ sender: Any?) {
@@ -7115,6 +7178,12 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         }
     }
 
+    /// Table views also send their double action for clicks on the column headers.
+    @objc private func openDoubleClickedRow(_ sender: Any?) {
+        guard tableView.clickedRow >= 0 else { return }
+        openSelected(sender)
+    }
+
     @objc private func openSelected(_ sender: Any?) {
         let records = fileActionRecords()
         guard !records.isEmpty else { return }
@@ -7228,90 +7297,80 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         return kept
     }
 
+    private struct TrashOutcome: Sendable {
+        var trashedRecords: [FileRecord] = []
+        var failures: [(record: FileRecord, message: String)] = []
+    }
+
     @objc private func moveSelectedToTrash(_ sender: Any?) {
         let records = Self.deduplicatedTrashTargets(fileActionRecords())
+            .filter { !pathsBeingTrashed.contains($0.path) }
         guard !records.isEmpty else { return }
+        pathsBeingTrashed.formUnion(records.map(\.path))
 
-        var trashedRecords: [FileRecord] = []
-        var failedItems: [(record: FileRecord, message: String)] = []
-        var invalidatedApplications = false
-
-        for record in records {
-            do {
-                var trashedURL: NSURL?
-                try FileManager.default.trashItem(at: record.url, resultingItemURL: &trashedURL)
-                trashedRecords.append(record)
-                if Self.isApplicationBundle(record) || record.isDirectory {
-                    invalidatedApplications = true
+        // The Trash of another volume can take long to answer.
+        fileActionQueue.async { [weak self] in
+            var outcome = TrashOutcome()
+            for record in records {
+                do {
+                    try FileManager.default.trashItem(at: record.url, resultingItemURL: nil)
+                    outcome.trashedRecords.append(record)
+                } catch {
+                    outcome.failures.append((record, error.localizedDescription))
                 }
-            } catch {
-                logFileAction(
-                    "moveToTrashFailed",
-                    records: [record],
-                    level: .error,
-                    extraFields: [
-                        "error": .errorText(error.localizedDescription)
-                    ]
-                )
-                failedItems.append((record, error.localizedDescription))
+            }
+            DispatchQueue.main.async { [outcome, weak self] in
+                guard let self else { return }
+                self.pathsBeingTrashed.subtract(records.map(\.path))
+                self.finishMovingToTrash(outcome)
             }
         }
+    }
 
-        if !trashedRecords.isEmpty {
-            let changedPaths = trashedRecords.map(\.path)
+    private func finishMovingToTrash(_ outcome: TrashOutcome) {
+        for failure in outcome.failures {
+            logFileAction(
+                "moveToTrashFailed",
+                records: [failure.record],
+                level: .error,
+                extraFields: [
+                    "error": .errorText(failure.message)
+                ]
+            )
+        }
+
+        if !outcome.trashedRecords.isEmpty {
             index.recordFileAction(.moveToTrash)
-            logFileAction("moveToTrash", records: trashedRecords)
-            if invalidatedApplications {
+            logFileAction("moveToTrash", records: outcome.trashedRecords)
+            if outcome.trashedRecords.contains(where: { Self.isApplicationBundle($0) || $0.isDirectory }) {
                 applicationSearchCatalog.invalidate()
             }
             playMascotTransient(.fileChanged)
-            index.update(paths: changedPaths)
+            index.update(paths: outcome.trashedRecords.map(\.path))
             scheduleSearch(force: true)
         }
 
-        if let firstFailure = failedItems.first {
-            if failedItems.count == 1 {
-                presentError("Could not move item to Trash.", informativeText: firstFailure.message)
-            } else {
-                presentError(
-                    "Could not move \(failedItems.count) items to Trash.",
-                    informativeText: firstFailure.message
-                )
-            }
+        if let firstFailure = outcome.failures.first {
+            presentError(
+                outcome.failures.count == 1
+                    ? "Could not move item to Trash."
+                    : "Could not move \(outcome.failures.count) items to Trash.",
+                informativeText: firstFailure.message
+            )
         }
     }
 
     @objc private func getInfoSelected(_ sender: Any?) {
         guard let record = fileActionRecord() else { return }
-        let path = appleScriptStringLiteral(record.path)
-        let source = """
-        tell application "Finder"
-            activate
-            open information window of (POSIX file "\(path)" as alias)
-        end tell
-        """
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var error: NSDictionary?
-            NSAppleScript(source: source)?.executeAndReturnError(&error)
-            let errorDescription = error?.description
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if let errorDescription {
-                    self.logFileAction(
-                        "getInfoFailed",
-                        records: [record],
-                        level: .error,
-                        extraFields: [
-                            "error": .errorText(errorDescription)
-                        ]
-                    )
-                    self.presentError("Could not show item info.", informativeText: errorDescription)
-                } else {
-                    self.index.recordFileAction(.getInfo)
-                    self.logFileAction("getInfo", records: [record])
-                }
-            }
+        if FinderInfoPanel.show(path: record.path) {
+            index.recordFileAction(.getInfo)
+            logFileAction("getInfo", records: [record])
+        } else {
+            logFileAction("getInfoFailed", records: [record], level: .error)
+            presentError(
+                "Could not show item info.",
+                informativeText: "Finder did not respond to the request."
+            )
         }
     }
 
@@ -7587,12 +7646,6 @@ private final class SearchViewController: NSViewController, NSTableViewDataSourc
         }
 
         return false
-    }
-
-    private func appleScriptStringLiteral(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     private func presentError(_ message: String, informativeText: String) {

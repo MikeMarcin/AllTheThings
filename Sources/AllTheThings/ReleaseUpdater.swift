@@ -46,6 +46,37 @@ struct LastUpdateSummary: Codable, Equatable, Sendable {
     let cleanupWarning: Bool?
 }
 
+/// Why a downloaded app cannot run on this Mac.
+enum UpdateIncompatibility: Equatable, Sendable {
+    case requiresSystemVersion(String)
+    case unsupportedArchitecture
+
+    static var currentArchitecture: Int {
+#if arch(arm64)
+        NSBundleExecutableArchitectureARM64
+#else
+        NSBundleExecutableArchitectureX86_64
+#endif
+    }
+
+    static func reason(
+        minimumSystemVersion: String?,
+        executableArchitectures: [Int],
+        systemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        architecture: Int = currentArchitecture
+    ) -> UpdateIncompatibility? {
+        if let minimumSystemVersion {
+            var required = minimumSystemVersion.split(separator: ".").map { Int($0) ?? .max }
+            required += Array(repeating: 0, count: max(3 - required.count, 0))
+            let current = [systemVersion.majorVersion, systemVersion.minorVersion, systemVersion.patchVersion]
+            if current.lexicographicallyPrecedes(required.prefix(3)) {
+                return .requiresSystemVersion(minimumSystemVersion)
+            }
+        }
+        return executableArchitectures.contains(architecture) ? nil : .unsupportedArchitecture
+    }
+}
+
 @MainActor
 final class ReleaseUpdater {
     static let shared = ReleaseUpdater()
@@ -70,6 +101,7 @@ final class ReleaseUpdater {
         case missingBundleIdentifier(URL)
         case mismatchedBundleIdentifier(expected: String, actual: String)
         case downloadedAppIsNotNewer(downloaded: String, current: String)
+        case incompatibleApp(UpdateIncompatibility)
         case invalidURL(URL)
         case downloadFailed(Int)
         case commandFailed(command: String, status: Int32, output: String)
@@ -95,6 +127,10 @@ final class ReleaseUpdater {
                 return "The downloaded app has bundle identifier \(actual), but expected \(expected)."
             case let .downloadedAppIsNotNewer(downloaded, current):
                 return "The downloaded app is version \(downloaded), which is not newer than \(current)."
+            case .incompatibleApp(.requiresSystemVersion(let version)):
+                return "The update requires macOS \(version) or later."
+            case .incompatibleApp(.unsupportedArchitecture):
+                return "The update does not support this Mac's processor."
             case .invalidURL(let url):
                 return "The update URL is not valid: \(url.absoluteString)."
             case .downloadFailed(let statusCode):
@@ -333,6 +369,7 @@ final class ReleaseUpdater {
     private nonisolated static let latestReleaseURL = URL(string: "https://api.github.com/repos/MikeMarcin/AllTheThings/releases/latest")!
     private nonisolated static let releasesURL = URL(string: "https://github.com/MikeMarcin/AllTheThings/releases")!
     private nonisolated static let checkInterval: TimeInterval = 24 * 60 * 60
+    private nonisolated static let automaticCheckPollInterval: TimeInterval = 60 * 60
     private nonisolated static let appName = "AllTheThings"
     private nonisolated static let staleUpdateMinimumAge: TimeInterval = 60 * 60
 
@@ -340,6 +377,13 @@ final class ReleaseUpdater {
     private var activeCheck: Task<Void, Never>?
     private var activeInstall: Task<Void, Never>?
     private var progressWindowController: UpdateProgressWindowController?
+    private var automaticCheckTimer: Timer?
+    private var automaticCheckWindow: (@MainActor () -> NSWindow?)?
+    /// An update found while no window was open to show it in.
+    private var deferredRelease: GitHubRelease?
+    /// The version that the last update should have installed but did not.
+    private var failedInstallVersion: String?
+    private var isPresentingAlert = false
 
     var automaticallyChecksForUpdates: Bool {
         get {
@@ -384,6 +428,9 @@ final class ReleaseUpdater {
             receipt: receipt
         ) else {
             return
+        }
+        if Self.releaseIsNewer(summary.targetVersion, than: summary.currentVersion) {
+            failedInstallVersion = summary.targetVersion
         }
 
         var fields: [String: DiagnosticLogFieldValue] = [
@@ -474,15 +521,76 @@ final class ReleaseUpdater {
         defaults.synchronize()
     }
 
-    func checkAutomaticallyIfNeeded(presentingWindow: NSWindow?) {
-        guard automaticallyChecksForUpdates else { return }
+    /// Checks now and then regularly while the app runs. `window` returns the window
+    /// in which to announce updates.
+    func startAutomaticChecks(window: @escaping @MainActor () -> NSWindow?) {
+        automaticCheckWindow = window
+        automaticCheckTimer?.invalidate()
+        let timer = Timer(timeInterval: Self.automaticCheckPollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.resumeAutomaticChecks()
+            }
+        }
+        timer.tolerance = Self.automaticCheckPollInterval / 10
+        RunLoop.main.add(timer, forMode: .common)
+        automaticCheckTimer = timer
+        resumeAutomaticChecks()
+    }
 
-        if let lastCheckDate = defaults.object(forKey: DefaultsKey.lastCheckDate) as? Date,
-           Date().timeIntervalSince(lastCheckDate) < Self.checkInterval {
+    /// Shows what could not be shown while the app was in the background.
+    func resumeAutomaticChecks() {
+        presentDeferredAlerts()
+        checkAutomaticallyIfNeeded()
+    }
+
+    private func checkAutomaticallyIfNeeded() {
+        guard
+            automaticallyChecksForUpdates,
+            activeCheck == nil,
+            activeInstall == nil,
+            deferredRelease == nil,
+            !isPresentingAlert,
+            Self.isAutomaticCheckDue(
+                lastCheckDate: defaults.object(forKey: DefaultsKey.lastCheckDate) as? Date,
+                now: Date()
+            )
+        else {
             return
         }
 
-        checkForUpdates(presentingWindow: presentingWindow, userInitiated: false)
+        checkForUpdates(presentingWindow: automaticCheckWindow?(), userInitiated: false)
+    }
+
+    nonisolated static func isAutomaticCheckDue(lastCheckDate: Date?, now: Date) -> Bool {
+        guard let lastCheckDate else { return true }
+        // A date in the future comes from a clock that was wrong.
+        let elapsed = now.timeIntervalSince(lastCheckDate)
+        return elapsed < 0 || elapsed >= checkInterval
+    }
+
+    /// The window for an announcement the user did not ask for, if one is in use.
+    private func windowForAnnouncement() -> NSWindow? {
+        guard
+            NSApp.isActive,
+            let window = automaticCheckWindow?(),
+            window.isVisible,
+            !window.isMiniaturized,
+            window.attachedSheet == nil
+        else {
+            return nil
+        }
+        return window
+    }
+
+    private func presentDeferredAlerts() {
+        guard !isPresentingAlert, activeInstall == nil, let window = windowForAnnouncement() else { return }
+        if let version = failedInstallVersion {
+            failedInstallVersion = nil
+            showInstallDidNotFinishAlert(version: version, presentingWindow: window)
+        } else if let release = deferredRelease {
+            deferredRelease = nil
+            handle(release: release, presentingWindow: window, userInitiated: false)
+        }
     }
 
     func checkForUpdates(presentingWindow: NSWindow?, userInitiated: Bool) {
@@ -496,6 +604,8 @@ final class ReleaseUpdater {
         activeCheck?.cancel()
         activeCheck = Task { [weak self, weak presentingWindow] in
             await self?.performCheck(presentingWindow: presentingWindow, userInitiated: userInitiated)
+            guard !Task.isCancelled else { return }
+            self?.activeCheck = nil
         }
     }
 
@@ -592,6 +702,16 @@ final class ReleaseUpdater {
             return
         }
 
+        var presentingWindow = presentingWindow
+        if userInitiated {
+            deferredRelease = nil
+        } else {
+            guard !isPresentingAlert, activeInstall == nil, let window = windowForAnnouncement() else {
+                deferredRelease = release
+                return
+            }
+            presentingWindow = window
+        }
         showUpdateAvailableAlert(
             release: release,
             currentVersion: currentVersion,
@@ -629,32 +749,28 @@ final class ReleaseUpdater {
 
         guard let asset = release.installAsset else {
             alert.informativeText = "You are running \(currentVersion). This release does not include an installable app archive."
-            alert.addButton(withTitle: "View Release")
-            alert.addButton(withTitle: "Later")
-            present(alert, presentingWindow: presentingWindow) { [weak self] response in
-                if response == .alertFirstButtonReturn {
-                    self?.openReleasePage(release.htmlURL)
-                } else {
-                    self?.defaults.set(release.tagName, forKey: DefaultsKey.skippedReleaseTag)
-                }
-            }
+            present(alert, presentingWindow: presentingWindow, actions: [
+                ("View Release", { [weak self] in self?.openReleasePage(release.htmlURL) }),
+                ("Later", {}),
+                ("Skip This Version", { [weak self] in self?.skip(release) })
+            ])
             return
         }
 
         alert.informativeText = "You are running \(currentVersion). AllTheThings will download the update, replace this app, and relaunch."
-        alert.addButton(withTitle: "Install Update")
-        alert.addButton(withTitle: "View Release")
-        alert.addButton(withTitle: "Later")
-        present(alert, presentingWindow: presentingWindow) { [weak self] response in
-            switch response {
-            case .alertFirstButtonReturn:
+        present(alert, presentingWindow: presentingWindow, actions: [
+            ("Install Update", { [weak self] in
                 self?.install(release: release, asset: asset, presentingWindow: presentingWindow)
-            case .alertSecondButtonReturn:
-                self?.openReleasePage(release.htmlURL)
-            default:
-                self?.defaults.set(release.tagName, forKey: DefaultsKey.skippedReleaseTag)
-            }
-        }
+            }),
+            ("Later", {}),
+            ("View Release", { [weak self] in self?.openReleasePage(release.htmlURL) }),
+            ("Skip This Version", { [weak self] in self?.skip(release) })
+        ])
+    }
+
+    /// Stops announcing this release. A manual check still offers it.
+    private func skip(_ release: GitHubRelease) {
+        defaults.set(release.tagName, forKey: DefaultsKey.skippedReleaseTag)
     }
 
     private func install(release: GitHubRelease, asset: GitHubAsset, presentingWindow: NSWindow?) {
@@ -664,7 +780,9 @@ final class ReleaseUpdater {
         }
         activeCheck?.cancel()
 
-        let progressController = UpdateProgressWindowController()
+        let progressController = UpdateProgressWindowController { [weak self] in
+            self?.activeInstall?.cancel()
+        }
         progressController.show(attachedTo: presentingWindow)
         progressWindowController = progressController
 
@@ -673,7 +791,7 @@ final class ReleaseUpdater {
 
             do {
                 try await self.performInstall(asset: asset)
-            } catch is CancellationError {
+            } catch where Task.isCancelled || error is CancellationError {
                 self.progressWindowController?.closeProgress()
                 self.progressWindowController = nil
             } catch {
@@ -708,7 +826,11 @@ final class ReleaseUpdater {
         do {
             progressWindowController?.updateStatus("Downloading \(asset.name)...")
             let downloadStartedAt = Date()
-            let downloaded = try await Self.download(asset: asset)
+            let downloaded = try await Self.download(asset: asset) { [weak self] fraction in
+                Task { @MainActor [weak self] in
+                    self?.progressWindowController?.updateProgress(fraction)
+                }
+            }
             workDirectory = downloaded.workDirectory
             phaseRecord.downloadDuration = logInstallPhase(
                 "download",
@@ -717,6 +839,7 @@ final class ReleaseUpdater {
             )
 
             try Task.checkCancellation()
+            progressWindowController?.updateProgress(nil)
             progressWindowController?.updateStatus("Preparing update...")
             let preparationStartedAt = Date()
             let prepared = try await Task.detached(priority: .userInitiated) {
@@ -755,6 +878,7 @@ final class ReleaseUpdater {
             try Self.preflightInstallPermissions(currentAppURL: currentAppURL)
 
             try Task.checkCancellation()
+            progressWindowController?.disableCancellation()
             progressWindowController?.updateStatus("Installing and restarting...")
             let helperURL = try Self.writeInstallHelper(
                 preparedAppURL: prepared.appURL,
@@ -790,10 +914,11 @@ final class ReleaseUpdater {
             DiagnosticLogger.shared.flush()
             Darwin.exit(EXIT_SUCCESS)
         } catch {
+            let cancelled = Task.isCancelled || error is CancellationError
             DiagnosticLogger.shared.log(
-                level: .error,
+                level: cancelled ? .info : .error,
                 category: "updates",
-                event: "updates.installFailed",
+                event: cancelled ? "updates.installCancelled" : "updates.installFailed",
                 fields: [
                     "assetName": .publicString(asset.name),
                     "assetType": .publicString(Self.assetTypeName(asset)),
@@ -824,9 +949,13 @@ final class ReleaseUpdater {
         return duration
     }
 
-    private nonisolated static func download(asset: GitHubAsset) async throws -> DownloadedAsset {
-        try await download(asset: asset) { request in
-            try await URLSession.shared.download(for: request)
+    private nonisolated static func download(
+        asset: GitHubAsset,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> DownloadedAsset {
+        let observer = DownloadProgressObserver(progress: progress)
+        return try await download(asset: asset) { request in
+            try await URLSession.shared.download(for: request, delegate: observer)
         }
     }
 
@@ -998,6 +1127,13 @@ final class ReleaseUpdater {
             )
         }
 
+        if let incompatibility = UpdateIncompatibility.reason(
+            minimumSystemVersion: bundle.object(forInfoDictionaryKey: "LSMinimumSystemVersion") as? String,
+            executableArchitectures: bundle.executableArchitectures?.map(\.intValue) ?? []
+        ) {
+            throw UpdateError.incompatibleApp(incompatibility)
+        }
+
         try validateCodeSignature(candidateURL: appURL, currentAppURL: currentAppURL)
         return downloadedVersion
     }
@@ -1049,10 +1185,11 @@ final class ReleaseUpdater {
         preparedAppURL: URL,
         currentAppURL: URL,
         workDirectory: URL,
-        receiptURL: URL
+        receiptURL: URL,
+        processIdentifier: Int32 = ProcessInfo.processInfo.processIdentifier,
+        openCommandURL: URL = URL(fileURLWithPath: "/usr/bin/open")
     ) throws -> URL {
         let helperURL = workDirectory.appendingPathComponent("install-update.zsh", isDirectory: false)
-        let processIdentifier = ProcessInfo.processInfo.processIdentifier
         let script = """
         #!/bin/zsh
         set -euo pipefail
@@ -1062,6 +1199,7 @@ final class ReleaseUpdater {
         work_dir=\(shellQuoted(workDirectory.path))
         receipt_path=\(shellQuoted(receiptURL.path))
         receipt_dir=\(shellQuoted(receiptURL.deletingLastPathComponent().path))
+        open_command=\(shellQuoted(openCommandURL.path))
         pid=\(processIdentifier)
         backup_path="${app_path}.previous-update-$(date +%Y%m%d%H%M%S)"
         log_path="${work_dir}/install.log"
@@ -1116,26 +1254,36 @@ final class ReleaseUpdater {
                 fi
             fi
 
+            restore_previous_app() {
+                if [[ -d "${backup_path}" ]]; then
+                    /bin/rm -rf "${app_path}"
+                    /bin/mv "${backup_path}" "${app_path}"
+                    "${open_command}" "${app_path}" || true
+                fi
+            }
+
             if (( installed == 0 )); then
                 /bin/rm -rf "${app_path}"
                 /bin/rm -rf "${new_app}"
-                if [[ -d "${backup_path}" ]]; then
-                    /bin/mv "${backup_path}" "${app_path}"
-                    /usr/bin/open "${app_path}" || true
-                fi
+                restore_previous_app
                 exit 1
             fi
 
             /usr/bin/xattr -dr com.apple.quarantine "${app_path}" 2>/dev/null || true
             replacement_finished=$(/bin/date +%s)
-            /bin/rm -rf "${backup_path}"
             receipt_tmp="${receipt_path}.tmp.$$"
             /bin/mkdir -p "${receipt_dir}" 2>/dev/null || true
             {
                 print -r -- "installMethod=${install_method}"
                 print -r -- "replacementDuration=$(( replacement_finished - replacement_started ))"
             } > "${receipt_tmp}" 2>/dev/null && /bin/mv "${receipt_tmp}" "${receipt_path}" 2>/dev/null || true
-            /usr/bin/open "${app_path}"
+            if ! "${open_command}" "${app_path}"; then
+                echo "The updated app did not open; restoring the previous version"
+                /bin/rm -f "${receipt_path}"
+                restore_previous_app
+                exit 1
+            fi
+            /bin/rm -rf "${backup_path}"
             /bin/rm -rf "${work_dir}"
         } >> "${log_path}" 2>&1
         """
@@ -1730,6 +1878,24 @@ final class ReleaseUpdater {
         return try String(contentsOf: helperURL, encoding: .utf8)
     }
 
+    nonisolated static func writeInstallHelperForTesting(
+        preparedAppURL: URL,
+        currentAppURL: URL,
+        workDirectory: URL,
+        receiptURL: URL,
+        exitedProcessIdentifier: Int32,
+        openCommandURL: URL
+    ) throws -> URL {
+        try writeInstallHelper(
+            preparedAppURL: preparedAppURL,
+            currentAppURL: currentAppURL,
+            workDirectory: workDirectory,
+            receiptURL: receiptURL,
+            processIdentifier: exitedProcessIdentifier,
+            openCommandURL: openCommandURL
+        )
+    }
+
     nonisolated static func runCommandForTesting(_ executablePath: String, arguments: [String]) throws -> String {
         try runCommand(executablePath, arguments: arguments)
     }
@@ -1815,51 +1981,121 @@ final class ReleaseUpdater {
         }
     }
 
+    private func showInstallDidNotFinishAlert(version: String, presentingWindow: NSWindow?) {
+        let alert = NSAlert()
+        alert.messageText = "AllTheThings \(version) was not installed"
+        alert.informativeText = "The update could not be completed, so AllTheThings is still running version \(currentBundleVersion())."
+        present(alert, presentingWindow: presentingWindow, actions: [
+            ("OK", {}),
+            ("View Releases", { NSWorkspace.shared.open(Self.releasesURL) })
+        ])
+    }
+
+    /// Shows one button for each action. Escape chooses "Later".
+    private func present(
+        _ alert: NSAlert,
+        presentingWindow: NSWindow?,
+        actions: [(title: String, perform: @MainActor () -> Void)]
+    ) {
+        for action in actions {
+            let button = alert.addButton(withTitle: action.title)
+            if action.title == "Later" {
+                button.keyEquivalent = "\u{1b}"
+            }
+        }
+        present(alert, presentingWindow: presentingWindow) { response in
+            let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+            guard actions.indices.contains(index) else { return }
+            actions[index].perform()
+        }
+    }
+
     private func present(
         _ alert: NSAlert,
         presentingWindow: NSWindow?,
         completion: ((NSApplication.ModalResponse) -> Void)? = nil
     ) {
-        if let presentingWindow, presentingWindow.isVisible {
-            alert.beginSheetModal(for: presentingWindow) { response in
-                completion?(response)
-            }
-        } else {
-            let response = alert.runModal()
+        isPresentingAlert = true
+        let completion: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            self?.isPresentingAlert = false
             completion?(response)
+        }
+        if let presentingWindow, presentingWindow.isVisible {
+            alert.beginSheetModal(for: presentingWindow, completionHandler: completion)
+        } else {
+            completion(alert.runModal())
+        }
+    }
+}
+
+/// Reports how much of a download has arrived, as a fraction from 0 to 1.
+private final class DownloadProgressObserver: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let progress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+    private var observation: NSKeyValueObservation?
+    private var reportedPercent = -1
+
+    init(progress: @escaping @Sendable (Double) -> Void) {
+        self.progress = progress
+    }
+
+    func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+        let observation = task.progress.observe(\.fractionCompleted) { [weak self] taskProgress, _ in
+            self?.report(taskProgress.fractionCompleted)
+        }
+        lock.withLock { self.observation = observation }
+    }
+
+    private func report(_ fraction: Double) {
+        let percent = Int(fraction * 100)
+        let isNew = lock.withLock { () -> Bool in
+            guard percent > reportedPercent else { return false }
+            reportedPercent = percent
+            return true
+        }
+        if isNew {
+            progress(fraction)
         }
     }
 }
 
 @MainActor
 private final class UpdateProgressWindowController: NSWindowController {
-    private let statusLabel: NSTextField
+    private let statusLabel = NSTextField(labelWithString: "Preparing update...")
+    private let progressIndicator = NSProgressIndicator()
+    private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    private let onCancel: () -> Void
 
-    init() {
-        statusLabel = NSTextField(labelWithString: "Preparing update...")
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+    init(onCancel: @escaping () -> Void) {
+        self.onCancel = onCancel
+
         statusLabel.alignment = .center
         statusLabel.lineBreakMode = .byWordWrapping
         statusLabel.maximumNumberOfLines = 2
 
-        let progressIndicator = NSProgressIndicator()
-        progressIndicator.translatesAutoresizingMaskIntoConstraints = false
-        progressIndicator.style = .spinning
-        progressIndicator.controlSize = .large
+        progressIndicator.style = .bar
+        progressIndicator.isIndeterminate = true
+        progressIndicator.maxValue = 1
         progressIndicator.startAnimation(nil)
 
+        cancelButton.keyEquivalent = "\u{1b}"
+
         let contentView = NSView()
-        contentView.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(progressIndicator)
-        contentView.addSubview(statusLabel)
+        for view in [statusLabel, progressIndicator, cancelButton] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            contentView.addSubview(view)
+        }
 
         NSLayoutConstraint.activate([
-            progressIndicator.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 24),
-            progressIndicator.centerXAnchor.constraint(equalTo: contentView.centerXAnchor),
-            statusLabel.topAnchor.constraint(equalTo: progressIndicator.bottomAnchor, constant: 18),
+            statusLabel.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 24),
             statusLabel.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
             statusLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
-            statusLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -24)
+            progressIndicator.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 14),
+            progressIndicator.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 24),
+            progressIndicator.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -24),
+            cancelButton.topAnchor.constraint(equalTo: progressIndicator.bottomAnchor, constant: 16),
+            cancelButton.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
+            cancelButton.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -20)
         ])
 
         let window = NSPanel(
@@ -1873,11 +2109,34 @@ private final class UpdateProgressWindowController: NSWindowController {
         window.isReleasedWhenClosed = false
 
         super.init(window: window)
+        cancelButton.target = self
+        cancelButton.action = #selector(cancel(_:))
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func cancel(_ sender: Any?) {
+        cancelButton.isEnabled = false
+        updateStatus("Cancelling...")
+        onCancel()
+    }
+
+    func disableCancellation() {
+        cancelButton.isEnabled = false
+    }
+
+    /// Pass `nil` while the remaining work cannot be measured.
+    func updateProgress(_ fraction: Double?) {
+        if let fraction {
+            progressIndicator.isIndeterminate = false
+            progressIndicator.doubleValue = fraction
+        } else {
+            progressIndicator.isIndeterminate = true
+            progressIndicator.startAnimation(nil)
+        }
     }
 
     func show(attachedTo presentingWindow: NSWindow?) {

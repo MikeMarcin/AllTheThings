@@ -189,6 +189,16 @@ struct MacAssedAppPolishTests {
         ) == IndexSet([1, 2]))
     }
 
+    @Test("context menu actions do nothing when the clicked row left the results")
+    func contextMenuActionsDoNotFallBackToTheSelection() {
+        #expect(FileActionTargeting.rowIndexes(
+            contextMenuTargetRow: nil,
+            contextMenuTargetIsGone: true,
+            selectedRowIndexes: IndexSet([1, 2]),
+            rowCount: 8
+        ).isEmpty)
+    }
+
     @MainActor
     @Test("custom controls expose keyboard activation and accessibility state")
     func customControlsExposeKeyboardActivationAndAccessibilityState() throws {

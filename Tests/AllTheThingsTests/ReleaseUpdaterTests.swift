@@ -256,6 +256,94 @@ struct ReleaseUpdaterTests {
         )
     }
 
+    @Test("install helper restores the previous app when the update does not open", arguments: [false, true])
+    func installHelperRestoresPreviousAppWhenUpdateDoesNotOpen(updateOpens: Bool) throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThings-Update-Rollback-\(UUID().uuidString)", isDirectory: true)
+        let workDirectory = directory.appendingPathComponent("work", isDirectory: true)
+        let installedApp = directory.appendingPathComponent("Installed.app", isDirectory: true)
+        let newApp = workDirectory.appendingPathComponent("New.app", isDirectory: true)
+        let receipt = directory.appendingPathComponent("receipt.txt")
+        let opened = directory.appendingPathComponent("opened.txt")
+        let opener = directory.appendingPathComponent("open.zsh")
+        try fileManager.createDirectory(at: installedApp, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: newApp, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: directory) }
+        try "old".write(to: installedApp.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        try "new".write(to: newApp.appendingPathComponent("version"), atomically: true, encoding: .utf8)
+        // Records each app it is asked to open, and refuses to open the new one.
+        try """
+        #!/bin/zsh
+        version=$(<"$1/version")
+        print -r -- "${version}" >> '\(opened.path)'
+        [[ "${version}" == old || \(updateOpens ? 1 : 0) == 1 ]]
+        """.write(to: opener, atomically: true, encoding: .utf8)
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: opener.path)
+
+        let exitedProcess = Process()
+        exitedProcess.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try exitedProcess.run()
+        exitedProcess.waitUntilExit()
+
+        let helper = try ReleaseUpdater.writeInstallHelperForTesting(
+            preparedAppURL: newApp,
+            currentAppURL: installedApp,
+            workDirectory: workDirectory,
+            receiptURL: receipt,
+            exitedProcessIdentifier: exitedProcess.processIdentifier,
+            openCommandURL: opener
+        )
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = [helper.path]
+        try process.run()
+        process.waitUntilExit()
+
+        let version = try String(contentsOf: installedApp.appendingPathComponent("version"), encoding: .utf8)
+        let openedVersions = try String(contentsOf: opened, encoding: .utf8).split(separator: "\n")
+        let leftovers = try fileManager.contentsOfDirectory(atPath: directory.path)
+            .filter { $0.contains("previous-update") }
+        #expect(version == (updateOpens ? "new" : "old"))
+        #expect(openedVersions == (updateOpens ? ["new"] : ["new", "old"]))
+        #expect(process.terminationStatus == (updateOpens ? 0 : 1))
+        #expect(fileManager.fileExists(atPath: receipt.path) == updateOpens)
+        #expect(leftovers.isEmpty)
+    }
+
+    @Test("updates that cannot run on this Mac are rejected")
+    func incompatibleUpdatesAreRejected() {
+        let system = OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 1)
+        func reason(_ minimum: String?, _ architectures: [Int]) -> UpdateIncompatibility? {
+            UpdateIncompatibility.reason(
+                minimumSystemVersion: minimum,
+                executableArchitectures: architectures,
+                systemVersion: system,
+                architecture: NSBundleExecutableArchitectureARM64
+            )
+        }
+        let arm = [NSBundleExecutableArchitectureARM64]
+
+        #expect(reason("15.0", arm) == nil)
+        #expect(reason("15.4.1", arm) == nil)
+        #expect(reason("15", arm) == nil)
+        #expect(reason(nil, arm) == nil)
+        #expect(reason("15.4.2", arm) == .requiresSystemVersion("15.4.2"))
+        #expect(reason("16.0", arm) == .requiresSystemVersion("16.0"))
+        #expect(reason("newer", arm) == .requiresSystemVersion("newer"))
+        #expect(reason("15.0", [NSBundleExecutableArchitectureX86_64]) == .unsupportedArchitecture)
+        #expect(reason("15.0", []) == .unsupportedArchitecture)
+    }
+
+    @Test("automatic update checks are due once a day")
+    func automaticUpdateChecksAreDueOnceADay() {
+        let now = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        #expect(ReleaseUpdater.isAutomaticCheckDue(lastCheckDate: nil, now: now))
+        #expect(!ReleaseUpdater.isAutomaticCheckDue(lastCheckDate: now.addingTimeInterval(-86_399), now: now))
+        #expect(ReleaseUpdater.isAutomaticCheckDue(lastCheckDate: now.addingTimeInterval(-86_400), now: now))
+        #expect(ReleaseUpdater.isAutomaticCheckDue(lastCheckDate: now.addingTimeInterval(3_600), now: now))
+    }
+
     @Test("command runner drains large stdout and stderr")
     func commandRunnerDrainsLargeStdoutAndStderr() throws {
         let script = """

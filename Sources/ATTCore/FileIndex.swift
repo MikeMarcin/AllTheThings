@@ -343,6 +343,9 @@ public enum IndexWorkPriority: String, Sendable {
     }
 }
 
+/// Reports whether an index operation took effect and is saved. Called on any thread.
+public typealias IndexOperationCompletion = @Sendable (_ succeeded: Bool) -> Void
+
 public enum ReconciliationRequestResult: Equatable, Sendable {
     case ignored
     case started
@@ -4756,6 +4759,9 @@ public final class FileIndex: @unchecked Sendable {
     private var pendingReconciliationPaths = Set<String>()
     private var pendingReconciliationIncludesAllRoots = false
     private var pendingReconciliationPresentation: IndexActivityPresentation = .backgroundCatchUp
+    private var pendingReconciliationCompletions: [IndexOperationCompletion] = []
+    /// Completions of the rebuild or reconciliation running under each generation.
+    private var operationCompletionsByGeneration: [UInt64: [IndexOperationCompletion]] = [:]
     private var activeReconciliationPaths = Set<String>()
     private var activeReconciliationIncludesAllRoots = false
     private var isReconciliationDrainScheduled = false
@@ -5178,6 +5184,7 @@ public final class FileIndex: @unchecked Sendable {
 
         var drainedPendingWorks: [PendingRefreshWork] = []
         var drainedDurabilityCompletions: [PendingRefreshCompletion] = []
+        var droppedReconciliationCompletions: [IndexOperationCompletion] = []
         try indexQueue.sync {
             let checkpointBusy = checkpointPersistenceLock.withLock { checkpointWriteInFlight }
             let stillCanClear = !checkpointBusy && lock.withLock {
@@ -5210,6 +5217,8 @@ public final class FileIndex: @unchecked Sendable {
                 clearSnapshotDurabilityPendingWithoutLock()
                 pendingReconciliationPaths.removeAll(keepingCapacity: false)
                 pendingReconciliationIncludesAllRoots = false
+                droppedReconciliationCompletions = pendingReconciliationCompletions
+                pendingReconciliationCompletions.removeAll(keepingCapacity: false)
                 isReconciliationDrainScheduled = false
                 clearActiveReconciliationWithoutLock()
                 structuralDelta = nil
@@ -5233,13 +5242,23 @@ public final class FileIndex: @unchecked Sendable {
         for completion in drainedDurabilityCompletions {
             completion.completeOnePath()
         }
+        for completion in droppedReconciliationCompletions {
+            completion(false)
+        }
         publishStats()
     }
 
-    public func replaceRootsAndRebuild(_ rootURLs: [URL], mode: RebuildMode = .fresh) {
+    /// Calls `completion` once: with `true` when the rebuilt index is saved, or with
+    /// `false` when the rebuild failed or another operation replaced it first.
+    public func replaceRootsAndRebuild(
+        _ rootURLs: [URL],
+        mode: RebuildMode = .fresh,
+        completion: IndexOperationCompletion? = nil
+    ) {
         let canonicalRoots = canonicalizedRoots(rootURLs)
         guard canonicalRoots.count <= Self.maximumIndexedRootCount else {
             publishRootLimitFailure(count: canonicalRoots.count)
+            completion?(false)
             return
         }
         DiagnosticLogger.shared.log(
@@ -5287,6 +5306,9 @@ public final class FileIndex: @unchecked Sendable {
             activeOperationStartedAt = rebuildStarted
             lastCheckpointAt = nil
             resumedFromCheckpoint = false
+            if let completion {
+                operationCompletionsByGeneration[generation] = [completion]
+            }
             return (generation, supersededWorks)
         }
         if !rebuildState.supersededWorks.isEmpty {
@@ -5304,12 +5326,14 @@ public final class FileIndex: @unchecked Sendable {
         publishStats()
 
         indexQueue.async { [weak self] in
-            self?.rebuild(
+            guard let self else { return }
+            let didApply = self.rebuild(
                 roots: canonicalRoots,
                 mode: mode,
                 generation: rebuildState.generation,
                 started: rebuildStarted
             )
+            self.finishOperationCompletions(generation: rebuildState.generation, didApply: didApply)
         }
     }
 
@@ -5337,10 +5361,26 @@ public final class FileIndex: @unchecked Sendable {
         return checkpoint != nil
     }
 
+    /// When the result is `.started` or `.queued`, calls `completion` once: with `true`
+    /// when the reconciled index is saved, or with `false` when the reconciliation
+    /// failed or was dropped. For other results it never calls `completion`.
     @discardableResult
     public func reconcileIndexedRootsInBackground(
         rootURLs requestedRootURLs: [URL]? = nil,
-        activityPresentation requestedPresentation: IndexActivityPresentation = .foreground
+        activityPresentation requestedPresentation: IndexActivityPresentation = .foreground,
+        completion: IndexOperationCompletion? = nil
+    ) -> ReconciliationRequestResult {
+        requestReconciliation(
+            rootURLs: requestedRootURLs,
+            activityPresentation: requestedPresentation,
+            completions: completion.map { [$0] } ?? []
+        )
+    }
+
+    private func requestReconciliation(
+        rootURLs requestedRootURLs: [URL]?,
+        activityPresentation requestedPresentation: IndexActivityPresentation,
+        completions: [IndexOperationCompletion]
     ) -> ReconciliationRequestResult {
         let reconcileStarted = Date()
         let standardizedRequestedPaths = requestedRootURLs.map { urls in
@@ -5403,6 +5443,7 @@ public final class FileIndex: @unchecked Sendable {
                     reconcilesAllRoots: reconcilesAllRoots,
                     activityPresentation: requestedPresentation
                 )
+                pendingReconciliationCompletions.append(contentsOf: completions)
                 return .nonStarted(
                     result: .queued,
                     scopePaths: scopePaths,
@@ -5428,6 +5469,9 @@ public final class FileIndex: @unchecked Sendable {
             lastUpdated = Date()
             activeReconciliationPaths = Set(scopePaths)
             activeReconciliationIncludesAllRoots = reconcilesAllRoots
+            if !completions.isEmpty {
+                operationCompletionsByGeneration[generation] = completions
+            }
             return .started(
                 rootURLs: rootURLs,
                 allRootPaths: rootPaths,
@@ -5487,7 +5531,8 @@ public final class FileIndex: @unchecked Sendable {
             publishStats()
 
             indexQueue.async { [weak self] in
-                self?.reconcile(
+                guard let self else { return }
+                let didApply = self.reconcile(
                     roots: rootURLs,
                     allRootPaths: allRootPaths,
                     exclusions: exclusions,
@@ -5495,6 +5540,7 @@ public final class FileIndex: @unchecked Sendable {
                     started: reconcileStarted,
                     activityPresentation: requestedPresentation
                 )
+                self.finishOperationCompletions(generation: currentGeneration, didApply: didApply)
             }
             return .started
         }
@@ -5803,6 +5849,23 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
+    private func finishOperationCompletions(generation operationGeneration: UInt64, didApply: Bool) {
+        let failedOrDurable = lock.withLock { () -> [IndexOperationCompletion] in
+            guard let completions = operationCompletionsByGeneration.removeValue(forKey: operationGeneration) else {
+                return []
+            }
+            guard didApply, hasUnpersistedSnapshotChanges else { return completions }
+            // A large rebuild is searchable before its package is written.
+            pendingDurabilityCompletions.append(contentsOf: completions.map { completion in
+                PendingRefreshCompletion(pathCount: 1) { completion(true) }
+            })
+            return []
+        }
+        for completion in failedOrDurable {
+            completion(didApply)
+        }
+    }
+
     private static func reconciliationStatus(
         reconcilesAllRoots: Bool,
         activityPresentation: IndexActivityPresentation
@@ -5870,7 +5933,12 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func schedulePendingReconciliationDrainIfNeeded() {
-        let pending = lock.withLock { () -> (scopeURLs: [URL], activityPresentation: IndexActivityPresentation)? in
+        typealias PendingReconciliation = (
+            scopeURLs: [URL],
+            activityPresentation: IndexActivityPresentation,
+            completions: [IndexOperationCompletion]
+        )
+        let pending = lock.withLock { () -> PendingReconciliation? in
             guard
                 !indexing,
                 pendingRefreshPaths.isEmpty,
@@ -5886,23 +5954,36 @@ public final class FileIndex: @unchecked Sendable {
             pendingReconciliationIncludesAllRoots = false
             pendingReconciliationPaths.removeAll(keepingCapacity: false)
             pendingReconciliationPresentation = .backgroundCatchUp
+            let completions = pendingReconciliationCompletions
+            pendingReconciliationCompletions.removeAll(keepingCapacity: false)
 
             let urls = Self.reconciliationScopeURLs(for: requestedPaths, within: roots)
-            guard !urls.isEmpty else { return nil }
-            isReconciliationDrainScheduled = true
-            return (urls, presentation)
+            isReconciliationDrainScheduled = !urls.isEmpty
+            return (urls, presentation, completions)
         }
 
         guard let pending else { return }
+        guard !pending.scopeURLs.isEmpty else {
+            for completion in pending.completions {
+                completion(false)
+            }
+            return
+        }
         indexQueue.async { [weak self] in
             guard let self else { return }
             self.lock.withLock {
                 self.isReconciliationDrainScheduled = false
             }
-            self.reconcileIndexedRootsInBackground(
+            let result = self.requestReconciliation(
                 rootURLs: pending.scopeURLs,
-                activityPresentation: pending.activityPresentation
+                activityPresentation: pending.activityPresentation,
+                completions: pending.completions
             )
+            if result == .ignored || result == .coveredByActive {
+                for completion in pending.completions {
+                    completion(false)
+                }
+            }
         }
     }
 
@@ -12583,8 +12664,8 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public func deleteSnapshot() {
-        let (drainedPendingWorks, drainedDurabilityCompletions) = lock.withLock {
-            () -> ([PendingRefreshWork], [PendingRefreshCompletion]) in
+        let (drainedPendingWorks, drainedDurabilityCompletions, droppedReconciliationCompletions) = lock.withLock {
+            () -> ([PendingRefreshWork], [PendingRefreshCompletion], [IndexOperationCompletion]) in
             generation &+= 1
             persistRevision &+= 1
             refreshDrainScheduleGeneration &+= 1
@@ -12599,6 +12680,8 @@ public final class FileIndex: @unchecked Sendable {
             clearSnapshotDurabilityPendingWithoutLock()
             pendingReconciliationPaths.removeAll(keepingCapacity: false)
             pendingReconciliationIncludesAllRoots = false
+            let reconciliationCompletions = pendingReconciliationCompletions
+            pendingReconciliationCompletions.removeAll(keepingCapacity: false)
             isReconciliationDrainScheduled = false
             recordsByPath.removeAll(keepingCapacity: true)
             clearOptimizedSearchFallbackWithoutLock()
@@ -12620,12 +12703,15 @@ public final class FileIndex: @unchecked Sendable {
             activeOperationStartedAt = nil
             lastCheckpointAt = nil
             resumedFromCheckpoint = false
-            return (pendingWorks, durabilityCompletions)
+            return (pendingWorks, durabilityCompletions, reconciliationCompletions)
         }
         wakeBackgroundReconciliation()
         Self.completeSupersededPendingRefreshWorks(drainedPendingWorks)
         for completion in drainedDurabilityCompletions {
             completion.completeOnePath()
+        }
+        for completion in droppedReconciliationCompletions {
+            completion(false)
         }
         snapshotPackageLock.withLock {
             try? fileManager.removeItem(at: snapshotURL)
@@ -12849,8 +12935,9 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    private func rebuild(roots rootURLs: [URL], mode: RebuildMode, generation currentGeneration: UInt64, started: Date) {
-        guard isCurrentGeneration(currentGeneration) else { return }
+    /// Returns whether the scanned index became the searchable index.
+    private func rebuild(roots rootURLs: [URL], mode: RebuildMode, generation currentGeneration: UInt64, started: Date) -> Bool {
+        guard isCurrentGeneration(currentGeneration) else { return false }
         let maintenanceMeasurement = MaintenanceMeasurement(startedAt: started)
         let jobID = beginIndexJob("rebuild")
         defer { endIndexJob("rebuild", jobID: jobID) }
@@ -12916,27 +13003,27 @@ public final class FileIndex: @unchecked Sendable {
                     generation: currentGeneration
                 )
             }
-            return
+            return false
         }
 
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard isCurrentGeneration(currentGeneration) else { return false }
         recordScanFrontierMetrics(scanResult.frontierMetrics, generation: currentGeneration)
         guard let scanStore = scanResult.store else {
             failIndexing("Could not build scan store.", generation: currentGeneration)
-            return
+            return false
         }
         let publishesIntermediateSnapshots = shouldPublishSearchableSnapshotsDuringScan()
         if publishesIntermediateSnapshots {
             publishPrimary(scanStore, scanResult.visited, true)
         }
-        optimizeAndPublish(
+        let didApply = optimizeAndPublish(
             initialStore: scanStore,
             generation: currentGeneration,
             publishesIntermediateSnapshots: publishesIntermediateSnapshots,
             operationStartedAt: started,
             memoryTelemetryContext: MemoryTelemetryContext(scopeCount: rootURLs.count, reconcilesAllRoots: true)
         )
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard didApply, isCurrentGeneration(currentGeneration) else { return didApply }
         recordFullRebuild(duration: Date().timeIntervalSince(started))
         recordMaintenance(maintenanceMeasurement.operation(
             kind: .fullRebuild,
@@ -12956,8 +13043,10 @@ public final class FileIndex: @unchecked Sendable {
                 "durationSeconds": .publicDouble(Date().timeIntervalSince(started))
             ]
         )
+        return true
     }
 
+    /// Returns whether the reconciled index became the searchable index.
     private func reconcile(
         roots rootURLs: [URL],
         allRootPaths: [String],
@@ -12965,8 +13054,8 @@ public final class FileIndex: @unchecked Sendable {
         generation currentGeneration: UInt64,
         started: Date,
         activityPresentation: IndexActivityPresentation
-    ) {
-        guard isCurrentGeneration(currentGeneration) else { return }
+    ) -> Bool {
+        guard isCurrentGeneration(currentGeneration) else { return false }
         let maintenanceMeasurement = MaintenanceMeasurement(startedAt: started)
         let jobID = beginIndexJob("reconcile")
         defer { endIndexJob("reconcile", jobID: jobID) }
@@ -13037,10 +13126,10 @@ public final class FileIndex: @unchecked Sendable {
                     generation: currentGeneration
                 )
             }
-            return
+            return false
         }
 
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard isCurrentGeneration(currentGeneration) else { return false }
         recordScanFrontierMetrics(scanResult.frontierMetrics, generation: currentGeneration)
         let scanMetrics = scanResult.store.map { Self.countOnlyMetrics(for: $0) }
             ?? RecordCollectionMetrics(
@@ -13055,10 +13144,11 @@ public final class FileIndex: @unchecked Sendable {
             activeIndexJobs: currentActiveIndexJobCount(),
             context: telemetryContext
         )
+        let didApply: Bool
         if previousSnapshot.count == 0 {
             guard let scanStore = scanResult.store else {
                 failIndexing("Could not build reconciliation store.", generation: currentGeneration)
-                return
+                return false
             }
             MemoryTelemetry.log(
                 "reconcile.fullRoot.recordsReady",
@@ -13067,7 +13157,7 @@ public final class FileIndex: @unchecked Sendable {
                 activeIndexJobs: currentActiveIndexJobCount(),
                 context: telemetryContext
             )
-            optimizeAndPublish(
+            didApply = optimizeAndPublish(
                 initialStore: scanStore,
                 generation: currentGeneration,
                 publishesIntermediateSnapshots: false,
@@ -13078,9 +13168,9 @@ public final class FileIndex: @unchecked Sendable {
         } else {
             guard let reconciliationDelta = scanResult.reconciliationDelta else {
                 failIndexing("Could not build reconciliation delta.", generation: currentGeneration)
-                return
+                return false
             }
-            guard applyReconciliationDelta(
+            didApply = applyReconciliationDelta(
                 previousSnapshot: previousSnapshot,
                 scannedRootPaths: scannedRootPaths,
                 scanDelta: reconciliationDelta,
@@ -13089,11 +13179,9 @@ public final class FileIndex: @unchecked Sendable {
                 completionStatusPrefix: activityPresentation == .backgroundCatchUp ? "Caught up" : "Reconciled",
                 operationStartedAt: started,
                 memoryTelemetryContext: telemetryContext
-            ) else {
-                return
-            }
+            )
         }
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard didApply, isCurrentGeneration(currentGeneration) else { return didApply }
         recordFullRebuild(duration: Date().timeIntervalSince(started))
         let finalRecordCount = lock.withLock { searchSnapshot.resultCount }
         recordMaintenance(maintenanceMeasurement.operation(
@@ -13114,6 +13202,7 @@ public final class FileIndex: @unchecked Sendable {
                 "durationSeconds": .publicDouble(Date().timeIntervalSince(started))
             ]
         )
+        return true
     }
 
     private func applyReconciliationDelta(
@@ -13780,7 +13869,7 @@ public final class FileIndex: @unchecked Sendable {
         completionStatusPrefix: String,
         operationStartedAt: Date?,
         memoryTelemetryContext: MemoryTelemetryContext
-    ) {
+    ) -> Bool {
         let snapshot = SearchSnapshot(store: initialStore, buildsSearchStructures: false)
         let snapshotSettings = lock.withLock {
             (
@@ -13828,7 +13917,7 @@ public final class FileIndex: @unchecked Sendable {
             return true
         }
 
-        guard didFinish else { return }
+        guard didFinish else { return false }
         publishStats()
         MemoryTelemetry.log(
             "rebuild.primary.ready",
@@ -13841,7 +13930,7 @@ public final class FileIndex: @unchecked Sendable {
         if snapshotSettings.shouldReconcileAfterFinish,
            !snapshotSettings.usesExternalReconciliationHandler {
             requestBackgroundReconciliation()
-            return
+            return true
         }
         recordDeferredOptimization(reason: "largeRebuild", delay: 0)
         optimizeAndPersistSnapshotInBackground(
@@ -13855,6 +13944,7 @@ public final class FileIndex: @unchecked Sendable {
         if snapshotSettings.shouldReconcileAfterFinish {
             requestBackgroundReconciliation()
         }
+        return true
     }
 
     private func optimizeAndPersistSnapshotInBackground(
@@ -14271,20 +14361,19 @@ public final class FileIndex: @unchecked Sendable {
         completionStatusPrefix: String = "Indexed",
         operationStartedAt: Date? = nil,
         memoryTelemetryContext: MemoryTelemetryContext = .none
-    ) {
+    ) -> Bool {
         let recordCount = initialStore.storedResultCount ?? initialStore.count
         let deferredOptimizationThreshold = lock.withLock {
             deferredOptimizationRecordThreshold
         }
         if recordCount >= deferredOptimizationThreshold, publishesIntermediateSnapshots {
-            publishReadySnapshotAndOptimizeInBackground(
+            return publishReadySnapshotAndOptimizeInBackground(
                 initialStore: initialStore,
                 generation: currentGeneration,
                 completionStatusPrefix: completionStatusPrefix,
                 operationStartedAt: operationStartedAt,
                 memoryTelemetryContext: memoryTelemetryContext
             )
-            return
         }
 
         let recordSource = RecordPackageRecordSource(
@@ -14314,7 +14403,7 @@ public final class FileIndex: @unchecked Sendable {
             context: memoryTelemetryContext
         )
 
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard isCurrentGeneration(currentGeneration) else { return false }
         let searchableBeforeOptimization = lock.withLock { searchSnapshot.resultCount }
         publishRebuildStatus(
             phase: .optimizing,
@@ -14368,7 +14457,7 @@ public final class FileIndex: @unchecked Sendable {
                 activeIndexJobs: currentActiveIndexJobCount(),
                 context: memoryTelemetryContext
             )
-            optimizeMappedPackageAndPublish(
+            return optimizeMappedPackageAndPublish(
                 mappedStore: mappedStore,
                 packageURL: packageURL,
                 discoveredCount: recordCount,
@@ -14380,10 +14469,11 @@ public final class FileIndex: @unchecked Sendable {
             )
         } catch {
             failIndexing("Could not build compact index: \(error.localizedDescription)", generation: currentGeneration)
-            return
+            return false
         }
     }
 
+    @discardableResult
     private func optimizeMappedPackageAndPublish(
         mappedStore: MappedRecordStore,
         packageURL pendingMappedPackageURL: URL,
@@ -14393,13 +14483,13 @@ public final class FileIndex: @unchecked Sendable {
         completionStatusPrefix: String,
         operationStartedAt: Date?,
         memoryTelemetryContext: MemoryTelemetryContext
-    ) {
+    ) -> Bool {
         defer {
             if fileManager.fileExists(atPath: pendingMappedPackageURL.path) {
                 try? fileManager.removeItem(at: pendingMappedPackageURL)
             }
         }
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard isCurrentGeneration(currentGeneration) else { return false }
         var snapshot = SearchSnapshot(store: mappedStore, buildsSearchStructures: false)
         MemoryTelemetry.log(
             "optimize.mappedSnapshot.created",
@@ -14418,7 +14508,7 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard isCurrentGeneration(currentGeneration) else { return false }
         MemoryTelemetry.log(
             "optimize.nameGrams.begin",
             records: Self.countOnlyMetrics(for: snapshot.store),
@@ -14454,7 +14544,7 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard isCurrentGeneration(currentGeneration) else { return false }
         MemoryTelemetry.log(
             "optimize.extensions.begin",
             records: Self.countOnlyMetrics(for: snapshot.store),
@@ -14491,7 +14581,7 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard isCurrentGeneration(currentGeneration) else { return false }
         MemoryTelemetry.log(
             "optimize.modifiedSort.begin",
             records: Self.countOnlyMetrics(for: snapshot.store),
@@ -14528,7 +14618,7 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
-        guard isCurrentGeneration(currentGeneration) else { return }
+        guard isCurrentGeneration(currentGeneration) else { return false }
         publishRebuildStatus(
             phase: .saving,
             status: "Saving index",
@@ -14558,7 +14648,7 @@ public final class FileIndex: @unchecked Sendable {
             )
         } catch {
             failIndexing("Could not save optimized search index: \(error.localizedDescription)", generation: currentGeneration)
-            return
+            return false
         }
 
         MemoryTelemetry.log(
@@ -14569,7 +14659,7 @@ public final class FileIndex: @unchecked Sendable {
             activeIndexJobs: currentActiveIndexJobCount(),
             context: memoryTelemetryContext
         )
-        guard installMappedSnapshotPackage(pendingMappedPackageURL, generation: currentGeneration) else { return }
+        guard installMappedSnapshotPackage(pendingMappedPackageURL, generation: currentGeneration) else { return false }
         MemoryTelemetry.log(
             "optimize.installMappedSnapshot.end",
             records: Self.countOnlyMetrics(for: snapshot.store),
@@ -14633,6 +14723,7 @@ public final class FileIndex: @unchecked Sendable {
                 requestBackgroundReconciliation()
             }
         }
+        return didFinish
     }
 
     private func optimizeLoadedSnapshot(generation currentGeneration: UInt64) {

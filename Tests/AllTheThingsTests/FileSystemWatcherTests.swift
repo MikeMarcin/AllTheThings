@@ -56,6 +56,45 @@ struct FileSystemWatcherTests {
         #expect(store.eventID(for: rootB) == 100)
     }
 
+    @Test("an index build has no cursor until its index is saved")
+    func indexBuildHasNoCursorUntilItsIndexIsSaved() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        let cursorURL = directory.appendingPathComponent("fsevents-cursors.json", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let rootA = "/tmp/allthethings/root-a"
+        let rootB = "/tmp/allthethings/root-b"
+        let store = FSEventCursorStore(url: cursorURL, deferredUpdateInterval: 3_600)
+        store.markBaseline(for: [rootA, rootB], eventID: 100)
+        store.updateDeferred([rootA: 150])
+        store.beginIndexBuild(for: [rootA], eventID: 200)
+
+        // What the next launch sees when the build is interrupted here.
+        let relaunched = FSEventCursorStore(url: cursorURL)
+        #expect(relaunched.eventID(for: rootA) == nil)
+        #expect(relaunched.eventID(for: rootB) == 100)
+        #expect(relaunched.interruptedIndexBuildEventID(for: [rootA]) == 200)
+        #expect(relaunched.interruptedIndexBuildEventID(for: [rootA, rootB]) == nil)
+
+        // A checkpoint of the first build may be resumed, so its event ID stays.
+        relaunched.beginIndexBuild(for: [rootA], eventID: 300)
+        #expect(relaunched.interruptedIndexBuildEventID(for: [rootA]) == 200)
+
+        relaunched.markBaseline(for: [rootA], eventID: 300)
+        let finished = FSEventCursorStore(url: cursorURL)
+        #expect(finished.eventID(for: rootA) == 300)
+        #expect(finished.interruptedIndexBuildEventID(for: [rootA]) == nil)
+    }
+
+    @Test("a failed catch-up is repeated less and less often")
+    func failedCatchUpBacksOff() {
+        var backoff = FSEventCatchUpRetryBackoff()
+        #expect((0..<7).map { _ in backoff.nextDelay() } == [5, 30, 120, 600, 1_800, 1_800, 1_800])
+        backoff.reset()
+        #expect(backoff.nextDelay() == 5)
+    }
+
     @Test("live FSEvent cursor updates stay in memory until flush")
     func liveFSEventCursorUpdatesAreDeferred() throws {
         let directory = FileManager.default.temporaryDirectory

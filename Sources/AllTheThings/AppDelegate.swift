@@ -112,10 +112,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
             ]
         )
         fileIndex.recordAppLaunch(appVersion: Self.appVersionString)
-        let window = launchedAsLoginItem ? nil : showPrimaryWindow(activate: true)
+        if launchedAsLoginItem {
+            primarySearchWindowController().startIndexingWithoutWindow()
+        } else {
+            _ = showPrimaryWindow(activate: true)
+        }
         configureGlobalHotKeys(presentsErrors: !launchedAsLoginItem)
-        if !launchedAsLoginItem {
-            ReleaseUpdater.shared.checkAutomaticallyIfNeeded(presentingWindow: window)
+        ReleaseUpdater.shared.startAutomaticChecks { [weak self] in
+            self?.windowController?.window
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard didFinishLaunching else { return }
+        // The window that shows update announcements may open in the same activation.
+        DispatchQueue.main.async {
+            ReleaseUpdater.shared.resumeAutomaticChecks()
         }
     }
 
@@ -142,6 +154,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
         controller.window?.orderFrontRegardless()
         if activate {
             NSApp.activate()
+            // An announcement may have waited for a window.
+            DispatchQueue.main.async {
+                ReleaseUpdater.shared.resumeAutomaticChecks()
+            }
         }
 
         return controller.window
@@ -652,14 +668,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSSear
         let roots = AppSettings.indexedRoots(defaults: defaults)
         guard !roots.isEmpty else { return }
 
-        if let windowController {
-            windowController.reindexConfiguredRootsFromSettings()
-            return
-        }
-
-        fileIndex.setPublishesSearchableSnapshotsDuringScan(false)
-        fileIndex.updateExclusionPatterns(AppSettings.exclusionPatterns(defaults: defaults))
-        fileIndex.replaceRootsAndRebuild(roots, mode: .fresh)
+        // The controller also watches the file system while the index is built.
+        primarySearchWindowController().reindexConfiguredRootsFromSettings()
     }
 
     @MainActor

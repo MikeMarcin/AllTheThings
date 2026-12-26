@@ -4761,6 +4761,59 @@ struct FileIndexTests {
         ), maxResults: 10).results.contains { $0.record.path == addedFile.path })
     }
 
+    @Test("index operations report when their result is saved")
+    func indexOperationsReportWhenTheirResultIsSaved() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        try "one".write(to: root.appendingPathComponent("SavedOne.swift"), atomically: true, encoding: .utf8)
+
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        func savedNames() -> Set<String> {
+            let saved = FileIndex(applicationName: applicationName)
+            return Set(saved.search(SearchRequest(
+                query: "name:Saved",
+                sort: SortSpec(column: .name, ascending: true)
+            ), maxResults: 10).results.map(\.record.name))
+        }
+
+        // The first rebuild is replaced before it can finish.
+        let outcomes = OperationOutcomes()
+        index.withIndexQueueHeldForTesting {
+            index.replaceRootsAndRebuild([root], mode: .fresh) { outcomes.record("replaced", $0) }
+            index.replaceRootsAndRebuild([root], mode: .fresh) { outcomes.record("rebuild", $0) }
+            // The running rebuild does not cover this request, so it waits.
+            let result = index.reconcileIndexedRootsInBackground { outcomes.record("queued", $0) }
+            #expect(result == .queued)
+        }
+        try await waitUntil(timeout: .seconds(20)) { outcomes.values.count == 3 }
+        #expect(outcomes.values == ["replaced": false, "rebuild": true, "queued": true])
+
+        // A rebuild that becomes searchable first reports only once it is written.
+        try "two".write(to: root.appendingPathComponent("SavedTwo.swift"), atomically: true, encoding: .utf8)
+        index.setDeferredOptimizationRecordThresholdForTesting(1)
+        let savedAtCompletion = OperationOutcomes()
+        index.replaceRootsAndRebuild([root], mode: .fresh) { succeeded in
+            savedAtCompletion.record("succeeded", succeeded)
+            savedAtCompletion.record("pending", index.hasPendingDurabilityForTesting())
+        }
+        try await waitUntil(timeout: .seconds(20)) { savedAtCompletion.values.count == 2 }
+        #expect(savedAtCompletion.values == ["succeeded": true, "pending": false])
+        #expect(savedNames() == ["SavedOne.swift", "SavedTwo.swift"])
+
+        try "three".write(to: root.appendingPathComponent("SavedThree.swift"), atomically: true, encoding: .utf8)
+        let reconciled = OperationOutcomes()
+        let result = index.reconcileIndexedRootsInBackground { reconciled.record("done", $0) }
+        #expect(result == .started)
+        try await waitUntil(timeout: .seconds(20)) { reconciled.values.count == 1 }
+        #expect(reconciled.values == ["done": true])
+        #expect(savedNames() == ["SavedOne.swift", "SavedTwo.swift", "SavedThree.swift"])
+    }
+
     @Test("search applies name sort to small result sets")
     func searchAppliesNameSortToSmallResultSets() async throws {
         let fileManager = FileManager.default
@@ -8311,6 +8364,17 @@ private final class StatsRecorder: @unchecked Sendable {
         lock.withLock {
             stats
         }
+    }
+}
+
+private final class OperationOutcomes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Bool] = [:]
+
+    var values: [String: Bool] { lock.withLock { storage } }
+
+    func record(_ name: String, _ outcome: Bool) {
+        lock.withLock { storage[name] = outcome }
     }
 }
 

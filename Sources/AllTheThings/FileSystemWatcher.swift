@@ -1679,6 +1679,14 @@ private final class FSEventHistoryReplaySession: FSEventHistoryReplayCancellable
 final class FSEventCursorStore: @unchecked Sendable {
     static let `default` = FSEventCursorStore(url: defaultURL())
 
+    /// The cursors that belong to the index stored in `dataDirectory`.
+    static func store(inDataDirectory dataDirectory: URL) -> FSEventCursorStore {
+        let url = dataDirectory.appendingPathComponent(defaultURL().lastPathComponent, isDirectory: false)
+        return url.standardizedFileURL == `default`.url.standardizedFileURL
+            ? .default
+            : FSEventCursorStore(url: url)
+    }
+
     private let url: URL
     private let fileManager: FileManager
     private let deferredUpdateInterval: TimeInterval
@@ -1786,8 +1794,52 @@ final class FSEventCursorStore: @unchecked Sendable {
     }
 
     func markBaseline(for roots: [String], eventID: UInt64 = UInt64(FSEventsGetCurrentEventId())) {
-        let baselines = Dictionary(uniqueKeysWithValues: roots.map { ($0, eventID) })
-        update(baselines)
+        lock.lock()
+        defer { lock.unlock() }
+
+        pendingSave?.cancel()
+        pendingSave = nil
+        var cursors = load()
+        merge(pendingUpdates, into: &cursors)
+        pendingUpdates.removeAll(keepingCapacity: true)
+        for root in roots {
+            let key = key(for: root)
+            cursors[key] = max(cursors[key] ?? 0, eventID)
+            cursors.removeValue(forKey: buildKey(for: root))
+        }
+        save(cursors)
+    }
+
+    /// Records that a fresh index build scans `roots` from `eventID` on. Until
+    /// `markBaseline` confirms the saved index, the roots have no cursor, so an
+    /// interrupted build leads to a full reconciliation of the older index.
+    func beginIndexBuild(for roots: [String], eventID: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        pendingSave?.cancel()
+        pendingSave = nil
+        var cursors = load()
+        merge(pendingUpdates, into: &cursors)
+        pendingUpdates.removeAll(keepingCapacity: true)
+        for root in roots {
+            cursors.removeValue(forKey: key(for: root))
+            // A scan checkpoint of an earlier interrupted build may still be resumed.
+            let buildKey = buildKey(for: root)
+            cursors[buildKey] = min(cursors[buildKey] ?? eventID, eventID)
+        }
+        save(cursors)
+    }
+
+    /// The event ID from which an interrupted build of all `roots` must catch up.
+    func interruptedIndexBuildEventID(for roots: [String]) -> UInt64? {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let cursors = load()
+        let eventIDs = roots.compactMap { cursors[buildKey(for: $0)] }
+        guard eventIDs.count == roots.count else { return nil }
+        return eventIDs.min()
     }
 
     func invalidate(roots: [String]) {
@@ -1801,6 +1853,7 @@ final class FSEventCursorStore: @unchecked Sendable {
         for root in roots {
             let key = key(for: root)
             cursors.removeValue(forKey: key)
+            cursors.removeValue(forKey: buildKey(for: root))
             pendingUpdates.removeValue(forKey: key)
         }
         save(cursors)
@@ -1855,6 +1908,10 @@ final class FSEventCursorStore: @unchecked Sendable {
 
     private func key(for root: String) -> String {
         "root-\(FileRecordStableHash.hash(root))"
+    }
+
+    private func buildKey(for root: String) -> String {
+        "build-\(FileRecordStableHash.hash(root))"
     }
 
     private static func defaultURL() -> URL {

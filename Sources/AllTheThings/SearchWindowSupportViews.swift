@@ -677,9 +677,13 @@ final class SearchCancellationToken: @unchecked Sendable {
 enum FileActionTargeting {
     static func rowIndexes(
         contextMenuTargetRow: Int?,
+        contextMenuTargetIsGone: Bool = false,
         selectedRowIndexes: IndexSet,
         rowCount: Int
     ) -> IndexSet {
+        // The menu was opened for a row that has left the results. Its actions must
+        // not apply to the selection instead.
+        guard !contextMenuTargetIsGone else { return [] }
         let validSelection = IndexSet(selectedRowIndexes.filter { row in
             row >= 0 && row < rowCount
         })
@@ -692,6 +696,21 @@ enum FileActionTargeting {
         }
 
         return validSelection
+    }
+}
+
+@MainActor
+enum FinderInfoPanel {
+    static let serviceName = "Finder/Show Info"
+
+    /// Opens Finder's info window through its system service, which needs no
+    /// permission to control Finder.
+    static func show(path: String) -> Bool {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.declareTypes([.string], owner: nil)
+        return pasteboard.setString(path, forType: .string)
+            && NSPerformService(serviceName, pasteboard)
     }
 }
 
