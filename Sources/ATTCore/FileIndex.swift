@@ -14032,10 +14032,7 @@ public final class FileIndex: @unchecked Sendable {
                     context: memoryTelemetryContext
                 )
                 try MappedRecordStore.writePackage(
-                    recordSource: RecordPackageRecordSource(
-                        estimatedRecordCount: recordCount,
-                        enumerateRecords: store.forEachResultRecord
-                    ),
+                    recordSource: RecordPackageRecordSource(store: store),
                     roots: roots,
                     exclusionPatterns: exclusionPatterns,
                     packageURL: packageURL,
@@ -14241,23 +14238,6 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    private static func scopedMergedRecordSource(
-        previousStore: RecordStore,
-        scannedRootPaths: [String],
-        scanRecords: [String: FileRecord]
-    ) -> RecordPackageRecordSource {
-        let retainedEstimate = previousStore.storedResultCount ?? previousStore.count
-        return RecordPackageRecordSource(estimatedRecordCount: retainedEstimate + scanRecords.count) { emit in
-            previousStore.forEachResultRecord { record in
-                guard !Self.path(record.path, isContainedIn: scannedRootPaths) else { return }
-                emit(record)
-            }
-            for record in scanRecords.values {
-                emit(record)
-            }
-        }
-    }
-
     private func optimizeScopedMergeAndPublish(
         previousStore: RecordStore,
         scannedRootPaths: [String],
@@ -14267,11 +14247,8 @@ public final class FileIndex: @unchecked Sendable {
         operationStartedAt: Date?,
         memoryTelemetryContext: MemoryTelemetryContext
     ) {
-        let recordSource = Self.scopedMergedRecordSource(
-            previousStore: previousStore,
-            scannedRootPaths: scannedRootPaths,
-            scanRecords: scanRecords
-        )
+        let recordSource = RecordPackageRecordSource(store: previousStore)
+            .replacingSubtrees(atPaths: scannedRootPaths, with: scanRecords.values)
         let estimatedMetrics = RecordCollectionMetrics(
             recordCount: recordSource.estimatedRecordCount,
             totalPathBytes: 0,
@@ -14376,10 +14353,7 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
-        let recordSource = RecordPackageRecordSource(
-            estimatedRecordCount: recordCount,
-            enumerateRecords: initialStore.forEachResultRecord
-        )
+        let recordSource = RecordPackageRecordSource(store: initialStore)
         let estimatedMetrics = RecordCollectionMetrics(
             recordCount: recordCount,
             totalPathBytes: 0,
@@ -18049,10 +18023,7 @@ public final class FileIndex: @unchecked Sendable {
         cleanupStaleTemporaryFiles()
         let store = compaction.snapshot.store
         try MappedRecordStore.writePackage(
-            recordSource: RecordPackageRecordSource(
-                estimatedRecordCount: store.storedResultCount ?? store.count,
-                enumerateRecords: store.forEachResultRecord
-            ),
+            recordSource: RecordPackageRecordSource(store: store),
             roots: compaction.roots,
             exclusionPatterns: compaction.exclusionPatterns,
             packageURL: compaction.packageURL,
@@ -19207,10 +19178,7 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         try MappedRecordStore.writePackage(
-            recordSource: RecordPackageRecordSource(
-                estimatedRecordCount: store.storedResultCount ?? store.count,
-                enumerateRecords: store.forEachResultRecord
-            ),
+            recordSource: RecordPackageRecordSource(store: store),
             roots: roots,
             exclusionPatterns: exclusionPatterns,
             packageURL: temporaryURL,
@@ -19341,10 +19309,7 @@ public final class FileIndex: @unchecked Sendable {
 
             do {
                 try MappedRecordStore.writePackage(
-                    recordSource: RecordPackageRecordSource(
-                        estimatedRecordCount: progress.store.storedResultCount ?? progress.store.count,
-                        enumerateRecords: progress.store.forEachResultRecord
-                    ),
+                    recordSource: RecordPackageRecordSource(store: progress.store),
                     roots: roots,
                     exclusionPatterns: exclusionPatterns,
                     packageURL: temporaryURL,

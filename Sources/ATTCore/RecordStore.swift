@@ -200,35 +200,15 @@ struct RootAttributionTable: Codable, Equatable, Sendable {
     }
 
     static func build(
-        roots rawRoots: [String],
+        roots: [String],
         rowCount: Int,
         inputAt: (Int) -> RootAttributionInput
     ) throws -> RootAttributionBuildResult {
-        let normalizedRoots = normalizedRootPaths(rawRoots)
-        guard normalizedRoots.count <= maximumRootCount else {
-            throw RootAttributionError.tooManyRoots(normalizedRoots.count)
-        }
-
-        var summaries = normalizedRoots.enumerated().map { index, path in
-            RootAttributionSummary(id: UInt16(index), path: path)
-        }
-        let matcher = RootAttributionMatcher(summaries: summaries)
-
-        var rowRootIDs: [UInt16] = []
-        rowRootIDs.reserveCapacity(rowCount)
-
+        var builder = try RootAttributionBuilder(roots: roots, rowCount: rowCount)
         for rowID in 0..<rowCount {
-            let input = inputAt(rowID)
-            let ownerID = matcher.rootID(forNormalizedPath: input.path) ?? unassignedRootID
-            rowRootIDs.append(ownerID)
-            guard ownerID != unassignedRootID, input.isResultRow else { continue }
-            summaries[Int(ownerID)].apply(input)
+            builder.append(inputAt(rowID))
         }
-
-        return RootAttributionBuildResult(
-            table: RootAttributionTable(roots: summaries),
-            rootIDs: rowRootIDs
-        )
+        return RootAttributionBuildResult(table: builder.table, rootIDs: builder.rootIDs)
     }
 
     static func normalizedRootPaths(_ roots: [String]) -> [String] {
@@ -250,6 +230,50 @@ struct RootAttributionTable: Codable, Equatable, Sendable {
         guard !standardized.isEmpty, standardized != "." else { return "" }
         guard standardized.hasPrefix("/") else { return "/" + standardized }
         return standardized
+    }
+}
+
+/// Assigns rows to their indexed root in order and totals each root.
+struct RootAttributionBuilder {
+    private(set) var rootIDs: [UInt16] = []
+    private var summaries: [RootAttributionSummary]
+    private let matcher: RootAttributionMatcher
+    private let rootNames: Set<String>
+
+    var table: RootAttributionTable { RootAttributionTable(roots: summaries) }
+
+    init(roots: [String], rowCount: Int) throws {
+        let normalizedRoots = RootAttributionTable.normalizedRootPaths(roots)
+        guard normalizedRoots.count <= RootAttributionTable.maximumRootCount else {
+            throw RootAttributionError.tooManyRoots(normalizedRoots.count)
+        }
+        summaries = normalizedRoots.enumerated().map { index, path in
+            RootAttributionSummary(id: UInt16(index), path: path)
+        }
+        matcher = RootAttributionMatcher(summaries: summaries)
+        rootNames = Set(normalizedRoots.map { ($0 as NSString).lastPathComponent })
+        rootIDs.reserveCapacity(rowCount)
+    }
+
+    mutating func append(_ input: RootAttributionInput) {
+        append(input, rootID: matcher.rootID(forNormalizedPath: input.path))
+    }
+
+    /// Appends a row whose parent was already appended. The row belongs to its
+    /// parent's root unless it can be a root itself.
+    mutating func append(_ input: RootAttributionInput, name: String, parentRow: Int32) {
+        guard parentRow >= 0, parentRow < rootIDs.count, !rootNames.contains(name) else {
+            append(input)
+            return
+        }
+        append(input, rootID: rootIDs[Int(parentRow)])
+    }
+
+    private mutating func append(_ input: RootAttributionInput, rootID: UInt16?) {
+        let rootID = rootID ?? RootAttributionTable.unassignedRootID
+        rootIDs.append(rootID)
+        guard rootID != RootAttributionTable.unassignedRootID, input.isResultRow else { return }
+        summaries[Int(rootID)].apply(input)
     }
 }
 
@@ -521,31 +545,6 @@ struct RecordSearchView: Sendable {
 
     func materializedRecord() -> FileRecord {
         store.record(at: rowID)
-    }
-}
-
-struct RecordPackageRecordSource {
-    let estimatedRecordCount: Int
-    private let enumerateRecords: (@escaping (FileRecord) -> Void) -> Void
-
-    init(
-        estimatedRecordCount: Int,
-        enumerateRecords: @escaping (@escaping (FileRecord) -> Void) -> Void
-    ) {
-        self.estimatedRecordCount = max(estimatedRecordCount, 0)
-        self.enumerateRecords = enumerateRecords
-    }
-
-    init(records: [FileRecord]) {
-        self.init(estimatedRecordCount: records.count) { emit in
-            for record in records {
-                emit(record)
-            }
-        }
-    }
-
-    func forEachRecord(_ body: @escaping (FileRecord) -> Void) {
-        enumerateRecords(body)
     }
 }
 
@@ -2490,6 +2489,26 @@ final class MappedRecordStore: RecordStore {
         )
     }
 
+    func packageRowFields(at index: Int, parentPath: String?) -> PackageRowFields {
+        let row = readRow(index)
+        let name = string(offset: row.nameOffset, length: row.nameLength)
+        let directoryPath = parentPath ?? directoryPath(at: index)
+        return PackageRowFields(
+            id: row.id,
+            path: Self.join(directory: directoryPath, name: name),
+            name: name,
+            normalizedName: string(offset: row.normalizedNameOffset, length: row.normalizedNameLength),
+            directoryPath: directoryPath,
+            fileExtension: intern(extensions, id: row.extensionID),
+            sizeBytes: row.sizeBytes,
+            modifiedTime: TimeInterval(bitPattern: row.modifiedBits),
+            createdTime: row.flags & 4 == 0 ? nil : TimeInterval(bitPattern: row.createdBits),
+            isDirectory: row.flags & 1 != 0,
+            isHidden: row.flags & 2 != 0,
+            volumeName: intern(volumes, id: row.volumeID)
+        )
+    }
+
     func rowID(forPath path: String) -> Int? {
         let hash = FileRecord.stableID(for: path)
         let lookupCount = pathLookupCount
@@ -3164,178 +3183,6 @@ final class MappedRecordStore: RecordStore {
         }
     }
 
-    private struct PackageRow {
-        let record: FileRecord
-        let isVirtual: Bool
-    }
-
-    struct PackageRowPreparationDiagnostics: Equatable, Sendable {
-        let sourceRecordCount: Int
-        let resultRowCount: Int
-        let virtualRowCount: Int
-        let ancestorPathProbeCount: Int
-    }
-
-    private struct PreparedPackageRows {
-        let rows: [PackageRow]
-        let diagnostics: PackageRowPreparationDiagnostics
-    }
-
-    private static func preparePackageRows(
-        recordSource: RecordPackageRecordSource,
-        roots: [String]
-    ) -> PreparedPackageRows {
-        var rowsByPath: [String: PackageRow] = [:]
-        rowsByPath.reserveCapacity(recordSource.estimatedRecordCount)
-        var sourceRecordCount = 0
-        var directoryPaths = Set<String>()
-        directoryPaths.reserveCapacity(min(recordSource.estimatedRecordCount, 4_096))
-
-        recordSource.forEachRecord { record in
-            sourceRecordCount += 1
-            rowsByPath[record.path] = PackageRow(record: record, isVirtual: false)
-            if record.directoryPath != "/", !record.directoryPath.isEmpty {
-                directoryPaths.insert(record.directoryPath)
-            }
-        }
-
-        var ancestorPathProbeCount = 0
-        var virtualRowCount = 0
-
-        func addMissingVirtualDirectory(_ path: String) {
-            rowsByPath[path] = PackageRow(
-                record: virtualDirectoryRecord(path: path),
-                isVirtual: true
-            )
-            virtualRowCount += 1
-        }
-
-        // Roots must retain their complete ancestor chain even when the root itself
-        // is already represented by a real row.
-        for root in roots {
-            var path = packageAncestorPath(through: root)
-            while let currentPath = path, currentPath != "/", !currentPath.isEmpty {
-                ancestorPathProbeCount += 1
-                if rowsByPath[currentPath] == nil {
-                    addMissingVirtualDirectory(currentPath)
-                }
-                path = packageParentPath(of: currentPath)
-            }
-        }
-
-        // Most records share a directory. Walk each distinct immediate parent only
-        // until it joins a chain that is already complete instead of rebuilding all
-        // ancestor strings for every record.
-        for directoryPath in directoryPaths {
-            var path = packageAncestorPath(through: directoryPath)
-            while let currentPath = path, currentPath != "/", !currentPath.isEmpty {
-                ancestorPathProbeCount += 1
-                guard rowsByPath[currentPath] == nil else { break }
-                addMissingVirtualDirectory(currentPath)
-                path = packageParentPath(of: currentPath)
-            }
-        }
-
-        var childrenByParent: [String: [String]] = [:]
-        childrenByParent.reserveCapacity(rowsByPath.count)
-        for (path, row) in rowsByPath {
-            let parent = parentPath(for: row.record)
-            let parentKey = parent.flatMap { rowsByPath[$0] == nil ? nil : $0 } ?? ""
-            childrenByParent[parentKey, default: []].append(path)
-        }
-
-        for key in childrenByParent.keys {
-            childrenByParent[key]?.sort()
-        }
-
-        var ordered: [PackageRow] = []
-        ordered.reserveCapacity(rowsByPath.count)
-        var seen = Set<String>()
-        seen.reserveCapacity(rowsByPath.count)
-
-        func appendDepthFirst(_ path: String) {
-            guard seen.insert(path).inserted, let row = rowsByPath[path] else { return }
-            ordered.append(row)
-            for child in childrenByParent[path] ?? [] {
-                appendDepthFirst(child)
-            }
-        }
-
-        for rootPath in childrenByParent[""] ?? [] {
-            appendDepthFirst(rootPath)
-        }
-
-        if ordered.count != rowsByPath.count {
-            for path in rowsByPath.keys.sorted() {
-                appendDepthFirst(path)
-            }
-        }
-
-        return PreparedPackageRows(
-            rows: ordered,
-            diagnostics: PackageRowPreparationDiagnostics(
-                sourceRecordCount: sourceRecordCount,
-                resultRowCount: ordered.count - virtualRowCount,
-                virtualRowCount: virtualRowCount,
-                ancestorPathProbeCount: ancestorPathProbeCount
-            )
-        )
-    }
-
-    private static func packageAncestorPath(through path: String) -> String? {
-        let components = path.split(separator: "/")
-        guard !components.isEmpty else { return nil }
-        return "/" + components.joined(separator: "/")
-    }
-
-    private static func packageParentPath(of path: String) -> String? {
-        guard
-            path != "/",
-            !path.isEmpty,
-            let separator = path.lastIndex(of: "/"),
-            separator != path.startIndex
-        else {
-            return nil
-        }
-        return String(path[..<separator])
-    }
-
-    static func packageRowPreparationDiagnosticsForTesting(
-        records: [FileRecord],
-        roots: [String]
-    ) -> PackageRowPreparationDiagnostics {
-        preparePackageRows(
-            recordSource: RecordPackageRecordSource(records: records),
-            roots: roots
-        ).diagnostics
-    }
-
-    private static func parentPath(for record: FileRecord) -> String? {
-        guard record.directoryPath != record.path else { return nil }
-        return record.directoryPath
-    }
-
-    private static func virtualDirectoryRecord(path: String) -> FileRecord {
-        let url = URL(fileURLWithPath: path)
-        let parent = url.deletingLastPathComponent().path
-        let name = url.lastPathComponent.isEmpty ? path : url.lastPathComponent
-        return FileRecord(
-            id: FileRecord.stableID(for: "att-virtual:\(path)"),
-            path: path,
-            name: name,
-            directoryPath: parent == path ? "/" : parent,
-            fileExtension: FuzzyMatcher.normalize(url.pathExtension),
-            sizeBytes: 0,
-            modifiedTime: 0,
-            createdTime: nil,
-            isDirectory: true,
-            isHidden: FileRecord.pathIsHidden(path),
-            volumeName: "",
-            normalizedName: FuzzyMatcher.normalize(name),
-            normalizedPath: FuzzyMatcher.normalize(path)
-        )
-    }
-
     static func writePackage(
         records: [FileRecord],
         roots: [String],
@@ -3366,42 +3213,17 @@ final class MappedRecordStore: RecordStore {
             try fileManager.removeItem(at: packageURL)
         }
         try fileManager.createDirectory(at: packageURL, withIntermediateDirectories: true)
-        let preparedRows = preparePackageRows(recordSource: recordSource, roots: roots)
-        let packageRows = preparedRows.rows
-        let resultCount = preparedRows.diagnostics.resultRowCount
-        let rootAttribution = try RootAttributionTable.build(roots: roots, rowCount: packageRows.count) { index in
-            let row = packageRows[index]
-            return RootAttributionInput(
-                path: row.record.path,
-                isResultRow: !row.isVirtual,
-                isDirectory: row.record.isDirectory,
-                isHidden: row.record.isHidden,
-                sizeBytes: row.record.sizeBytes
-            )
-        }
-
-        try JSONEncoder().encode(rootAttribution.table).write(
-            to: packageURL.appendingPathComponent(SnapshotLayout.FileName.roots, isDirectory: false),
-            options: .atomic
-        )
-
+        let layout = PackageRowLayout(source: recordSource, roots: roots)
+        let parents = layout.parentRows
+        var rootAttribution = try RootAttributionBuilder(roots: roots, rowCount: layout.count)
         var extensionIDs: [String: UInt32] = ["": 0]
         var volumeIDs: [String: UInt32] = ["": 0]
-        for row in packageRows {
-            let record = row.record
-            if extensionIDs[record.fileExtension] == nil {
-                extensionIDs[record.fileExtension] = UInt32(extensionIDs.count)
-            }
-            if volumeIDs[record.volumeName] == nil {
-                volumeIDs[record.volumeName] = UInt32(volumeIDs.count)
-            }
+        func internID(_ value: String, in ids: inout [String: UInt32]) -> UInt32 {
+            if let id = ids[value] { return id }
+            let id = UInt32(ids.count)
+            ids[value] = id
+            return id
         }
-
-        try writeInterns(
-            extensions: sortedInterns(extensionIDs),
-            volumes: sortedInterns(volumeIDs),
-            to: packageURL.appendingPathComponent(SnapshotLayout.FileName.interns, isDirectory: false)
-        )
 
         let stringsURL = packageURL.appendingPathComponent(SnapshotLayout.FileName.strings, isDirectory: false)
         let recordsURL = packageURL.appendingPathComponent(SnapshotLayout.FileName.records, isDirectory: false)
@@ -3442,46 +3264,44 @@ final class MappedRecordStore: RecordStore {
             return result
         }
 
-        var pathToRow: [String: Int32] = [:]
-        pathToRow.reserveCapacity(packageRows.count)
-        for (index, row) in packageRows.enumerated() {
-            pathToRow[row.record.path] = Int32(index)
-        }
-
         var header = Data()
         header.appendUInt64LE(Self.recordsMagic)
         header.appendUInt32LE(Self.recordsVersion)
         header.appendUInt32LE(UInt32(Self.rowSize))
-        header.appendUInt64LE(UInt64(packageRows.count))
+        header.appendUInt64LE(UInt64(layout.count))
         header.appendUInt64LE(0)
         try recordsWriter.write(contentsOf: header)
 
         var lookupEntries: [(hash: UInt64, rowID: Int32)] = []
-        lookupEntries.reserveCapacity(packageRows.count)
+        lookupEntries.reserveCapacity(layout.count)
         var parentColumn = Data()
-        parentColumn.reserveCapacity(packageRows.count * 4)
+        parentColumn.reserveCapacity(layout.count * 4)
         var flagColumn = Data()
-        flagColumn.reserveCapacity(packageRows.count)
-        var parents: [Int32] = []
-        parents.reserveCapacity(packageRows.count)
+        flagColumn.reserveCapacity(layout.count)
         var flagBytes: [UInt8] = []
-        flagBytes.reserveCapacity(packageRows.count)
-        var depths = Array(repeating: UInt16(0), count: packageRows.count)
-        var rootIDColumn = Data()
-        rootIDColumn.reserveCapacity(packageRows.count * 2)
+        flagBytes.reserveCapacity(layout.count)
+        var depths = Array(repeating: UInt16(0), count: layout.count)
 
         var rowBuffer = Data()
         rowBuffer.reserveCapacity(Self.rowSize)
+        // Rows are depth first, so the parent of a row is always the nearest
+        // directory still open above it.
+        var openDirectories: [(row: Int32, path: String)] = []
         var batchStart = 0
-        while batchStart < packageRows.count {
-            let batchEnd = min(batchStart + 4_096, packageRows.count)
+        while batchStart < layout.count {
+            let batchEnd = min(batchStart + 4_096, layout.count)
             try autoreleasepool {
                 for index in batchStart..<batchEnd {
-                    let packageRow = packageRows[index]
-                    let record = packageRow.record
+                    let parent = parents[index]
+                    while let directory = openDirectories.last, directory.row != parent {
+                        openDirectories.removeLast()
+                    }
+                    let record = layout.fields(at: index, parentPath: openDirectories.last?.path)
+                    if index + 1 < parents.count, parents[index + 1] == Int32(index) {
+                        openDirectories.append((Int32(index), record.path))
+                    }
                     let name = try appendString(record.name)
                     let normalizedName = try appendString(record.normalizedName)
-                    let parent = record.directoryPath == record.path ? -1 : (pathToRow[record.directoryPath] ?? -1)
                     let baseDirectory: (offset: UInt64, length: UInt32) = parent >= 0 ? (0, 0) : try appendString(record.directoryPath)
                     let normalizedDirectory: (offset: UInt64, length: UInt32) = parent >= 0 ? (0, 0) : try appendString(FuzzyMatcher.normalize(record.directoryPath))
 
@@ -3489,7 +3309,7 @@ final class MappedRecordStore: RecordStore {
                     if record.isDirectory { rowFlags |= 1 }
                     if record.isHidden { rowFlags |= 2 }
                     if record.createdTime != nil { rowFlags |= 4 }
-                    if packageRow.isVirtual { rowFlags |= UInt32(Self.virtualFlag) }
+                    if record.isVirtual { rowFlags |= UInt32(Self.virtualFlag) }
                     let packedFlags = UInt8(truncatingIfNeeded: rowFlags)
 
                     rowBuffer.removeAll(keepingCapacity: true)
@@ -3507,8 +3327,8 @@ final class MappedRecordStore: RecordStore {
                     rowBuffer.appendUInt32LE(baseDirectory.1)
                     rowBuffer.appendUInt64LE(normalizedDirectory.0)
                     rowBuffer.appendUInt32LE(normalizedDirectory.1)
-                    rowBuffer.appendUInt32LE(extensionIDs[record.fileExtension] ?? 0)
-                    rowBuffer.appendUInt32LE(volumeIDs[record.volumeName] ?? 0)
+                    rowBuffer.appendUInt32LE(internID(record.fileExtension, in: &extensionIDs))
+                    rowBuffer.appendUInt32LE(internID(record.volumeName, in: &volumeIDs))
                     rowBuffer.appendUInt64LE(0)
 
                     precondition(rowBuffer.count == Self.rowSize)
@@ -3516,8 +3336,17 @@ final class MappedRecordStore: RecordStore {
                     lookupEntries.append((FileRecord.stableID(for: record.path), Int32(index)))
                     parentColumn.appendInt32LE(parent)
                     flagColumn.append(packedFlags)
-                    rootIDColumn.appendUInt16LE(rootAttribution.rootIDs[index])
-                    parents.append(parent)
+                    rootAttribution.append(
+                        RootAttributionInput(
+                            path: record.path,
+                            isResultRow: !record.isVirtual,
+                            isDirectory: record.isDirectory,
+                            isHidden: record.isHidden,
+                            sizeBytes: record.sizeBytes
+                        ),
+                        name: record.name,
+                        parentRow: parent
+                    )
                     flagBytes.append(packedFlags)
                     if parent >= 0 {
                         depths[index] = UInt16(min(Int(depths[Int(parent)]) + 1, Int(UInt16.max)))
@@ -3531,7 +3360,21 @@ final class MappedRecordStore: RecordStore {
 
         try parentColumn.write(to: parentURL, options: .atomic)
         try flagColumn.write(to: flagsURL, options: .atomic)
+        var rootIDColumn = Data()
+        rootIDColumn.reserveCapacity(layout.count * 2)
+        for rootID in rootAttribution.rootIDs {
+            rootIDColumn.appendUInt16LE(rootID)
+        }
         try rootIDColumn.write(to: rootIDURL, options: .atomic)
+        try JSONEncoder().encode(rootAttribution.table).write(
+            to: packageURL.appendingPathComponent(SnapshotLayout.FileName.roots, isDirectory: false),
+            options: .atomic
+        )
+        try writeInterns(
+            extensions: sortedInterns(extensionIDs),
+            volumes: sortedInterns(volumeIDs),
+            to: packageURL.appendingPathComponent(SnapshotLayout.FileName.interns, isDirectory: false)
+        )
         try makeVisibleBitset(parents: parents, flags: flagBytes).write(to: visibleURL, options: .atomic)
         try makeSubtreeEndColumn(parents: parents).write(to: subtreeEndURL, options: .atomic)
         var depthColumn = Data()
@@ -3585,8 +3428,8 @@ final class MappedRecordStore: RecordStore {
             savedAt: savedAt,
             roots: roots,
             exclusionPatterns: exclusionPatterns,
-            recordCount: packageRows.count,
-            resultCount: resultCount,
+            recordCount: layout.count,
+            resultCount: layout.diagnostics.resultRowCount,
             fileChecksums: fileChecksums
         )
         let manifestData = try JSONEncoder().encode(manifest)

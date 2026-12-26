@@ -386,10 +386,10 @@ struct MemoryBudgetTests {
             makeRecord(path: "\(directory)/File\(index).swift")
         }
 
-        let diagnostics = MappedRecordStore.packageRowPreparationDiagnosticsForTesting(
-            records: records,
+        let diagnostics = PackageRowLayout(
+            source: RecordPackageRecordSource(records: records),
             roots: [root]
-        )
+        ).diagnostics
 
         #expect(diagnostics.sourceRecordCount == recordCount)
         #expect(diagnostics.resultRowCount == recordCount)
