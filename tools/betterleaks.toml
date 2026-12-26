@@ -1,8 +1,0 @@
-# Policy for the pinned v1.10.1 binary, not an ambient scanner configuration.
-title = "AllTheThings local secret scans"
-# Retain tracked source, tests, documentation, and normally excluded filenames.
-# A nonempty expression replaces the embedded global path prefilter in v1.10.1.
-prefilter = "false"
-
-[extend]
-useDefault = true

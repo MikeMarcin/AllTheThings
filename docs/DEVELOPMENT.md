@@ -57,8 +57,8 @@ tools/release.sh --skip-sign --skip-notarize --allow-dirty
 
 ## Local Secret Scanning
 
-Optional [local secret scanning](development/secret-scanning.md) provides pinned
-BetterLeaks setup, staged/working/history scans, and an opt-in pre-commit hook.
+Optional [local secret scanning](development/secret-scanning.md) uses the shared
+`secret-scan` skill for staged, tracked and history scans and a pre-commit hook.
 It is separate from all build, test, safety, release, and CI entrypoints.
 
 ## Native Safety Checks

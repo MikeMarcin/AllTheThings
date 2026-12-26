@@ -3,6 +3,10 @@
   "schema_version": 2,
   "skills": [
     {
+      "id": "secret-scan",
+      "source": "agentskills"
+    },
+    {
       "id": "sprite-sheet-animation-updater",
       "source": "agentskills"
     }
