@@ -545,13 +545,13 @@ final class StructuralDeltaStore: @unchecked Sendable {
                   frame.baseIdentity.matches(delta.baseIdentity) else { break }
             var changes = frame.tombstones.map { StructuralDeltaChange.tombstone(path: $0) }
             changes.append(contentsOf: frame.upserts.map { StructuralDeltaChange.upsert($0) })
-            var updated = delta
-            guard (try? updated.apply(
+            // Decoding validated every change. A copy per frame would make a long
+            // journal quadratic.
+            guard (try? delta.apply(
                 changes,
                 fseventMetadata: frame.fseventMetadata,
                 savedAt: max(delta.savedAt, frame.savedAt)
             )) != nil else { break }
-            delta = updated
             offset = end
         }
         if offset < data.count {

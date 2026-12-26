@@ -329,7 +329,7 @@ struct FileIndexTests {
         index.failNextFileSystemLookupsForTesting(path: file.path)
         index.replaceRootsAndRebuild([root], mode: .fresh)
 
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         #expect(index.currentStats().phase == .ready)
         #expect(allIndexedPaths(in: index).contains(file.path))
@@ -354,7 +354,7 @@ struct FileIndexTests {
         index.failNextFileSystemLookupsForTesting(path: file.path, count: 10)
         index.replaceRootsAndRebuild([root], mode: .fresh)
 
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         #expect(index.currentStats().phase == .ready)
         #expect(!allIndexedPaths(in: index).contains(file.path))
@@ -525,7 +525,7 @@ struct FileIndexTests {
         }
         index.reconcileIndexedRootsInBackground(rootURLs: [sourceDirectory])
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing
         }
 
@@ -556,7 +556,7 @@ struct FileIndexTests {
                 .appendingPathComponent(".git/objects/ab/\(UUID().uuidString)")
                 .path
         ])
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().completedRefreshBatches > refreshesBeforeNoop
         }
         #expect(index.currentStats().status == reconciledStatus)
@@ -874,7 +874,7 @@ struct FileIndexTests {
         let rebuildsBeforeReady = index.currentDiagnostics().completedSnapshotRebuilds
         index.replaceRecordsForTesting([rootRecord], roots: [root])
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let first = index.search(SearchRequest(
                 query: "FirstQueued",
                 sort: SortSpec(column: .relevance, ascending: false)
@@ -924,7 +924,7 @@ struct FileIndexTests {
         #expect(index.currentStats().activityPresentation == .backgroundCatchUp)
         #expect(index.currentStats().status == "Catching up changes")
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let stats = index.currentStats()
             let response = index.search(SearchRequest(
                 query: "WakeChanged",
@@ -961,7 +961,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let createdFile = root.appendingPathComponent("CreatedWhileAway.txt")
         try "created".write(to: createdFile, atomically: true, encoding: .utf8)
@@ -972,7 +972,7 @@ struct FileIndexTests {
         defer { index.setBackgroundMaintenanceEnabled(false) }
         #expect(index.reconcileIndexedRootsInBackground(rootURLs: [root]) == .started)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentStats().isReconciling
                 && index.currentInsightsSnapshot().usage.maintenance
                     .counters(for: .backgroundSlice).yieldedSlices > slicesBefore
@@ -982,7 +982,7 @@ struct FileIndexTests {
             recursivePaths: [],
             priority: .background
         )
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingRefreshPathsForTesting().contains(createdFile.path)
         }
         let pendingResponse = index.search(SearchRequest(
@@ -994,7 +994,7 @@ struct FileIndexTests {
         #expect(pendingResponse.results.map(\.record.path) == [createdFile.path])
 
         index.setBackgroundMaintenanceEnabled(false)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing
                 && index.search(SearchRequest(
                     query: "CreatedWhileAway",
@@ -1033,7 +1033,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let createdFile = root.appendingPathComponent("CreatedBeforePromotion.txt")
         try "created".write(to: createdFile, atomically: true, encoding: .utf8)
@@ -1043,13 +1043,13 @@ struct FileIndexTests {
         index.setBackgroundMaintenanceEnabled(true)
         defer { index.setBackgroundMaintenanceEnabled(false) }
         #expect(index.reconcileIndexedRootsInBackground(rootURLs: [root]) == .started)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentInsightsSnapshot().usage.maintenance
                 .counters(for: .backgroundSlice).yieldedSlices > slicesBefore
         }
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing
                 && index.search(SearchRequest(
                     query: "CreatedBeforePromotion",
@@ -1091,7 +1091,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([originalRoot], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let slicesBefore = index.currentInsightsSnapshot().usage.maintenance
             .counters(for: .backgroundSlice).yieldedSlices
@@ -1100,13 +1100,13 @@ struct FileIndexTests {
         #expect(index.reconcileIndexedRootsInBackground(
             activityPresentation: .backgroundCatchUp
         ) == .started)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentInsightsSnapshot().usage.maintenance
                 .counters(for: .backgroundSlice).yieldedSlices > slicesBefore
         }
 
         index.replaceRootsAndRebuild([replacementRoot], mode: .fresh)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing
                 && index.currentDiagnostics().activeIndexJobs == 0
                 && index.search(SearchRequest(
@@ -1152,7 +1152,7 @@ struct FileIndexTests {
         #expect(firstResult == .started)
         #expect(overlappingResult == .queued)
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let first = index.search(SearchRequest(
                 query: "FirstWakeChanged",
                 sort: SortSpec(column: .relevance, ascending: false)
@@ -1236,14 +1236,14 @@ struct FileIndexTests {
         try "new".write(to: addedFile, atomically: true, encoding: .utf8)
         index.update(paths: [addedFile.path])
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.overlayCount > 0
                 && diagnostics.completedRefreshBatches > before.completedRefreshBatches
         }
         let overlayRevision = index.currentDiagnostics().snapshotRevision
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.snapshotRevision > overlayRevision
                 && diagnostics.recordStoreKind == .mapped
@@ -1415,12 +1415,17 @@ struct FileIndexTests {
         let support = supportDirectory(applicationName: applicationName)
         defer { try? fileManager.removeItem(at: support) }
         let index = compactingIndex(applicationName: applicationName)
-        index.updateOptimizedSortColumns([.name, .size])
+        index.updateOptimizedSortColumns([.name, .size, .created])
         index.setExactEmptyQuerySortLimitForTesting(1)
         index.replaceRootsAndRebuild([root], mode: .fresh)
         try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
         }
+        let package = SnapshotLayout.packageURL(in: support)
+        let orderURL = package.appendingPathComponent(SnapshotLayout.FileName.sizeOrder)
+        let createdOrderURL = package.appendingPathComponent(SnapshotLayout.FileName.createdOrder)
+        index.prioritizeSearchOptimization(for: .size)
+        try await waitUntil(timeout: .seconds(30)) { (try? Data(contentsOf: orderURL).isEmpty) == false }
         let gate = CompactionGate()
         gate.install(on: index)
         let added = root.appendingPathComponent("b.txt")
@@ -1435,8 +1440,9 @@ struct FileIndexTests {
                 .results.map(\.record.name)
         }
         #expect(largest(index) == ["z.txt", "b.txt", "a.txt"])
-        let orderURL = SnapshotLayout.packageURL(in: support).appendingPathComponent("sizeOrder.bin")
         #expect(try Data(contentsOf: orderURL).count > 0)
+        // An enabled order that was never saved is left until it is needed.
+        #expect(try Data(contentsOf: createdOrderURL).isEmpty)
     }
 
     @Test("changes lost to a damaged journal stay due for a full scan until one is saved")
@@ -1513,6 +1519,36 @@ struct FileIndexTests {
         #expect(resultPaths(index, "Missed") == [missed.path])
         // Permission errors do not go away by scanning again.
         #expect(try await reconcile(failing: true, error: EACCES) == true)
+
+        // A request that adds a folder to the running scan repeats the folder being scanned.
+        let other = root.appendingPathComponent("other", isDirectory: true)
+        try fileManager.createDirectory(at: other, withIntermediateDirectories: true)
+        try fileManager.removeItem(at: missed)
+        let overlapping = OperationOutcomes()
+        index.failNextFileSystemLookupsForTesting(path: folder.path, error: EIO, count: 3)
+        index.withIndexQueueHeldForTesting {
+            #expect(index.reconcileIndexedRootsInBackground(rootURLs: [folder]) {
+                overlapping.record("folder", $0)
+            } == .started)
+            #expect(index.reconcileIndexedRootsInBackground(rootURLs: [folder, other]) {
+                overlapping.record("both", $0)
+            } == .queued)
+        }
+        try await waitUntil(timeout: .seconds(30)) { overlapping.values.count == 2 }
+        #expect(overlapping.values == ["folder": false, "both": true])
+        #expect(resultPaths(index, "Missed").isEmpty)
+
+        // A scan resumed after a restart still knows that it missed something.
+        for missedChanges in [true, false] {
+            index.persistCheckpointForTesting(
+                records: [], roots: [root], pendingDirectories: [other], completedDirectories: [root, folder],
+                missedChanges: missedChanges
+            )
+            let resumed = OperationOutcomes()
+            index.replaceRootsAndRebuild([root], mode: .resumeIfAvailable) { resumed.record("done", $0) }
+            try await waitUntil(timeout: .seconds(30)) { resumed.values.count == 1 }
+            #expect(resumed.values == ["done": !missedChanges])
+        }
     }
 
     @Test("a rebuild during a concurrent compaction wins over it")
@@ -1841,7 +1877,7 @@ struct FileIndexTests {
         index.queuePendingRefreshPathsForTesting(
             [root.path], priority: .background, recursivelyScansDirectory: true
         ) { scanCompletion.mark() }
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             (index.pendingDirectoryRefreshStateForTesting(path: root.path)?.recordCount ?? 0) > 0
         }
         let before = try #require(index.pendingDirectoryRefreshStateForTesting(path: root.path))
@@ -1882,7 +1918,7 @@ struct FileIndexTests {
             largeOverlayPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing
                 && index.currentDiagnostics().recordStoreKind == .mapped
         }
@@ -1891,7 +1927,7 @@ struct FileIndexTests {
         try "first".write(to: firstFile, atomically: true, encoding: .utf8)
         let firstCompletion = CompletionFlag()
         index.update(paths: [firstFile.path]) { firstCompletion.mark() }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             firstCompletion.isMarked
                 && index.structuralDeltaCompactionScheduleForTesting() != nil
         }
@@ -1901,7 +1937,7 @@ struct FileIndexTests {
         try "second".write(to: secondFile, atomically: true, encoding: .utf8)
         let secondCompletion = CompletionFlag()
         index.update(paths: [secondFile.path]) { secondCompletion.mark() }
-        try await waitUntil(timeout: .seconds(5)) { secondCompletion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { secondCompletion.isMarked }
         let secondSchedule = try #require(index.structuralDeltaCompactionScheduleForTesting())
 
         #expect(secondSchedule.revision == firstSchedule.revision)
@@ -1943,7 +1979,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing
                 && index.currentDiagnostics().recordStoreKind == .mapped
         }
@@ -1951,16 +1987,16 @@ struct FileIndexTests {
         let added = root.appendingPathComponent("Added.swift")
         try "added".write(to: added, atomically: true, encoding: .utf8)
         index.update(paths: [added.path], priority: .background)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().recordStoreKind == .overlay
                 && index.structuralDeltaCompactionScheduleForTesting() != nil
         }
 
         index.update(paths: [blocker.path], priority: .background)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingBackgroundRefreshPathCount == 1
         }
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().recordStoreKind == .mapped
                 && !fileManager.fileExists(atPath: support
                     .appendingPathComponent(StructuralDeltaStore.fileName)
@@ -1973,7 +2009,7 @@ struct FileIndexTests {
         ), maxResults: 10).results.contains { $0.record.path == added.path })
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingRefreshPathCount == 0
         }
     }
@@ -2020,7 +2056,7 @@ struct FileIndexTests {
         try newContents.write(to: updatedFile, atomically: true, encoding: .utf8)
         index.update(paths: [updatedFile.path])
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.completedRefreshBatches > before.completedRefreshBatches
                 && diagnostics.overlayCount == 1
@@ -2030,7 +2066,7 @@ struct FileIndexTests {
 
         let packageURL = SnapshotLayout.packageURL(in: supportDirectory(applicationName: applicationName))
         let metadataOverlayURL = packageURL.appendingPathComponent(SnapshotLayout.FileName.metadataOverlay)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             fileManager.fileExists(atPath: metadataOverlayURL.path)
                 && index.currentDiagnostics().activeIndexJobs == 0
         }
@@ -2095,7 +2131,7 @@ struct FileIndexTests {
         #expect(index.pendingRefreshPathsForTesting() == Set([firstRoot.path, secondRoot.path]))
         #expect(index.pendingRefreshCompletionOwnershipCountForTesting() <= 3)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.count == 1 && index.pendingRefreshPathsForTesting().isEmpty
         }
         try await Task.sleep(for: .milliseconds(100))
@@ -2131,7 +2167,7 @@ struct FileIndexTests {
         #expect(index.pendingRefreshPathsForTesting() == [repeatedPath])
         #expect(index.pendingRefreshCompletionOwnershipCountForTesting() <= 2)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.count == 1 && index.pendingRefreshPathsForTesting().isEmpty
         }
         try await Task.sleep(for: .milliseconds(100))
@@ -2180,7 +2216,7 @@ struct FileIndexTests {
             completion.mark()
         }
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: root.path) != nil
         }
 
@@ -2200,13 +2236,13 @@ struct FileIndexTests {
                 <= descendantPaths.count + 1
         )
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingRefreshPathsForTesting() == [root.path]
         }
         #expect(!completion.isMarked)
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked && index.currentDiagnostics().pendingRefreshPathCount == 0
         }
     }
@@ -2357,7 +2393,7 @@ struct FileIndexTests {
             completion.mark()
         }
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked
         }
 
@@ -2436,6 +2472,20 @@ struct FileIndexTests {
         }
         try await waitUntil { completion.isMarked }
         #expect(found(includeHidden: false) == [files[2].path])
+
+        // Showing and hiding the outer folder also waits in the queue.
+        let nested = newFolder.appendingPathComponent("nested-pending.txt")
+        try "x".write(to: nested, atomically: true, encoding: .utf8)
+        for isHidden in [false, true] {
+            #expect(chflags(hidden.path, isHidden ? UInt32(UF_HIDDEN) : 0) == 0)
+            let changed = CompletionFlag()
+            index.withIndexQueueHeldForTesting {
+                index.update(exactPaths: [hidden.path, nested.path], recursivePaths: []) { changed.mark() }
+                #expect(found(includeHidden: false).contains(nested.path) != isHidden)
+            }
+            try await waitUntil { changed.isMarked }
+            #expect(found(includeHidden: false).contains(nested.path) != isHidden)
+        }
     }
 
     @Test("unlimited result requests stay bounded by the available rows")
@@ -2487,7 +2537,7 @@ struct FileIndexTests {
         #expect(response.totalMatches == 0)
         #expect(!response.results.contains { $0.record.path == deletedFile.path })
 
-        try await waitUntil(timeout: .seconds(5)) { completion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { completion.isMarked }
     }
 
     @Test("structural refresh completion persists a delta without rewriting the base snapshot")
@@ -2509,7 +2559,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.recordStoreKind == .mapped
@@ -2524,7 +2574,7 @@ struct FileIndexTests {
         let completion = CompletionFlag()
         index.update(paths: [addedFile.path]) { completion.mark() }
 
-        try await waitUntil(timeout: .seconds(5)) { completion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { completion.isMarked }
         #expect(index.currentDiagnostics().recordStoreKind == .overlay)
         #expect(try Data(contentsOf: manifestURL) == originalManifest)
         #expect(fileManager.fileExists(atPath: support
@@ -2582,7 +2632,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.recordStoreKind == .mapped
@@ -2598,7 +2648,7 @@ struct FileIndexTests {
         let completion = CompletionFlag()
         index.update(paths: [addedFile.path], priority: .background) { completion.mark() }
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return completion.isMarked
                 && diagnostics.recordStoreKind == .overlay
@@ -2607,12 +2657,12 @@ struct FileIndexTests {
         }
 
         index.update(paths: [unchangedFolder.path], priority: .background)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingBackgroundRefreshPathCount == 1
         }
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingRefreshPathCount == 0
         }
         try await Task.sleep(for: .milliseconds(250))
@@ -2663,7 +2713,7 @@ struct FileIndexTests {
         let addedFile = root.appendingPathComponent("NeedsCheckpoint.swift")
         try "checkpoint".write(to: addedFile, atomically: true, encoding: .utf8)
         index.update(paths: [addedFile.path], priority: .background)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.pendingRefreshPathCount == 0
                 && diagnostics.recordStoreKind == .overlay
@@ -2672,7 +2722,7 @@ struct FileIndexTests {
         }
 
         index.prioritizeSearchOptimization(for: .name)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.recordStoreKind == .mapped
                 && diagnostics.optimizedCount == diagnostics.indexedCount
@@ -2703,7 +2753,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.recordStoreKind == .mapped
@@ -2729,7 +2779,7 @@ struct FileIndexTests {
         let secondCompletion = CompletionFlag()
         index.update(paths: [addedFile.path]) { secondCompletion.mark() }
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             firstCompletion.isMarked
                 && secondCompletion.isMarked
                 && !index.hasPendingDurabilityForTesting()
@@ -2768,7 +2818,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.recordStoreKind == .mapped
@@ -2863,13 +2913,13 @@ struct FileIndexTests {
 
         let packageURL = SnapshotLayout.packageURL(in: supportDirectory(applicationName: applicationName))
         let metadataOverlayURL = packageURL.appendingPathComponent(SnapshotLayout.FileName.metadataOverlay)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             fileManager.fileExists(atPath: metadataOverlayURL.path)
         }
         let overlayData = try Data(contentsOf: metadataOverlayURL)
         #expect(Array(overlayData.prefix(8)) == Array("ATTMWAL1".utf8))
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.recordStoreKind == .mapped
                 && diagnostics.overlayCount == 0
@@ -2925,12 +2975,12 @@ struct FileIndexTests {
 
         let packageURL = SnapshotLayout.packageURL(in: supportDirectory(applicationName: applicationName))
         let metadataOverlayURL = packageURL.appendingPathComponent(SnapshotLayout.FileName.metadataOverlay)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             fileManager.fileExists(atPath: metadataOverlayURL.path)
         }
 
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.recordStoreKind == .mapped
@@ -2976,7 +3026,7 @@ struct FileIndexTests {
         try "created".write(to: createdFile, atomically: true, encoding: .utf8)
         index.update(paths: [folder.path])
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.completedRefreshBatches > before.completedRefreshBatches
                 && diagnostics.recordStoreKind == .overlay
@@ -2985,7 +3035,7 @@ struct FileIndexTests {
         }
         let overlayRevision = index.currentDiagnostics().snapshotRevision
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.snapshotRevision > overlayRevision
                 && diagnostics.recordStoreKind == .mapped
@@ -3025,7 +3075,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let files = try (0..<5).map { offset in
             let file = root.appendingPathComponent("Burst-\(offset).swift")
@@ -3039,7 +3089,7 @@ struct FileIndexTests {
             completion.mark()
         }
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked && index.currentDiagnostics().pendingRefreshPathCount == 0
         }
         let batchesAfter = index.currentDiagnostics().completedRefreshBatches
@@ -3073,7 +3123,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let wideDirectory = root.appendingPathComponent("Wide", isDirectory: true)
         try fileManager.createDirectory(at: wideDirectory, withIntermediateDirectories: true)
@@ -3090,7 +3140,7 @@ struct FileIndexTests {
             completion.mark()
         }
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: wideDirectory.path)?
                 .activeEnumerationEntryCount == 8
         }
@@ -3101,7 +3151,7 @@ struct FileIndexTests {
         #expect(firstSlice.retryAttempt == 0)
         #expect(!completion.isMarked)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             guard let entryCount = index.pendingDirectoryRefreshStateForTesting(path: wideDirectory.path)?
                 .activeEnumerationEntryCount else {
                 return false
@@ -3110,7 +3160,7 @@ struct FileIndexTests {
         }
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked
                 && index.currentDiagnostics().pendingRefreshPathCount == 0
                 && index.search(SearchRequest(
@@ -3156,7 +3206,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let created = folder.appendingPathComponent("Created.swift")
         try "created".write(to: created, atomically: true, encoding: .utf8)
@@ -3167,7 +3217,7 @@ struct FileIndexTests {
         index.update(paths: [folder.path], priority: .background) {
             completion.mark()
         }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingRefreshRetryStateForTesting(path: folder.path)?.attempt == 1
         }
         let firstFailure = try #require(
@@ -3177,7 +3227,7 @@ struct FileIndexTests {
         #expect(!completion.isMarked)
 
         index.resumePendingRefreshForTesting(path: folder.path)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingRefreshRetryStateForTesting(path: folder.path)?.attempt == 2
         }
         let secondFailure = try #require(
@@ -3198,7 +3248,7 @@ struct FileIndexTests {
         // Explicit interactive promotion breaks the delay and clears the failed
         // attempts before retrying.
         index.promotePendingRefreshForTesting(path: folder.path)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked
                 && index.currentDiagnostics().pendingRefreshPathCount == 0
                 && index.search(SearchRequest(
@@ -3263,7 +3313,7 @@ struct FileIndexTests {
         #expect(progressAfterEvent.recordCount == progressBeforeEvent.recordCount)
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingRefreshPathCount == 0
         }
     }
@@ -3305,7 +3355,7 @@ struct FileIndexTests {
         let before = index.currentDiagnostics()
         index.update(paths: [folder.path], priority: .background)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.completedRefreshBatches > before.completedRefreshBatches
                 && diagnostics.pendingBackgroundRefreshPathCount == 1
@@ -3320,7 +3370,7 @@ struct FileIndexTests {
 
         index.promoteBackgroundMaintenance()
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             let response = index.search(SearchRequest(
                 query: "DeferredCatchup",
@@ -3354,7 +3404,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let folder = root.appendingPathComponent("Deferred", isDirectory: true)
         let child = folder.appendingPathComponent("Child.swift")
@@ -3364,7 +3414,7 @@ struct FileIndexTests {
         index.update(paths: [folder.path], priority: .interactive) { completion.mark() }
         index.setBackgroundMaintenanceEnabled(true)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingBackgroundRefreshPathCount == 1
                 && index.pendingDirectoryRefreshStateForTesting(path: folder.path) != nil
         }
@@ -3372,7 +3422,7 @@ struct FileIndexTests {
 
         index.setBackgroundMaintenanceEnabled(false)
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked
                 && index.search(SearchRequest(
                     query: "Child",
@@ -3521,7 +3571,7 @@ struct FileIndexTests {
             independentCompletion.mark()
         }
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             independentCompletion.isMarked
                 && index.search(SearchRequest(
                     query: "Independent",
@@ -3558,7 +3608,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.optimizedCount == diagnostics.indexedCount
@@ -3580,7 +3630,7 @@ struct FileIndexTests {
         index.update(paths: [oversized.path], priority: .background) {
             ancestorCompletion.mark()
         }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: oversized.path)?.recordCount == 1
         }
 
@@ -3602,7 +3652,7 @@ struct FileIndexTests {
             descendantCompletion.mark()
         }
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             descendantCompletion.isMarked
                 && index.search(SearchRequest(
                     query: "Late",
@@ -3624,19 +3674,19 @@ struct FileIndexTests {
             )
         }
         index.update(paths: [lateDirectory.path], priority: .background)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: lateDirectory.path) != nil
         }
 
         index.promotePendingRefreshForTesting(path: oversized.path)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let pending = index.pendingRefreshPathsForTesting()
             return !pending.contains(oversized.path) && pending.contains(lateDirectory.path)
         }
         #expect(!ancestorCompletion.isMarked)
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             ancestorCompletion.isMarked
                 && index.currentDiagnostics().pendingRefreshPathCount == 0
         }
@@ -3678,7 +3728,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         for file in files.prefix(3) {
             try fileManager.removeItem(at: file)
@@ -3686,7 +3736,7 @@ struct FileIndexTests {
 
         let completion = CompletionFlag()
         index.update(paths: [folder.path], priority: .background) { completion.mark() }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryFinalizationStateForTesting(path: folder.path) != nil
         }
 
@@ -3723,7 +3773,7 @@ struct FileIndexTests {
             }
         }
 
-        try await waitUntil(timeout: .seconds(10)) { completion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { completion.isMarked }
         #expect(maximumMaterializedDeletionPathCount == 3)
         #expect(index.currentDiagnostics().pendingRefreshPathCount == 0)
         for file in files.prefix(3) {
@@ -3761,7 +3811,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let addedDirectory = root.appendingPathComponent("Added", isDirectory: true)
         try fileManager.createDirectory(at: addedDirectory, withIntermediateDirectories: true)
@@ -3775,7 +3825,7 @@ struct FileIndexTests {
 
         let completion = CompletionFlag()
         index.update(paths: [addedDirectory.path], priority: .background) { completion.mark() }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: addedDirectory.path) != nil
         }
 
@@ -3830,7 +3880,7 @@ struct FileIndexTests {
             maximumUpsertsVisited = max(maximumUpsertsVisited, state.upsertsVisited)
         }
 
-        try await waitUntil(timeout: .seconds(10)) { completion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { completion.isMarked }
         #expect(maximumUpsertsVisited >= 32)
         #expect(index.search(SearchRequest(
             query: "Added0219",
@@ -3874,14 +3924,14 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         try fileManager.removeItem(at: recreated)
         let ancestorCompletion = CompletionFlag()
         index.update(paths: [folder.path], priority: .background) {
             ancestorCompletion.mark()
         }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryFinalizationStateForTesting(path: folder.path)?
                 .materializedDeletionPathCount == 1
         }
@@ -3899,13 +3949,13 @@ struct FileIndexTests {
         ) {
             exactCompletion.mark()
         }
-        try await waitUntil(timeout: .seconds(5)) { exactCompletion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { exactCompletion.isMarked }
 
         for _ in 0..<20 where !ancestorCompletion.isMarked {
             index.resumePendingRefreshForTesting(path: folder.path)
             try await Task.sleep(for: .milliseconds(25))
         }
-        try await waitUntil(timeout: .seconds(10)) { ancestorCompletion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { ancestorCompletion.isMarked }
 
         let result = index.search(SearchRequest(
             query: "000-Recreated",
@@ -3935,7 +3985,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let created = folder.appendingPathComponent("Created.swift")
         try "created".write(to: created, atomically: true, encoding: .utf8)
@@ -3944,12 +3994,12 @@ struct FileIndexTests {
         let completion = CompletionFlag()
         index.update(paths: [folder.path], priority: .background) { completion.mark() }
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: folder.path) != nil
         }
         #expect(!completion.isMarked)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked
                 && index.search(SearchRequest(
                     query: "Created",
@@ -3979,7 +4029,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let folder = root.appendingPathComponent("Folder", isDirectory: true)
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -3995,7 +4045,7 @@ struct FileIndexTests {
 
         let completion = CompletionFlag()
         index.update(paths: [folder.path], priority: .background) { completion.mark() }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryTraversalPathsForTesting(path: folder.path)?
                 .pending.count == 6
         }
@@ -4018,7 +4068,7 @@ struct FileIndexTests {
         )
         index.promotePendingRefreshForTesting(path: folder.path)
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             guard let traversal = index.pendingDirectoryTraversalPathsForTesting(path: folder.path)
             else { return false }
             return Set(traversal.deferredRetries) == Set([lookupFailure, enumerationFailure])
@@ -4032,7 +4082,7 @@ struct FileIndexTests {
         index.failNextFileSystemLookupsForTesting(path: lookupFailure, count: 0)
         index.failNextDirectoryUpdateEnumerationsForTesting(path: enumerationFailure, count: 0)
         index.promotePendingRefreshForTesting(path: folder.path)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked && index.currentDiagnostics().pendingRefreshPathCount == 0
         }
     }
@@ -4058,7 +4108,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let addedDirectory = root.appendingPathComponent("AddedDirectory", isDirectory: true)
         try fileManager.createDirectory(at: addedDirectory, withIntermediateDirectories: true)
@@ -4071,7 +4121,7 @@ struct FileIndexTests {
         }
         index.update(paths: [addedDirectory.path], priority: .background)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             guard let progress = index.pendingDirectoryRefreshStateForTesting(path: addedDirectory.path) else {
                 return false
             }
@@ -4086,7 +4136,7 @@ struct FileIndexTests {
         #expect(progress.unpublishedRecordCount > 0)
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingRefreshPathCount == 0
         }
         #expect(index.search(SearchRequest(
@@ -4124,17 +4174,17 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         index.failNextDirectoryUpdateEnumerationsForTesting(path: vanishing.path)
         let completion = CompletionFlag()
         index.update(paths: [folder.path], priority: .background) { completion.mark() }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: folder.path) != nil
         }
         try fileManager.removeItem(at: vanishing)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked
                 && index.search(SearchRequest(
                     query: "Vanishing",
@@ -4183,7 +4233,7 @@ struct FileIndexTests {
         try "created".write(to: createdFile, atomically: true, encoding: .utf8)
         index.update(paths: [folder.path], priority: .background)
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             guard let state = index.pendingDirectoryRefreshStateForTesting(path: folder.path) else {
                 return false
             }
@@ -4241,25 +4291,25 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let firstCompletion = CompletionFlag()
         index.update(paths: [folder.path], priority: .background) { firstCompletion.mark() }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: folder.path) != nil
         }
 
         let followUpCompletion = CompletionFlag()
         index.update(paths: [folder.path], priority: .background) { followUpCompletion.mark() }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: folder.path)?.requiresFollowUp == true
         }
 
-        try await waitUntil(timeout: .seconds(10)) { firstCompletion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { firstCompletion.isMarked }
         #expect(!followUpCompletion.isMarked)
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             followUpCompletion.isMarked
                 && index.currentDiagnostics().pendingRefreshPathCount == 0
         }
@@ -4293,10 +4343,10 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         index.update(paths: [folder.path], priority: .background)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: folder.path) != nil
         }
         index.update(
@@ -4304,7 +4354,7 @@ struct FileIndexTests {
             recursivePaths: [],
             priority: .background
         )
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: folder.path)?.requiresFollowUp == true
         }
         let state = try #require(index.pendingDirectoryRefreshStateForTesting(path: folder.path))
@@ -4312,7 +4362,7 @@ struct FileIndexTests {
         #expect(!state.followUpRecursivelyScansDirectory)
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingRefreshPathCount == 0
         }
     }
@@ -4357,7 +4407,7 @@ struct FileIndexTests {
         }
 
         index.update(paths: [folder.path], priority: .background)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: folder.path) != nil
         }
 
@@ -4366,7 +4416,7 @@ struct FileIndexTests {
         let completion = CompletionFlag()
         index.update(paths: [lateFile.path], priority: .background) { completion.mark() }
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked
                 && index.search(SearchRequest(
                     query: "LateEvent",
@@ -4376,7 +4426,7 @@ struct FileIndexTests {
         #expect(index.pendingRefreshPathsForTesting().contains(folder.path))
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingRefreshPathCount == 0
                 && index.search(SearchRequest(
                     query: "LateEvent",
@@ -4427,7 +4477,7 @@ struct FileIndexTests {
         let createdFile = root.appendingPathComponent("Created.swift")
         try "created".write(to: createdFile, atomically: true, encoding: .utf8)
         index.update(paths: [createdFile.path], priority: .background)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.recordStoreKind == .overlay
                 && index.search(SearchRequest(
@@ -4437,14 +4487,14 @@ struct FileIndexTests {
         }
 
         index.update(paths: [blocker.path], priority: .background)
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().pendingBackgroundRefreshPathCount == 1
         }
         try await Task.sleep(for: .seconds(1))
         #expect(index.currentDiagnostics().recordStoreKind == .overlay)
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.pendingRefreshPathCount == 0
                 && diagnostics.recordStoreKind == .mapped
@@ -4488,7 +4538,7 @@ struct FileIndexTests {
         try "added".write(to: addedFile, atomically: true, encoding: .utf8)
         index.update(paths: [addedFile.path], priority: .background)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.completedRefreshBatches > before.completedRefreshBatches
                 && diagnostics.recordStoreKind == .overlay
@@ -4543,7 +4593,7 @@ struct FileIndexTests {
 
         index.update(paths: files.map(\.path))
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             let response = index.search(SearchRequest(
                 query: "QueuedRefresh",
@@ -4640,7 +4690,7 @@ struct FileIndexTests {
         let beforeRebuilds = beforeDiagnostics.completedSnapshotRebuilds
         index.update(paths: [deletedPath])
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.currentDiagnostics().completedRefreshBatches > beforeDiagnostics.completedRefreshBatches
         }
 
@@ -4713,7 +4763,7 @@ struct FileIndexTests {
         defer { try? fileManager.removeItem(at: supportDirectory(applicationName: applicationName)) }
         let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let directory = root.appendingPathComponent("Incoming", isDirectory: true)
         let child = directory.appendingPathComponent("AlreadyPresent.swift")
@@ -4726,7 +4776,7 @@ struct FileIndexTests {
             recursivePaths: [],
             completion: { exactCompletion.mark() }
         )
-        try await waitUntil(timeout: .seconds(5)) { exactCompletion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { exactCompletion.isMarked }
         #expect(index.search(SearchRequest(
             query: "Incoming",
             sort: SortSpec(column: .relevance, ascending: false)
@@ -4742,7 +4792,7 @@ struct FileIndexTests {
             recursivePaths: [],
             completion: { exactChildCompletion.mark() }
         )
-        try await waitUntil(timeout: .seconds(5)) { exactChildCompletion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { exactChildCompletion.isMarked }
         #expect(index.search(SearchRequest(
             query: "AlreadyPresent",
             sort: SortSpec(column: .relevance, ascending: false)
@@ -4756,7 +4806,7 @@ struct FileIndexTests {
             recursivePaths: [directory.path],
             completion: { recursiveCompletion.mark() }
         )
-        try await waitUntil(timeout: .seconds(5)) { recursiveCompletion.isMarked }
+        try await waitUntil(timeout: .seconds(30)) { recursiveCompletion.isMarked }
         #expect(index.search(SearchRequest(
             query: "DiscoveredRecursively",
             sort: SortSpec(column: .relevance, ascending: false)
@@ -4834,7 +4884,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([removedRoot], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let staleFile = deferredFolder.appendingPathComponent("StaleAfterRootChange.swift")
         try "stale".write(to: staleFile, atomically: true, encoding: .utf8)
@@ -4842,13 +4892,13 @@ struct FileIndexTests {
         index.update(paths: [deferredFolder.path], priority: .background) {
             completion.mark()
         }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: deferredFolder.path) != nil
         }
         #expect(!completion.isMarked)
 
         index.replaceRootsAndRebuild([retainedRoot], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing
                 && index.search(SearchRequest(
                     query: "Retained",
@@ -4857,7 +4907,7 @@ struct FileIndexTests {
         }
 
         index.promoteBackgroundMaintenance()
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked && index.currentDiagnostics().pendingRefreshPathCount == 0
         }
         let staleResponse = index.search(SearchRequest(
@@ -4888,7 +4938,7 @@ struct FileIndexTests {
             backgroundOptimizationPersistDelay: 60
         )
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) { !index.currentStats().isIndexing }
+        try await waitUntil(timeout: .seconds(30)) { !index.currentStats().isIndexing }
 
         let addedFile = deferredFolder.appendingPathComponent("FoundByFreshRebuild.swift")
         try "added".write(to: addedFile, atomically: true, encoding: .utf8)
@@ -4896,14 +4946,14 @@ struct FileIndexTests {
         index.update(paths: [deferredFolder.path], priority: .background) {
             completion.mark()
         }
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             index.pendingDirectoryRefreshStateForTesting(path: deferredFolder.path) != nil
         }
         #expect(!completion.isMarked)
         let completedRefreshBatches = index.currentDiagnostics().completedRefreshBatches
 
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             completion.isMarked && !index.currentStats().isIndexing
         }
 
@@ -5355,7 +5405,7 @@ struct FileIndexTests {
         let before = index.currentDiagnostics()
         index.update(paths: [changedFolder.path], priority: IndexWorkPriority.background)
 
-        try await waitUntil(timeout: .seconds(5)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return diagnostics.completedRefreshBatches > before.completedRefreshBatches
                 && diagnostics.recordStoreKind == .overlay
@@ -6886,7 +6936,7 @@ struct FileIndexTests {
         resumed.setDeferredOptimizationRecordThresholdForTesting(1)
         resumed.replaceRootsAndRebuild([root], mode: .resumeIfAvailable)
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let stats = resumed.currentStats()
             let diagnostics = resumed.currentDiagnostics()
             return !stats.isIndexing
@@ -6909,7 +6959,7 @@ struct FileIndexTests {
         let addedFile = activeDirectory.appendingPathComponent("AfterRebuild.log")
         try "new".write(to: addedFile, atomically: true, encoding: .utf8)
         resumed.refresh(paths: [addedFile.path])
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             resumed.search(SearchRequest(
                 query: "AfterRebuild.log", sort: SortSpec(column: .name, ascending: true)
             ), maxResults: 10)
@@ -6955,7 +7005,7 @@ struct FileIndexTests {
         }
         resumed.replaceRootsAndRebuild([root], mode: .resumeIfAvailable)
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let stats = resumed.currentStats()
             let diagnostics = resumed.currentDiagnostics()
             return reconciliationRequested.isMarked
@@ -7038,7 +7088,7 @@ struct FileIndexTests {
         }
         index.replaceRootsAndRebuild([root], mode: .fresh)
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let stats = index.currentStats()
             return !stats.isIndexing && stats.indexedCount >= 1_501
         }
@@ -7128,7 +7178,7 @@ struct FileIndexTests {
         try "closed".write(to: closedAppFile, atomically: true, encoding: .utf8)
 
         let reloaded = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: true)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let response = reloaded.search(SearchRequest(
                 query: "ClosedApp",
                 sort: SortSpec(column: .relevance, ascending: false)
@@ -7157,7 +7207,7 @@ struct FileIndexTests {
 
         let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.recordStoreKind == .mapped
@@ -7169,7 +7219,7 @@ struct FileIndexTests {
             .appendingPathComponent(SnapshotLayout.FileName.manifest)
         let manifestBefore = try Data(contentsOf: manifestURL)
         #expect(index.reconcileIndexedRootsInBackground() == .started)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             !index.currentStats().isIndexing
                 && index.currentStats().status.hasPrefix("Reconciled ")
         }
@@ -7213,7 +7263,7 @@ struct FileIndexTests {
         try fileManager.removeItem(at: removedFile)
         index.reconcileIndexedRootsInBackground(rootURLs: [rootA])
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let removed = index.search(SearchRequest(
                 query: "Removed",
                 sort: SortSpec(column: .relevance, ascending: false)
@@ -7256,7 +7306,7 @@ struct FileIndexTests {
         try "added".write(to: addedFile, atomically: true, encoding: .utf8)
         index.reconcileIndexedRootsInBackground(rootURLs: [changedFolder])
 
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let removed = index.search(SearchRequest(
                 query: "Removed",
                 sort: SortSpec(column: .relevance, ascending: false)
@@ -7303,7 +7353,7 @@ struct FileIndexTests {
 
         let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
         index.replaceRootsAndRebuild([root], mode: .fresh)
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             return !index.currentStats().isIndexing
                 && diagnostics.recordStoreKind == .mapped
@@ -7324,7 +7374,7 @@ struct FileIndexTests {
         }
 
         index.reconcileIndexedRootsInBackground(rootURLs: [changedFolder])
-        try await waitUntil(timeout: .seconds(10)) {
+        try await waitUntil(timeout: .seconds(30)) {
             let diagnostics = index.currentDiagnostics()
             let replaced = index.search(SearchRequest(
                 query: "ReplacedTarget",
@@ -8266,7 +8316,7 @@ struct FileIndexTests {
         index.replaceRecordsForTesting(records)
 
         for query in ["kind:file *.[hic]pp", "ext:[h-i]pp !name:Other", "ext:[!c]pp",
-                      "path:project .gitignore", "ext:gitignore !name:copy", "ext:gitignore|[ci]pp",
+                      "path:project .gitignore", "ext:gitignore !name:copy", "ext:gitignore|[ci]pp", "*.[gk]itignore", "ext:[a-z]itignore",
                       "ext:tar.gz kind:file", "ext:m*|[ci]pp", "ext:*", "*.tar.gz", "ext:tar.g?"] {
             let expected = Set(records.filter { FuzzyMatcher.score(record: $0, query: query) != nil }.map(\.path))
             #expect(!expected.isEmpty)

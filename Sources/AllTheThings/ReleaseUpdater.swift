@@ -413,7 +413,6 @@ final class ReleaseUpdater {
     }
 
     func performLaunchMaintenance() {
-        recordCompletedInstallIfNeeded()
         Task.detached(priority: .utility) {
             Self.cleanupStaleUpdateMounts()
         }
@@ -472,10 +471,13 @@ final class ReleaseUpdater {
         )
     }
 
-    /// Tells a waiting install helper that this version started, so that it can
-    /// remove the previous one.
+    /// Records how a pending install ended, and tells a waiting install helper that
+    /// this version started, so that it can remove the previous one. A version that
+    /// crashes earlier leaves the record to the one that is restored.
     func confirmLaunch() {
+        recordCompletedInstallIfNeeded()
         try? FileManager.default.removeItem(at: Self.installReceiptURL())
+        presentDeferredAlerts()
     }
 
     private func completePendingInstallTelemetry(
@@ -1280,10 +1282,17 @@ final class ReleaseUpdater {
             replacement_finished=$(/bin/date +%s)
             receipt_tmp="${receipt_path}.tmp.$$"
             /bin/mkdir -p "${receipt_dir}" 2>/dev/null || true
-            {
-                print -r -- "installMethod=${install_method}"
-                print -r -- "replacementDuration=$(( replacement_finished - replacement_started ))"
-            } > "${receipt_tmp}" 2>/dev/null && /bin/mv "${receipt_tmp}" "${receipt_path}" 2>/dev/null || true
+            replacement_duration=$(( replacement_finished - replacement_started ))
+            # Without a receipt, nothing would tell whether the updated app launched.
+            if ! {
+                print -rl -- "installMethod=${install_method}" "replacementDuration=${replacement_duration}" \
+                    > "${receipt_tmp}" && /bin/mv "${receipt_tmp}" "${receipt_path}"
+            }; then
+                echo "The install receipt could not be written; restoring the previous version"
+                /bin/rm -f "${receipt_tmp}" || true
+                restore_previous_app
+                exit 1
+            fi
             if ! "${open_command}" "${app_path}"; then
                 echo "The updated app did not open; restoring the previous version"
                 /bin/rm -f "${receipt_path}"
@@ -1295,7 +1304,8 @@ final class ReleaseUpdater {
             # it can still crash even though the system agreed to open it.
             app_is_running() {
                 local processes="$(/bin/ps -axww -o comm=)"
-                [[ "${processes}" == *"${app_path}/Contents/MacOS/"*
+                # Without a list there is no reason to give up on the updated app.
+                [[ -z "${processes}" || "${processes}" == *"${app_path}/Contents/MacOS/"*
                     || "${processes}" == *"${app_path:A}/Contents/MacOS/"* ]]
             }
             was_running=0

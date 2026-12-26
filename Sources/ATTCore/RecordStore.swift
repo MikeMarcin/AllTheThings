@@ -666,7 +666,7 @@ extension RecordStore {
     }
 
     func normalizedName(at index: Int, contains tokenBytes: [UInt8]) -> Bool {
-        normalizedName(at: index).contains(String(decoding: tokenBytes, as: UTF8.self))
+        normalizedName(at: index).containsNormalizedText(String(decoding: tokenBytes, as: UTF8.self))
     }
 
     func isHiddenInPath(at index: Int, cache: inout [Int: Bool]) -> Bool {
@@ -2163,7 +2163,7 @@ final class ReplacingRecordStore: RecordStore {
         guard let replacement = replacements[index] else {
             return base.normalizedName(at: index, contains: tokenBytes)
         }
-        return replacement.normalizedName.contains(String(decoding: tokenBytes, as: UTF8.self))
+        return replacement.normalizedName.containsNormalizedText(String(decoding: tokenBytes, as: UTF8.self))
     }
 
     func isHiddenInPath(at index: Int, cache: inout [Int: Bool]) -> Bool {

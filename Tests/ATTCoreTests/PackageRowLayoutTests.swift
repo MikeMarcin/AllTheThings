@@ -148,6 +148,23 @@ struct PackageRowLayoutTests {
         }
     }
 
+    @Test("every store finds the start of a name that ends in combining marks")
+    func storesMatchCombiningMarks() throws {
+        try withTemporaryDirectory { directory in
+            let record = Self.record("/a/हिन्दी.txt")
+            let heap = HeapPagedRecordStore(records: [record], buildsPathIndex: false)
+            let mapped = try write(RecordPackageRecordSource(records: [record]), roots: [], in: directory)
+            let overlay = OverlayRecordStore(base: EmptyRecordStore.shared, upserts: [record], deletedRows: [])
+            let replacing = ReplacingRecordStore(base: heap, replacements: [0: record])
+            for store in [heap, mapped, overlay, replacing] as [RecordStore] {
+                let row = try #require((0..<store.count).first { store.path(at: $0) == record.path })
+                #expect(store.normalizedName(at: row, contains: "हिन्द"))
+                #expect(store.normalizedName(at: row, contains: Array("हिन्द".utf8)))
+                #expect(!store.normalizedName(at: row, contains: Array("हिन्दू".utf8)))
+            }
+        }
+    }
+
     @Test("empty sources still write their roots")
     func emptySource() throws {
         try withTemporaryDirectory { directory in

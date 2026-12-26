@@ -511,6 +511,17 @@ public enum FuzzyMatcher {
                 ]
             )
         }
+        if mode == .wildcard,
+           record.fileExtension.isEmpty,
+           record.normalizedName.utf8.first == UInt8(ascii: "."),
+           pattern.matchesWildcard(String(record.normalizedName.dropFirst())) {
+            return MatchExplanation(
+                matchClass: .substring,
+                score: 4_700,
+                field: .name,
+                reason: "Dotfile matched wildcard \".\(pattern.token)\""
+            )
+        }
         if pattern.token.contains("."), mode == .exact {
             let suffix = "." + pattern.token
             guard record.normalizedName.hasSuffix(suffix) else { return nil }
@@ -759,7 +770,7 @@ public enum FuzzyMatcher {
             let suffix = parsed.pattern.token.dropFirst(2)
             // The extension field only stores the portion after the final period.
             // A compound suffix, or a wildcard that can match a period, needs the basename.
-            if suffix.contains(where: { ".*?".contains($0) }) || suffix.contains("[!") || suffix.contains("[^") {
+            if wildcardTokens(from: String(suffix)).contains(where: { $0.matches(".") }) {
                 return [.text(field: .name, pattern: parsed.pattern, mode: .wildcard)]
             }
             // `*.gitignore` also names the dotfile, which has no extension.

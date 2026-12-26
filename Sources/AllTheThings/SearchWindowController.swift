@@ -4314,8 +4314,9 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     ) {
         guard activeSearchToken === token else { return }
         var response = response
-        if !isFinal, displayedSearchSignature == signature,
-           displayedSearchSnapshotRevision == response.snapshotRevision {
+        let addsToDisplayedResults = !isFinal && displayedSearchSignature == signature
+            && displayedSearchSnapshotRevision == response.snapshotRevision
+        if addsToDisplayedResults {
             response = FileIndex.mergingPartialResults(
                 response, earlierResults: results, earlierTotalMatches: totalMatches,
                 request: SearchRequest(query: signature.query, sort: signature.sort, includeHidden: signature.includeHidden)
@@ -4396,9 +4397,9 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         totalMatches = response.totalMatches
         displayedSearchCompleteness = response.completeness
         queryElapsed = elapsed
-        // A repeated search adds its preview to rows that were already final.
-        displayedResultsAreFinal = completesSearch
-            || (displayedResultsAreFinal && displayedSearchSignature == signature)
+        // A preview can be added to rows that were already final. One of a newer
+        // index replaces them instead.
+        displayedResultsAreFinal = completesSearch || (displayedResultsAreFinal && addsToDisplayedResults)
         displayedSearchSignature = signature
         displayedSearchSnapshotRevision = response.snapshotRevision
         scheduleVisibleExplanations()

@@ -847,6 +847,9 @@ public final class FileIndex: @unchecked Sendable {
         let completedDirectories: [String]
         let discoveredCount: Int
         let recordCount: Int
+        /// Whether temporary errors hid part of the directories listed as completed.
+        /// Checkpoints of older versions do not say.
+        let missedChanges: Bool?
 
         var resumableDirectories: [String] {
             pendingDirectories + activeDirectories
@@ -1912,6 +1915,7 @@ public final class FileIndex: @unchecked Sendable {
         let activeDirectories: [String]
         let completedDirectories: [String]
         let operationStartedAt: Date
+        let missedChanges: Bool
     }
 
     private struct FileSystemRecordCandidate {
@@ -1963,7 +1967,7 @@ public final class FileIndex: @unchecked Sendable {
         private let reconciliationAccumulator: ReconciliationScanAccumulator?
         private var visited = 0
         private var yieldedSlices = 0
-        private var missedChanges = false
+        private var missedChanges: Bool
         private var lastStatusPublishedCount = 0
         private var lastStatusPublishedAt = Date.distantPast
         private var snapshotSchedule = ScanSnapshotSchedule()
@@ -1977,6 +1981,7 @@ public final class FileIndex: @unchecked Sendable {
             existingRecords: [FileRecord] = [],
             pendingDirectories: [URL] = [],
             completedDirectories: Set<String> = [],
+            missedChanges: Bool = false,
             operationStartedAt: Date,
             lastCheckpointCount: Int = 0,
             lastCheckpointAt: Date? = nil,
@@ -1990,6 +1995,7 @@ public final class FileIndex: @unchecked Sendable {
                 "A scan cannot build a record store and a reconciliation delta at the same time."
             )
             self.completedDirectories = completedDirectories
+            self.missedChanges = missedChanges
             self.tracksCompletedDirectories = tracksCompletedDirectories
             self.onTerminalState = onTerminalState
             knownDirectoryPaths = completedDirectories
@@ -2245,6 +2251,7 @@ public final class FileIndex: @unchecked Sendable {
             let rawActive = Array(activeDirectories)
             let rawCompleted = Array(completedDirectories)
             let startedAt = operationStartedAt
+            let missedChanges = missedChanges
             frontierMetrics.checkpointSnapshotCount += 1
             frontierMetrics.checkpointSnapshotRowCount += UInt64(captured.count)
             condition.unlock()
@@ -2256,7 +2263,8 @@ public final class FileIndex: @unchecked Sendable {
                 pendingDirectories: pendingPaths,
                 activeDirectories: rawActive.sorted(),
                 completedDirectories: rawCompleted.sorted(),
-                operationStartedAt: startedAt
+                operationStartedAt: startedAt,
+                missedChanges: missedChanges
             )
         }
 
@@ -2909,7 +2917,8 @@ public final class FileIndex: @unchecked Sendable {
         func rebasedForMappedPersistence(
             store mappedStore: RecordStore,
             completePathGramIndex: MappedIntPostingIndex?,
-            optimizedSortColumns: Set<SortColumn>
+            optimizedSortColumns: Set<SortColumn>,
+            savedSortColumns: Set<SortColumn>
         ) -> SearchSnapshot {
             let expectedResultCount = mappedStore.storedResultCount ?? mappedStore.count
             let expectedSourceResultCount = store.storedResultCount ?? store.count
@@ -2918,12 +2927,16 @@ public final class FileIndex: @unchecked Sendable {
                 && expectedSourceResultCount == expectedResultCount
             let existingAdditionalOrders = currentAdditionalSortOrdersAscending()
             guard canReuseRowOrderedStructures else {
+                // An overlay has no orders of its own, so keep those its base was saved
+                // with. Any other order is built once the user sorts by that column.
+                let keptSortColumns = savedSortColumns.union(existingAdditionalOrders.compactMap {
+                    $0.value.count == expectedSourceResultCount ? $0.key : nil
+                })
                 return SearchSnapshot(
                     store: mappedStore,
                     buildsSearchStructures: true,
                     buildsPathGramIndex: false,
-                    // An overlay has no orders of its own, even when its base did.
-                    optimizedSortColumns: optimizedSortColumns,
+                    optimizedSortColumns: optimizedSortColumns.intersection(keptSortColumns),
                     // Every search structure is rebuilt here, so the overlay's
                     // degraded-search preference no longer applies.
                     prefersDegradedSearch: false
@@ -3970,16 +3983,9 @@ public final class FileIndex: @unchecked Sendable {
 
                 // Exact extension queries also match dotfiles with no extension.
                 // Look up only equal names instead of scanning every ".swift" hit.
-                guard hasSortedOrder else { return nil }
-                let name = "." + pattern.token
-                let start = FileIndex.lowerBoundName(in: nameAscending, snapshot: self, key: name)
-                var dotfiles: [Int32] = []
-                for row in nameAscending[start...] {
-                    guard store.normalizedName(at: row) == name else { break }
-                    if dotfiles.count & 511 == 0, shouldCancel() { return nil }
-                    if store.fileExtension(at: row).isEmpty { dotfiles.append(Int32(row)) }
+                guard let dotfiles = dotfileRows(named: "." + pattern.token, shouldCancel: shouldCancel) else {
+                    return nil
                 }
-                dotfiles.sort()
                 return FileIndex.unionPostingLists(
                     extensionIndex[pattern.token] ?? [], dotfiles, shouldCancel: shouldCancel
                 )
@@ -3990,8 +3996,13 @@ public final class FileIndex: @unchecked Sendable {
             guard mode != .wildcard || !pattern.matchesWildcard("") else { return nil }
 
             var lists: [[Int32]] = []
+            if mode == .wildcard {
+                // Wildcards match those dotfiles too.
+                guard let dotfiles = dotfileRows(matching: pattern, shouldCancel: shouldCancel) else { return nil }
+                if !dotfiles.isEmpty { lists.append(dotfiles) }
+            }
             if mode == .wildcard, let alternatives = pattern.wildcardLiterals {
-                lists = alternatives.compactMap { extensionIndex[$0] }
+                lists += alternatives.compactMap { extensionIndex[$0] }
             } else {
                 for (offset, entry) in extensionIndex.enumerated() {
                     if offset & 255 == 0, shouldCancel() { return nil }
@@ -4009,6 +4020,49 @@ public final class FileIndex: @unchecked Sendable {
             // Extension lists are disjoint. Repeatedly merging into a growing
             // result copies the early rows once per matching extension.
             return FileIndex.cancellableSorted(lists.flatMap { $0 }, by: <, shouldCancel: shouldCancel)
+        }
+
+        /// Rows with this name and no extension.
+        private func dotfileRows(named name: String, shouldCancel: @Sendable () -> Bool) -> [Int32]? {
+            guard hasSortedOrder else { return nil }
+            let start = FileIndex.lowerBoundName(in: nameAscending, snapshot: self, key: name)
+            var rows: [Int32] = []
+            for row in nameAscending[start...] {
+                guard store.normalizedName(at: row) == name else { break }
+                if rows.count & 511 == 0, shouldCancel() { return nil }
+                if store.fileExtension(at: row).isEmpty { rows.append(Int32(row)) }
+            }
+            rows.sort()
+            return rows
+        }
+
+        /// Rows with no extension whose name after the leading period matches.
+        private func dotfileRows(
+            matching pattern: FuzzyMatcher.SearchPattern,
+            shouldCancel: @Sendable () -> Bool
+        ) -> [Int32]? {
+            if let literals = pattern.wildcardLiterals {
+                var rows: [Int32] = []
+                for literal in Set(literals) {
+                    guard let named = dotfileRows(named: "." + literal, shouldCancel: shouldCancel) else { return nil }
+                    rows += named
+                }
+                rows.sort()
+                return rows
+            }
+            guard hasSortedOrder else { return nil }
+            let start = FileIndex.lowerBoundName(in: nameAscending, snapshot: self, key: ".")
+            var rows: [Int32] = []
+            for (offset, row) in nameAscending[start...].enumerated() {
+                if offset & 511 == 0, shouldCancel() { return nil }
+                let name = store.normalizedName(at: row)
+                guard name.utf8.first == UInt8(ascii: ".") else { break }
+                if store.fileExtension(at: row).isEmpty, pattern.matchesWildcard(String(name.dropFirst())) {
+                    rows.append(Int32(row))
+                }
+            }
+            rows.sort()
+            return rows
         }
 
         private static func mergeModifiedDescending(changed: [Int], unchanged: [Int], store: RecordStore) -> [Int] {
@@ -4768,6 +4822,9 @@ public final class FileIndex: @unchecked Sendable {
     private var pendingReconciliationIncludesAllRoots = false
     private var pendingReconciliationPresentation: IndexActivityPresentation = .backgroundCatchUp
     private var pendingReconciliationCompletions: [IndexOperationCompletion] = []
+    /// Results of earlier generations were discarded by a rebuild or a deletion.
+    /// A reconciliation also starts a new generation but builds on the last result.
+    private var oldestKeptGeneration: UInt64 = 0
     private var incompleteScanGeneration: UInt64?
     private var consecutiveIncompleteScans = 0
     /// Completions of the rebuild or reconciliation running under each generation.
@@ -5214,6 +5271,7 @@ public final class FileIndex: @unchecked Sendable {
             invalidateStorageInsightsCache()
             lock.withLock {
                 generation &+= 1
+                oldestKeptGeneration = generation
                 persistRevision &+= 1
                 refreshDrainScheduleGeneration &+= 1
                 isRefreshDrainScheduled = false
@@ -5281,6 +5339,13 @@ public final class FileIndex: @unchecked Sendable {
                 "roots": .pathArray(canonicalRoots.map(\.path))
             ]
         )
+        var completions = completion.map { [$0] } ?? []
+        if structuralDeltaStore.needsFullScan {
+            completions.append { [weak self] succeeded in
+                guard succeeded else { return }
+                self?.structuralDeltaStore.finishFullScan()
+            }
+        }
         let rebuildStarted = Date()
         let rebuildState = lock.withLock {
             () -> (
@@ -5305,6 +5370,7 @@ public final class FileIndex: @unchecked Sendable {
                 supersededWorks = []
             }
             generation &+= 1
+            oldestKeptGeneration = generation
             activePathGramBuildGeneration = nil
             snapshotLoadState = .finished
             clearOptimizedSearchFallbackWithoutLock()
@@ -5323,8 +5389,8 @@ public final class FileIndex: @unchecked Sendable {
             activeOperationStartedAt = rebuildStarted
             lastCheckpointAt = nil
             resumedFromCheckpoint = false
-            if let completion {
-                operationCompletionsByGeneration[generation] = [completion]
+            if !completions.isEmpty {
+                operationCompletionsByGeneration[generation] = completions
             }
             return (generation, supersededWorks, supersededOperations)
         }
@@ -5458,8 +5524,10 @@ public final class FileIndex: @unchecked Sendable {
                         reconcilesAllRoots: reconcilesAllRoots
                     )
                 }
+                // The active scan may already have passed a change that the caller wants
+                // covered, so a request with a completion repeats all of its scopes.
                 queuePendingReconciliationWithoutLock(
-                    scopePaths: reconcilesAllRoots ? scopePaths : uncoveredScopePaths,
+                    scopePaths: reconcilesAllRoots || !completions.isEmpty ? scopePaths : uncoveredScopePaths,
                     reconcilesAllRoots: reconcilesAllRoots,
                     activityPresentation: requestedPresentation
                 )
@@ -5874,6 +5942,7 @@ public final class FileIndex: @unchecked Sendable {
             guard let completions = operationCompletionsByGeneration.removeValue(forKey: operationGeneration) else {
                 return ([], didApply)
             }
+            guard operationGeneration >= oldestKeptGeneration else { return (completions, false) }
             var succeeded = didApply
             if didApply {
                 // The caller repeats a scan that temporary errors cut short. A disk that
@@ -6302,7 +6371,9 @@ public final class FileIndex: @unchecked Sendable {
 
         let pendingPathSet = Set(pendingExactPaths)
         let volumeNameCache = ScanVolumeNameCache()
-        let (exclusions, evaluationMode) = lock.withLock { (exclusionRules, exclusionEvaluationMode) }
+        let (exclusions, evaluationMode, allPendingPaths) = lock.withLock {
+            (exclusionRules, exclusionEvaluationMode, Set(pendingRefreshPaths.keys))
+        }
         lazy var exclusionQuery = makeExclusionQuery(
             exclusions: exclusions, rootPaths: rootPaths, evaluationMode: evaluationMode
         )
@@ -6321,18 +6392,17 @@ public final class FileIndex: @unchecked Sendable {
             guard RootAttributionMatcher.matches(path: path, rootPath: rootPath) else { return false }
             var isHidden = false
             if let row = currentSnapshot.store.rowID(forPath: path), currentSnapshot.store.isResultRow(at: row),
-               !pendingPathSet.contains(path) {
-                isHidden = !currentSnapshot.isVisible(at: row)
-            } else {
-                if case let .record(directory) = retryingFileSystemRecordLookup(
-                    for: URL(fileURLWithPath: path, isDirectory: true),
-                    volumeNameCache: volumeNameCache
-                ) {
-                    isHidden = directory.record.isHidden
-                }
-                if !isHidden, let parent = Self.parentPath(of: path) {
-                    isHidden = isHiddenDirectory(parent, rootPath: rootPath)
-                }
+               !pendingPathSet.contains(path), !allPendingPaths.contains(path) {
+                isHidden = currentSnapshot.store.isHidden(at: row)
+            } else if case let .record(directory) = retryingFileSystemRecordLookup(
+                for: URL(fileURLWithPath: path, isDirectory: true),
+                volumeNameCache: volumeNameCache
+            ) {
+                isHidden = directory.record.isHidden
+            }
+            // A folder further up can have a pending change of its own.
+            if !isHidden, let parent = Self.parentPath(of: path) {
+                isHidden = isHiddenDirectory(parent, rootPath: rootPath)
             }
             hiddenDirectories[path] = isHidden
             return isHidden
@@ -7793,7 +7863,7 @@ public final class FileIndex: @unchecked Sendable {
                     guard !shouldCancel(), budget.consumeRow(), matches.count < maxResults else { break }
                     let row = Int(component)
                     scanned += 1
-                    guard snapshot.store.normalizedName(at: row).contains(term.token) else { continue }
+                    guard snapshot.store.normalizedName(at: row, contains: term.token) else { continue }
                     _ = snapshot.visitSubtreeRows(startingAt: row, shouldCancel: shouldCancel) { descendant in
                         guard matches.count < maxResults, budget.consumeRow(), !shouldCancel() else { return false }
                         scanned += 1
@@ -11583,7 +11653,7 @@ public final class FileIndex: @unchecked Sendable {
             candidateCount += 1
             guard snapshot.store.isResultRow(at: rowID),
                   request.includeHidden || snapshot.isVisible(at: rowID),
-                  snapshot.store.normalizedName(at: rowID).contains(pattern.token),
+                  snapshot.store.normalizedName(at: rowID, contains: pattern.token),
                   let match = FuzzyMatcher.explain(record: snapshot.view(at: rowID), parsedQuery: parsedQuery)
             else { return }
             rowIDs.insert(rowID)
@@ -12724,6 +12794,7 @@ public final class FileIndex: @unchecked Sendable {
         let (drainedPendingWorks, drainedDurabilityCompletions, droppedOperationCompletions) = lock.withLock {
             () -> ([PendingRefreshWork], [PendingRefreshCompletion], [IndexOperationCompletion]) in
             generation &+= 1
+            oldestKeptGeneration = generation
             persistRevision &+= 1
             refreshDrainScheduleGeneration &+= 1
             isRefreshDrainScheduled = false
@@ -13516,7 +13587,8 @@ public final class FileIndex: @unchecked Sendable {
             let rebasedSnapshot = snapshot.rebasedForMappedPersistence(
                 store: mappedStore,
                 completePathGramIndex: nil,
-                optimizedSortColumns: settings.optimizedSortColumns
+                optimizedSortColumns: settings.optimizedSortColumns,
+                savedSortColumns: savedSortColumns()
             )
             try persistSearchStructures(for: rebasedSnapshot, packageURL: packageURL)
             persistedSnapshot = rebasedSnapshot
@@ -13572,6 +13644,7 @@ public final class FileIndex: @unchecked Sendable {
             pendingDirectories: checkpoint?.state.resumableDirectories
                 .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? [],
             completedDirectories: Set(checkpoint?.state.completedDirectories ?? []),
+            missedChanges: checkpoint.map { $0.state.missedChanges ?? true } ?? false,
             operationStartedAt: operationStartedAt,
             lastCheckpointCount: checkpoint?.state.recordCount ?? 0,
             lastCheckpointAt: checkpoint?.state.savedAt,
@@ -18112,6 +18185,15 @@ public final class FileIndex: @unchecked Sendable {
         return true
     }
 
+    /// The columns whose sort order is stored in the installed package.
+    private func savedSortColumns() -> Set<SortColumn> {
+        Set(SortColumn.allCases.filter { column in
+            guard let fileName = Self.sortOrderFileName(for: column) else { return false }
+            let url = snapshotURL.appendingPathComponent(fileName)
+            return (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { $0 > 0 } ?? false
+        })
+    }
+
     private func buildCompactedPackage(_ compaction: ConcurrentCompaction) throws -> SearchSnapshot {
         cleanupStaleTemporaryFiles()
         let store = compaction.snapshot.store
@@ -18133,7 +18215,8 @@ public final class FileIndex: @unchecked Sendable {
         let snapshot = compaction.snapshot.rebasedForMappedPersistence(
             store: mappedStore,
             completePathGramIndex: nil,
-            optimizedSortColumns: compaction.optimizedSortColumns
+            optimizedSortColumns: compaction.optimizedSortColumns,
+            savedSortColumns: savedSortColumns()
         )
         try persistSearchStructures(for: snapshot, packageURL: compaction.packageURL)
         return snapshot
@@ -18648,7 +18731,8 @@ public final class FileIndex: @unchecked Sendable {
                 let snapshot = snapshotData.snapshot.rebasedForMappedPersistence(
                     store: mappedStore,
                     completePathGramIndex: existingPathGramIndex,
-                    optimizedSortColumns: snapshotData.optimizedSortColumns
+                    optimizedSortColumns: snapshotData.optimizedSortColumns,
+                    savedSortColumns: savedSortColumns()
                 )
                 try persistSearchStructures(for: snapshot, packageURL: packageURL)
                 persistedSnapshot = snapshot
@@ -19426,7 +19510,8 @@ public final class FileIndex: @unchecked Sendable {
                     activeDirectories: progress.activeDirectories,
                     completedDirectories: progress.completedDirectories,
                     discoveredCount: progress.visited,
-                    recordCount: mappedStore.count
+                    recordCount: mappedStore.count,
+                    missedChanges: progress.missedChanges
                 )
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -20524,7 +20609,8 @@ public final class FileIndex: @unchecked Sendable {
         pendingDirectories: [URL],
         activeDirectories: [URL] = [],
         completedDirectories: [URL] = [],
-        operationStartedAt: Date = Date(timeIntervalSince1970: 0)
+        operationStartedAt: Date = Date(timeIntervalSince1970: 0),
+        missedChanges: Bool = false
     ) {
         indexQueue.sync {
             let canonicalRoots = canonicalizedRoots(rootURLs)
@@ -20535,7 +20621,8 @@ public final class FileIndex: @unchecked Sendable {
                 pendingDirectories: pendingDirectories.map { $0.standardizedFileURL.path },
                 activeDirectories: activeDirectories.map { $0.standardizedFileURL.path },
                 completedDirectories: completedDirectories.map { $0.standardizedFileURL.path },
-                operationStartedAt: operationStartedAt
+                operationStartedAt: operationStartedAt,
+                missedChanges: missedChanges
             )
             persistScanCheckpoint(
                 progress,

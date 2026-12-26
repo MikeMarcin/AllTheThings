@@ -257,7 +257,7 @@ struct ReleaseUpdaterTests {
     }
 
     enum UpdateLaunch: CaseIterable {
-        case refused, crashes, startsSlowly, succeeds
+        case refused, crashes, cannotBeConfirmed, startsSlowly, succeeds
     }
 
     @Test("install helper restores the previous app unless the update launches", arguments: UpdateLaunch.allCases)
@@ -269,12 +269,22 @@ struct ReleaseUpdaterTests {
         let workDirectory = directory.appendingPathComponent("work", isDirectory: true)
         let installedApp = directory.appendingPathComponent("Installed.app", isDirectory: true)
         let newApp = workDirectory.appendingPathComponent("New.app", isDirectory: true)
-        let receipt = directory.appendingPathComponent("receipt.txt")
+        // A file in place of the receipt's folder makes the receipt impossible to write.
+        let receipt = launch == .cannotBeConfirmed
+            ? directory.appendingPathComponent("open.zsh/receipt.txt")
+            : directory.appendingPathComponent("receipt.txt")
         let opened = directory.appendingPathComponent("opened.txt")
         let opener = directory.appendingPathComponent("open.zsh")
         try fileManager.createDirectory(at: installedApp, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: newApp, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: directory) }
+        defer {
+            let stop = Process()
+            stop.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            stop.arguments = ["-f", directory.lastPathComponent]
+            try? stop.run()
+            stop.waitUntilExit()
+            try? fileManager.removeItem(at: directory)
+        }
         try "old".write(to: installedApp.appendingPathComponent("version"), atomically: true, encoding: .utf8)
         try "new".write(to: newApp.appendingPathComponent("version"), atomically: true, encoding: .utf8)
         let executable = newApp.appendingPathComponent("Contents/MacOS/New")
@@ -283,7 +293,8 @@ struct ReleaseUpdaterTests {
         let launchCommand = switch launch {
         case .refused: "exit 1"
         case .crashes: "\"$1/Contents/MacOS/New\" 1 &"
-        case .startsSlowly: "\"$1/Contents/MacOS/New\" 5 &"
+        case .cannotBeConfirmed: "exit 0"
+        case .startsSlowly: "\"$1/Contents/MacOS/New\" 300 &"
         case .succeeds: "/bin/rm '\(receipt.path)'"
         }
         // Records each app it is asked to open. A launched app removes the receipt.
@@ -321,7 +332,7 @@ struct ReleaseUpdaterTests {
         let leftovers = try fileManager.contentsOfDirectory(atPath: directory.path)
             .filter { $0.contains("previous-update") }
         #expect(version == (updateStays ? "new" : "old"))
-        #expect(openedVersions == (updateStays ? ["new"] : ["new", "old"]))
+        #expect(openedVersions == (updateStays ? ["new"] : launch == .cannotBeConfirmed ? ["old"] : ["new", "old"]))
         #expect(process.terminationStatus == (updateStays ? 0 : 1))
         #expect(fileManager.fileExists(atPath: receipt.path) == (launch == .startsSlowly))
         #expect(leftovers.isEmpty)

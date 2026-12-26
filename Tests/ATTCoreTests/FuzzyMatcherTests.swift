@@ -359,6 +359,8 @@ struct FuzzyMatcherTests {
         #expect(names(matching: "*.t?z", among: all + ["x.t.z"]) == ["x.tgz", "x.t.z"])
         #expect(names(matching: "*.t[!a]z", among: all + ["x.t.z"]) == ["x.tgz", "x.t.z"])
         #expect(names(matching: "*.gitignore", among: all) == [".gitignore", "a.gitignore"])
+        #expect(names(matching: "*.[gG]itignore", among: all) == [".gitignore", "a.gitignore"])
+        #expect(names(matching: "*.t[,-g]z", among: all + ["x.t.z"]) == ["x.tgz", "x.t.z"])
     }
 
     @Test("a term finds text that a combining mark extends")
