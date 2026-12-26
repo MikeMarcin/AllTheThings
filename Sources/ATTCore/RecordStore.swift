@@ -2514,14 +2514,18 @@ final class MappedRecordStore: RecordStore {
         // Folders and files can be spelled in different Unicode forms. Look the name up
         // again below the folder as it is stored. ASCII has only one form.
         guard !path.utf8.allSatisfy({ $0 < 0x80 }) else { return nil }
-        guard let slash = path.utf8.lastIndex(of: UInt8(ascii: "/")), slash > path.startIndex,
-              let parent = rowID(forPath: String(path[..<slash])) else { return nil }
-        let name = String(path[path.utf8.index(after: slash)...])
-        let storedDirectory = uncachedPath(at: parent)
-        for spelling in [name, name.precomposedStringWithCanonicalMapping, name.decomposedStringWithCanonicalMapping] {
-            if let row = rowID(forStoredPath: Self.join(directory: storedDirectory, name: spelling)) { return row }
+        guard let slash = path.utf8.lastIndex(of: UInt8(ascii: "/")) else { return nil }
+        guard slash > path.startIndex, let parent = rowID(forPath: String(path[..<slash])) else {
+            // There is no stored folder above this one to look below.
+            return Self.unicodeSpellings(of: path).lazy.compactMap { self.rowID(forStoredPath: $0) }.first
         }
-        return nil
+        let storedDirectory = uncachedPath(at: parent)
+        return Self.unicodeSpellings(of: String(path[path.utf8.index(after: slash)...])).lazy
+            .compactMap { self.rowID(forStoredPath: Self.join(directory: storedDirectory, name: $0)) }.first
+    }
+
+    private static func unicodeSpellings(of text: String) -> [String] {
+        [text, text.precomposedStringWithCanonicalMapping, text.decomposedStringWithCanonicalMapping]
     }
 
     private func uncachedPath(at index: Int) -> String {

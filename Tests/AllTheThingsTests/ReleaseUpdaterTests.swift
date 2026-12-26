@@ -258,6 +258,8 @@ struct ReleaseUpdaterTests {
 
     enum UpdateLaunch: CaseIterable {
         case refused, crashes, cannotBeConfirmed, folderInPlaceOfReceipt, startsSlowly, succeeds
+        /// It crashes too, but by then another app has taken its place.
+        case crashesAfterBeingReplaced
 
         var opensUpdate: Bool { self != .cannotBeConfirmed && self != .folderInPlaceOfReceipt }
     }
@@ -298,6 +300,8 @@ struct ReleaseUpdaterTests {
         let launchCommand = switch launch {
         case .refused: "exit 1"
         case .crashes: "\"$1/Contents/MacOS/New\" 1 &"
+        case .crashesAfterBeingReplaced:
+            "\"$1/Contents/MacOS/New\" 1 & /bin/sleep 0.3; /bin/mv \"$1\" \"$1.moved\"; /bin/mkdir \"$1\"; print -n other > \"$1/version\""
         case .cannotBeConfirmed, .folderInPlaceOfReceipt: "exit 0"
         case .startsSlowly: "\"$1/Contents/MacOS/New\" 300 &"
         case .succeeds: "/bin/rm '\(receipt.path)'"
@@ -336,6 +340,15 @@ struct ReleaseUpdaterTests {
         let openedVersions = try String(contentsOf: opened, encoding: .utf8).split(separator: "\n")
         let leftovers = try fileManager.contentsOfDirectory(atPath: directory.path)
             .filter { $0.contains("previous-update") }
+        if launch == .crashesAfterBeingReplaced {
+            #expect(version == "other")
+            #expect(openedVersions == ["new"])
+            #expect(process.terminationStatus == 1)
+            #expect(leftovers.count == 1)
+            let backup = directory.appendingPathComponent(leftovers.first ?? "").appendingPathComponent("version")
+            #expect(try String(contentsOf: backup, encoding: .utf8) == "old")
+            return
+        }
         #expect(version == (updateStays ? "new" : "old"))
         #expect(openedVersions == (updateStays ? ["new"] : launch.opensUpdate ? ["new", "old"] : ["old"]))
         #expect(process.terminationStatus == (updateStays ? 0 : 1))

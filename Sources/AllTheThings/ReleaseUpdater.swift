@@ -1258,13 +1258,26 @@ final class ReleaseUpdater {
             fi
 
             if (( installed == 0 )); then
-                /bin/rm -rf "${app_path}"
+                if [[ -e "${app_path}" || -L "${app_path}" ]]; then
+                    echo "Another item was put at ${app_path}; it and the previous version at ${backup_path} are kept"
+                    exit 1
+                fi
                 if /usr/bin/ditto "${new_app}" "${app_path}"; then
                     installed=1
                 fi
             fi
 
+            # Tells the installed app from another one put at the same path later.
+            app_identity() {
+                /usr/bin/stat -f %d:%i "${app_path}" "${app_path}/Contents/Info.plist" 2>/dev/null || true
+            }
+            installed_identity="$(app_identity)"
+
             restore_previous_app() {
+                if [[ "$(app_identity)" != "${installed_identity}" && ( -e "${app_path}" || -L "${app_path}" ) ]]; then
+                    echo "Another item was put at ${app_path}; it and the previous version at ${backup_path} are kept"
+                    return 0
+                fi
                 if [[ -d "${backup_path}" ]]; then
                     /bin/rm -rf "${app_path}"
                     /bin/mv "${backup_path}" "${app_path}"
@@ -1273,7 +1286,6 @@ final class ReleaseUpdater {
             }
 
             if (( installed == 0 )); then
-                /bin/rm -rf "${app_path}"
                 /bin/rm -rf "${new_app}"
                 restore_previous_app
                 exit 1

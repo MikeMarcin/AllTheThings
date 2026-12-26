@@ -171,6 +171,24 @@ struct PackageRowLayoutTests {
         }
     }
 
+    @Test("an index root is found when it is spelled differently", arguments: ["/caf\u{e9}", "/Volumes/caf\u{e9}"])
+    func findsDifferentlySpelledRoots(root: String) throws {
+        try withTemporaryDirectory { directory in
+            let store = try write(
+                RecordPackageRecordSource(records: [
+                    Self.record(root, isDirectory: true),
+                    Self.record("\(root)/file.txt")
+                ]),
+                roots: [root],
+                in: directory
+            )
+            let decomposed = root.decomposedStringWithCanonicalMapping
+            #expect(store.rowID(forPath: decomposed).map(store.path) == root)
+            #expect(store.rowID(forPath: "\(decomposed)/file.txt").map(store.path) == "\(root)/file.txt")
+            #expect(store.rowID(forPath: "\(decomposed)/missing.txt") == nil)
+        }
+    }
+
     @Test("paths built for many rows equal the stored paths")
     func buildsManyRowPaths() throws {
         var random = SeededRandom(state: 1)

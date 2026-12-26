@@ -4239,9 +4239,14 @@ public final class FileIndex: @unchecked Sendable {
                 case .name:
                     return store.normalizedName(at: lhs) == store.normalizedName(at: rhs)
                 case .path:
-                    // Names are stored, but paths have to be built.
-                    return store.normalizedName(at: lhs) == store.normalizedName(at: rhs)
-                        && store.normalizedPath(at: lhs) == store.normalizedPath(at: rhs)
+                    // Names are stored, but paths have to be built. Equal paths have equal
+                    // names, unless normalizing put a slash into one of them.
+                    let names = (store.normalizedName(at: lhs), store.normalizedName(at: rhs))
+                    let slash = UInt8(ascii: "/")
+                    guard names.0 == names.1 || names.0.utf8.contains(slash) || names.1.utf8.contains(slash) else {
+                        return false
+                    }
+                    return store.normalizedPath(at: lhs) == store.normalizedPath(at: rhs)
                 case .modified:
                     return store.modifiedTime(at: lhs) == store.modifiedTime(at: rhs)
                 case .created:
@@ -4833,6 +4838,7 @@ public final class FileIndex: @unchecked Sendable {
     private var concurrentCompactionPackageURL: URL?
     private var concurrentCompactionRecordLimitOverride: Int?
     private var concurrentCompactionWillInstallForTesting: (@Sendable () -> Void)?
+    private var deferredOptimizationDidInstallForTesting: (@Sendable () -> Void)?
     private var pendingRefreshPaths: [String: PendingRefreshWork] = [:]
     private var pendingDurabilityCompletions: [PendingRefreshCompletion] = []
     /// Completions of applied rebuilds and reconciliations that are not saved yet.
@@ -5109,6 +5115,12 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func rebuildEnabledSortOrdersIfPossible() {
+        if let state = lock.withLock({ compositeSearchState }) {
+            for column in SortColumn.optimizedIndexColumns {
+                addMissingSortOrder(for: column, to: state)
+            }
+            return
+        }
         let state = lock.withLock {
             (
                 snapshot: searchSnapshot,
@@ -5179,7 +5191,11 @@ public final class FileIndex: @unchecked Sendable {
     /// them needs the order. Must run on `indexQueue`, where search states are replaced.
     private func addMissingSortOrder(for column: SortColumn, to state: CompositeSearchState) {
         let base = state.base.sourceSnapshot
-        let (columns, baseIdentity) = lock.withLock { (optimizedSortColumns, structuralDelta?.baseIdentity) }
+        let (columns, baseIdentity, isReplacingIndex) = lock.withLock {
+            (optimizedSortColumns, structuralDelta?.baseIdentity, indexing)
+        }
+        // Name and date orders are part of the saved index and are not stored this way.
+        guard !isReplacingIndex, base.resultCount > 0, Self.usesAdditionalSortOrder(column) else { return }
         guard !base.hasOptimizedSortOrder(for: column, optimizedSortColumns: columns) else { return }
         let order = base.makeSortOrder(for: column)
         for snapshot in [base, state.visibilityAdjustedBase, state.base.snapshot] {
@@ -14354,36 +14370,38 @@ public final class FileIndex: @unchecked Sendable {
                     activeIndexJobs: self.currentActiveIndexJobCount(),
                     context: memoryTelemetryContext
                 )
-                let didApply = try self.snapshotPackageLock.withLock { () -> Bool in
+                // Later updates run on another queue, so only the changes in this package
+                // may be reported as saved.
+                let savedCompletions = try self.snapshotPackageLock.withLock { () -> DurabilityCompletions? in
                     guard self.lock.withLock({
                         self.generation == currentGeneration
                             && self.searchSnapshotRevision == baseSnapshotRevision
                     }) else {
-                        return false
+                        return nil
                     }
                     try self.atomicallyInstallItem(at: packageURL, to: self.snapshotURL)
                     self.removePersistedMetadataOverlay()
                     try? self.structuralDeltaStore.clear()
-                    return self.lock.withLock { () -> Bool in
+                    return self.lock.withLock { () -> DurabilityCompletions? in
                         guard self.generation == currentGeneration,
-                              self.searchSnapshotRevision == baseSnapshotRevision else { return false }
+                              self.searchSnapshotRevision == baseSnapshotRevision else { return nil }
                         self.structuralDelta = nil
                         self.clearStructuralDeltaCompactionWithoutLock()
-                        self.clearSnapshotDurabilityPendingWithoutLock()
                         self.searchSnapshot = optimizedSnapshot
                         self.searchSnapshotRevision &+= 1
                         self.optimizedCount = optimizedSnapshot.isOptimizedForSearch ? optimizedSnapshot.resultCount : 0
                         self.lastUpdated = Date()
-                        return true
+                        return self.takePendingDurabilityCompletionsWithoutLock()
                     }
                 }
-                guard didApply else {
+                guard let savedCompletions else {
                     try? self.fileManager.removeItem(at: packageURL)
                     self.markReadySnapshotDurabilityPendingIfNeeded()
                     logCancellation(reason: "staleBeforeInstall")
                     return
                 }
-                self.completePendingDurabilityCompletions()
+                self.lock.withLock { self.deferredOptimizationDidInstallForTesting }?()
+                savedCompletions.reportSaved()
                 self.finishMappedSnapshotInstallation()
                 MemoryTelemetry.log(
                     "rebuild.deferredOptimize.installMappedSnapshot.end",
@@ -16275,22 +16293,34 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
+    private struct DurabilityCompletions {
+        let refreshes: [PendingRefreshCompletion]
+        let operations: [IndexOperationCompletion]
+
+        func reportSaved() {
+            for completion in refreshes {
+                completion.completeOnePath()
+            }
+            for completion in operations {
+                completion(true)
+            }
+        }
+    }
+
+    /// Reports every change as saved. Must run on `indexQueue`, where changes are applied.
     private func completePendingDurabilityCompletions() {
-        let (refreshes, operations) = lock.withLock {
-            () -> ([PendingRefreshCompletion], [IndexOperationCompletion]) in
-            let refreshes = pendingDurabilityCompletions
-            let operations = pendingOperationDurabilityCompletions
-            pendingDurabilityCompletions.removeAll(keepingCapacity: false)
-            pendingOperationDurabilityCompletions.removeAll(keepingCapacity: false)
-            clearSnapshotDurabilityPendingWithoutLock()
-            return (refreshes, operations)
-        }
-        for completion in refreshes {
-            completion.completeOnePath()
-        }
-        for completion in operations {
-            completion(true)
-        }
+        lock.withLock { takePendingDurabilityCompletionsWithoutLock() }.reportSaved()
+    }
+
+    private func takePendingDurabilityCompletionsWithoutLock() -> DurabilityCompletions {
+        let completions = DurabilityCompletions(
+            refreshes: pendingDurabilityCompletions,
+            operations: pendingOperationDurabilityCompletions
+        )
+        pendingDurabilityCompletions.removeAll(keepingCapacity: false)
+        pendingOperationDurabilityCompletions.removeAll(keepingCapacity: false)
+        clearSnapshotDurabilityPendingWithoutLock()
+        return completions
     }
 
     /// Takes the completions of operations whose result is being discarded.
@@ -20145,6 +20175,10 @@ public final class FileIndex: @unchecked Sendable {
 
     func setConcurrentCompactionWillInstallForTesting(_ body: (@Sendable () -> Void)?) {
         lock.withLock { concurrentCompactionWillInstallForTesting = body }
+    }
+
+    func setDeferredOptimizationDidInstallForTesting(_ body: (@Sendable () -> Void)?) {
+        lock.withLock { deferredOptimizationDidInstallForTesting = body }
     }
 
     func structuralDeltaCompactionScheduleForTesting() -> (

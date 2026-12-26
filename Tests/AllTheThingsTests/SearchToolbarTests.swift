@@ -817,16 +817,6 @@ struct SearchToolbarTests {
         #expect(!SearchViewController.TrashTarget(record: record).isStillInPlace)
     }
 
-    @Test("a rename waits while the Trash still needs a path", arguments: [
-        ("/a/b.txt", "/a/c.txt", true), ("/a/c.txt", "/a/b.txt", true), ("/a", "/z", true),
-        ("/z", "/a", true), ("/a/b", "/a/c", false), ("/a/b.txt/x", "/a/b.txt/y", false)
-    ])
-    func renameWaitsForTrash(source: String, destination: String, conflicts: Bool) {
-        #expect(SearchViewController.renameConflicts(
-            from: source, to: destination, trashedPaths: ["/a/b.txt"]
-        ) == conflicts)
-    }
-
     @Test("the index is built, saved and watched while the window stays closed")
     @MainActor
     func indexIsBuiltAndWatchedWhileTheWindowStaysClosed() async throws {

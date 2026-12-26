@@ -5069,6 +5069,53 @@ struct FileIndexTests {
         #expect(discarded.values == ["superseded": false, "cleared": false])
     }
 
+    @Test("a background save does not report later changes as saved")
+    func backgroundSaveDoesNotReportLaterChangesAsSaved() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        try "one".write(to: root.appendingPathComponent("SavedOne.swift"), atomically: true, encoding: .utf8)
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        let support = supportDirectory(applicationName: applicationName)
+        defer { try? fileManager.removeItem(at: support) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.setDeferredOptimizationRecordThresholdForTesting(1)
+
+        // Right after the package is installed, a change arrives that cannot be saved.
+        let later = root.appendingPathComponent("SavedLater.swift")
+        let permissions: @Sendable (Int) throws -> Void = {
+            try FileManager.default.setAttributes([.posixPermissions: $0], ofItemAtPath: support.path)
+        }
+        defer { try? permissions(0o700) }
+        let laterSaved = CompletionFlag()
+        let laterWasPending = CompletionFlag()
+        index.setDeferredOptimizationDidInstallForTesting {
+            index.setDeferredOptimizationDidInstallForTesting(nil)
+            try? permissions(0o500)
+            try? "later".write(to: later, atomically: true, encoding: .utf8)
+            index.update(paths: [later.path]) { laterSaved.mark() }
+            let deadline = Date().addingTimeInterval(20)
+            while !index.hasPendingDurabilityForTesting(), Date() < deadline { usleep(10_000) }
+            index.withIndexQueueHeldForTesting {}
+            if index.hasPendingDurabilityForTesting() { laterWasPending.mark() }
+        }
+        let rebuilt = CompletionFlag()
+        index.replaceRootsAndRebuild([root], mode: .fresh) { if $0 { rebuilt.mark() } }
+        try await waitUntil(timeout: .seconds(40)) { rebuilt.isMarked }
+        #expect(laterWasPending.isMarked)
+        #expect(!laterSaved.isMarked)
+        #expect(index.hasPendingDurabilityForTesting())
+
+        try permissions(0o700)
+        try await waitUntil(timeout: .seconds(60)) { laterSaved.isMarked }
+        let saved = FileIndex(applicationName: applicationName)
+        #expect(saved.search(SearchRequest(
+            query: "name:SavedLater", sort: SortSpec(column: .name, ascending: true)
+        ), maxResults: 10).totalMatches == 1)
+    }
+
     @Test("search applies name sort to small result sets")
     func searchAppliesNameSortToSmallResultSets() async throws {
         let fileManager = FileManager.default
@@ -5295,6 +5342,11 @@ struct FileIndexTests {
         // Reversing the order visits every row, so an update must not repeat it.
         #expect(index.baseDescendingOrderBuildCountForTesting() == 1)
         #expect(index.hasOptimizedSortOrderForTesting(.size))
+        // Changing the sort columns in Settings builds the missing orders in the same place.
+        #expect(!index.hasOptimizedSortOrderForTesting(.created))
+        index.updateOptimizedSortColumns([.name, .modified, .size, .created])
+        try await waitUntil(timeout: .seconds(30)) { index.hasOptimizedSortOrderForTesting(.created) }
+        #expect(index.currentDiagnostics().recordStoreKind == .overlay)
         let reloaded = FileIndex(applicationName: applicationName)
         #expect(reloaded.hasOptimizedSortOrderForTesting(.size))
     }
@@ -6375,6 +6427,28 @@ struct FileIndexTests {
         #expect(final.completeness == .complete)
         #expect(final.totalMatches == 2)
         #expect(final.results.map(\.record.name) == ["Replication.swift", "Replicator.swift"])
+    }
+
+    @Test("paths that differ only by a normalized slash keep their order when reversed")
+    func descendingPathOrderKeepsEqualPathsTogether() {
+        let index = FileIndex(applicationName: "AllTheThingsTests-\(UUID().uuidString)", loadsSnapshotImmediately: false)
+        defer { try? FileManager.default.removeItem(at: index.dataDirectoryURL) }
+        index.replaceRecordsForTesting([
+            makeRecord(path: "/docs/a", isDirectory: true),
+            makeRecord(path: "/docs/a\u{FF0F}b"),
+            makeRecord(path: "/docs/a/b"),
+            makeRecord(path: "/docs/c")
+        ])
+        index.setExactEmptyQuerySortLimitForTesting(1)
+        func equalPaths(ascending: Bool) -> [String] {
+            let response = index.search(SearchRequest(
+                query: "", sort: SortSpec(column: .path, ascending: ascending), includeHidden: true
+            ), maxResults: 10)
+            #expect(response.executionProfile.executionPath == .emptyQuerySortedOrder)
+            return response.results.map(\.record.path).filter { FuzzyMatcher.normalize($0) == "/docs/a/b" }
+        }
+        #expect(equalPaths(ascending: true).count == 2)
+        #expect(equalPaths(ascending: false) == equalPaths(ascending: true))
     }
 
     @Test("ranked prefix bounds include filenames ending in the highest Unicode scalar")
