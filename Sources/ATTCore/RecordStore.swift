@@ -2510,6 +2510,29 @@ final class MappedRecordStore: RecordStore {
     }
 
     func rowID(forPath path: String) -> Int? {
+        if let row = rowID(forStoredPath: path) { return row }
+        // Folders and files can be spelled in different Unicode forms. Look the name up
+        // again below the folder as it is stored. ASCII has only one form.
+        guard !path.utf8.allSatisfy({ $0 < 0x80 }) else { return nil }
+        guard let slash = path.utf8.lastIndex(of: UInt8(ascii: "/")), slash > path.startIndex,
+              let parent = rowID(forPath: String(path[..<slash])) else { return nil }
+        let name = String(path[path.utf8.index(after: slash)...])
+        let storedDirectory = uncachedPath(at: parent)
+        for spelling in [name, name.precomposedStringWithCanonicalMapping, name.decomposedStringWithCanonicalMapping] {
+            if let row = rowID(forStoredPath: Self.join(directory: storedDirectory, name: spelling)) { return row }
+        }
+        return nil
+    }
+
+    private func uncachedPath(at index: Int) -> String {
+        let row = readRow(index)
+        let directory = row.parent >= 0
+            ? uncachedPath(at: Int(row.parent))
+            : string(offset: row.baseDirectoryOffset, length: row.baseDirectoryLength)
+        return Self.join(directory: directory, name: string(offset: row.nameOffset, length: row.nameLength))
+    }
+
+    private func rowID(forStoredPath path: String) -> Int? {
         let hash = FileRecord.stableID(for: path)
         let lookupCount = pathLookupCount
         var low = 0
@@ -3574,11 +3597,10 @@ final class MappedIntPostingIndex: @unchecked Sendable {
     private static let entrySize = 16
 
     private let data: Data
-    private let temporaryURL: URL?
     let keyCount: Int
     let postingCount: Int
 
-    private init(data: Data, temporaryURL: URL?) throws {
+    private init(data: Data) throws {
         guard
             data.count >= Self.headerSize,
             data.readUInt64LE(at: 0) == Self.magic
@@ -3621,20 +3643,13 @@ final class MappedIntPostingIndex: @unchecked Sendable {
         }
 
         self.data = data
-        self.temporaryURL = temporaryURL
         self.keyCount = keyCount
         self.postingCount = postingCount
     }
 
     convenience init(contentsOf url: URL) throws {
         let data = try Data(contentsOf: url, options: [.mappedIfSafe])
-        try self.init(data: data, temporaryURL: nil)
-    }
-
-    deinit {
-        if let temporaryURL {
-            try? FileManager.default.removeItem(at: temporaryURL)
-        }
+        try self.init(data: data)
     }
 
     static func build(from index: [Int: [Int32]], temporaryName: String) throws -> MappedIntPostingIndex? {
@@ -3642,7 +3657,7 @@ final class MappedIntPostingIndex: @unchecked Sendable {
 
         let temporaryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
             .appendingPathComponent("\(temporaryName)-\(UUID().uuidString).bin", isDirectory: false)
-        return try build(from: index, outputURL: temporaryURL, removesFileOnDeinit: true)
+        return try build(from: index, outputURL: temporaryURL, isTemporary: true)
     }
 
     static func build(
@@ -3650,13 +3665,13 @@ final class MappedIntPostingIndex: @unchecked Sendable {
         outputURL: URL
     ) throws -> MappedIntPostingIndex? {
         guard !index.isEmpty else { return nil }
-        return try build(from: index, outputURL: outputURL, removesFileOnDeinit: false)
+        return try build(from: index, outputURL: outputURL, isTemporary: false)
     }
 
     private static func build(
         from index: [Int: [Int32]],
         outputURL: URL,
-        removesFileOnDeinit: Bool
+        isTemporary: Bool
     ) throws -> MappedIntPostingIndex {
         let sortedEntries = index.sorted { $0.key < $1.key }
         let postingCount = sortedEntries.reduce(0) { $0 + $1.value.count }
@@ -3703,10 +3718,10 @@ final class MappedIntPostingIndex: @unchecked Sendable {
             try writer.flush()
 
             let mapped = try Data(contentsOf: outputURL, options: [.mappedIfSafe])
-            return try MappedIntPostingIndex(
-                data: mapped,
-                temporaryURL: removesFileOnDeinit ? outputURL : nil
-            )
+            // The mapping stays readable without a name. Removing the file only when the
+            // index is released would leave it behind, over 1 GB of it, on every quit.
+            if isTemporary { try? FileManager.default.removeItem(at: outputURL) }
+            return try MappedIntPostingIndex(data: mapped)
         } catch {
             try? FileManager.default.removeItem(at: outputURL)
             throw error
@@ -4064,5 +4079,34 @@ private extension Data {
             }
         }
         return false
+    }
+}
+
+/// Builds the paths of many rows. Each folder's path is built once and kept, because the
+/// store's own cache is too small to help when rows are not visited in stored order.
+struct RowPathBuilder {
+    private let store: RecordStore
+    private let mapped: MappedRecordStore?
+    private var folderPaths: [Int: String] = [:]
+
+    init(store: RecordStore) {
+        self.store = store
+        mapped = store as? MappedRecordStore
+    }
+
+    mutating func path(at row: Int) -> String {
+        guard let mapped, let parent = mapped.parentRowID(at: row) else { return store.path(at: row) }
+        return MappedRecordStore.join(directory: folderPath(at: parent, in: mapped), name: mapped.name(at: row))
+    }
+
+    private mutating func folderPath(at row: Int, in mapped: MappedRecordStore) -> String {
+        if let path = folderPaths[row] { return path }
+        let path: String = if let parent = mapped.parentRowID(at: row) {
+            MappedRecordStore.join(directory: folderPath(at: parent, in: mapped), name: mapped.name(at: row))
+        } else {
+            mapped.path(at: row)
+        }
+        folderPaths[row] = path
+        return path
     }
 }

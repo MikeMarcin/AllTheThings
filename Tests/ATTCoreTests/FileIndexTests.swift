@@ -746,8 +746,8 @@ struct FileIndexTests {
         #expect(response.results.contains { $0.record.path == match.path })
     }
 
-    @Test("structural overlay defers secondary sort rebuild until prioritized")
-    func structuralOverlayDefersSecondarySortRebuildUntilPrioritized() async throws {
+    @Test("structural overlay keeps the secondary sort orders of its base")
+    func structuralOverlayKeepsSecondarySortOrdersOfItsBase() async throws {
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory
             .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
@@ -779,12 +779,8 @@ struct FileIndexTests {
         try await waitUntil {
             index.currentDiagnostics().completedRefreshBatches > before.completedRefreshBatches
         }
-        #expect(!index.hasOptimizedSortOrderForTesting(.created))
-
-        index.prioritizeSearchOptimization(for: .created)
-        try await waitUntil {
-            index.hasOptimizedSortOrderForTesting(.created)
-        }
+        // The added file is sorted separately, so the order of the others stays valid.
+        #expect(index.hasOptimizedSortOrderForTesting(.created))
 
         let response = index.search(SearchRequest(
             query: "",
@@ -1299,6 +1295,10 @@ struct FileIndexTests {
         let removed = root.appendingPathComponent("Removed.txt")
         let early = root.appendingPathComponent("Early.txt")
         let late = root.appendingPathComponent("Late.txt")
+        // The parent keeps its composed spelling, so the new package spells the file so too.
+        let accented = root.appendingPathComponent("caf\u{e9}", isDirectory: true)
+        try fileManager.createDirectory(at: accented, withIntermediateDirectories: true)
+        let accentedFile = "\(root.path)/cafe\u{301}/Accente\u{301}.txt"
         for url in [kept, removed] { try "x".write(to: url, atomically: true, encoding: .utf8) }
 
         let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
@@ -1313,15 +1313,17 @@ struct FileIndexTests {
         let gate = CompactionGate()
         gate.install(on: index)
         try "x".write(to: early, atomically: true, encoding: .utf8)
-        index.update(paths: [early.path])
+        try "x".write(toFile: accentedFile, atomically: true, encoding: .utf8)
+        index.update(paths: [early.path, accentedFile])
         #expect(gate.waitUntilBuilt())
 
         try "x".write(to: late, atomically: true, encoding: .utf8)
         try fileManager.removeItem(at: removed)
         try fileManager.removeItem(at: early)
+        try fileManager.removeItem(atPath: accentedFile)
         let completion = CompletionFlag()
-        for url in [late, removed, early] {
-            index.update(paths: [url.path]) { completion.mark() }
+        for path in [late.path, removed.path, early.path, accentedFile] {
+            index.update(paths: [path]) { completion.mark() }
         }
         // The update finishes while the compaction is still held open.
         try await waitUntil(timeout: .seconds(30)) {
@@ -1342,6 +1344,7 @@ struct FileIndexTests {
         func expectFinalState(_ index: FileIndex) {
             #expect(resultPaths(index, "Kept") == [kept.path])
             #expect(resultPaths(index, "Late") == [late.path])
+            #expect(resultPaths(index, "Accent").isEmpty)
             #expect(resultPaths(index, "Removed").isEmpty)
             #expect(resultPaths(index, "Early").isEmpty)
         }
@@ -5049,8 +5052,17 @@ struct FileIndexTests {
             }
         }
         #expect(discarded.values == ["superseded": false])
+        // It cannot be deleted either yet, but only an idle index gets as far as trying.
+        try await waitUntil(timeout: .seconds(30)) {
+            do {
+                try index.clearPersistedIndexData()
+            } catch FileIndex.ClearCachedIndexError.busy {
+                return false
+            } catch {}
+            return true
+        }
         try permissions(0o700)
-        try await waitUntil(timeout: .seconds(30)) { (try? index.clearPersistedIndexData()) != nil }
+        try index.clearPersistedIndexData()
         #expect(discarded.values == ["superseded": false, "cleared": false])
     }
 
@@ -5219,6 +5231,67 @@ struct FileIndexTests {
         #expect(response.executionProfile.executionPath == .emptyQuerySortedOrder)
         #expect(response.results.map(\.record.path) == records.suffix(10).reversed().map(\.path))
         #expect(try Data(contentsOf: createdOrderURL).isEmpty)
+    }
+
+    @Test("a missing sort order is built once while recent changes are kept separately")
+    func missingSortOrderIsBuiltBelowRecentChanges() async throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        for size in 1...200 {
+            try Data(repeating: 0x78, count: size).write(to: root.appendingPathComponent("File\(size).txt"))
+        }
+        let applicationName = "AllTheThingsTests-\(UUID().uuidString)"
+        let support = supportDirectory(applicationName: applicationName)
+        defer { try? fileManager.removeItem(at: support) }
+        let index = FileIndex(applicationName: applicationName, loadsSnapshotImmediately: false)
+        index.setExactEmptyQuerySortLimitForTesting(100)
+        index.replaceRootsAndRebuild([root], mode: .fresh)
+        try await waitUntil(timeout: .seconds(30)) {
+            !index.currentStats().isIndexing && index.currentDiagnostics().recordStoreKind == .mapped
+        }
+        let added = root.appendingPathComponent("Added.txt")
+        try Data(repeating: 0x78, count: 100_000).write(to: added)
+        try fileManager.removeItem(at: root.appendingPathComponent("File200.txt"))
+        for path in [added.path, root.appendingPathComponent("File200.txt").path] {
+            let saved = CompletionFlag()
+            index.update(paths: [path]) { saved.mark() }
+            try await waitUntil(timeout: .seconds(30)) { saved.isMarked }
+        }
+        #expect(index.currentDiagnostics().recordStoreKind == .overlay)
+        #expect(!index.hasOptimizedSortOrderForTesting(.size))
+
+        func largest() -> SearchResponse {
+            index.search(SearchRequest(
+                query: "", sort: SortSpec(column: .size, ascending: false), includeHidden: true
+            ), maxResults: 3)
+        }
+        let expected = ["Added.txt", "File199.txt", "File198.txt"]
+        let before = largest()
+        #expect(before.results.map(\.record.name) == expected)
+        index.prioritizeSearchOptimization(for: .size)
+        try await waitUntil(timeout: .seconds(30)) { index.hasOptimizedSortOrderForTesting(.size) }
+        index.withIndexQueueHeldForTesting {}
+        let after = largest()
+        #expect(after.results.map(\.record.name) == expected)
+        #expect(after.totalMatches == before.totalMatches)
+        #expect(after.executionProfile.scannedRowCount < 50)
+        #expect(before.executionProfile.scannedRowCount >= 200)
+        #expect(fileSize(at: SnapshotLayout.packageURL(in: support)
+            .appendingPathComponent(SnapshotLayout.FileName.sizeOrder)) > 0)
+
+        // Later changes keep the order, and so does the next launch.
+        let later = root.appendingPathComponent("Later.txt")
+        try Data(repeating: 0x78, count: 200_000).write(to: later)
+        let saved = CompletionFlag()
+        index.update(paths: [later.path]) { saved.mark() }
+        try await waitUntil(timeout: .seconds(30)) { saved.isMarked }
+        #expect(largest().results.map(\.record.name) == ["Later.txt", "Added.txt", "File199.txt"])
+        #expect(index.hasOptimizedSortOrderForTesting(.size))
+        let reloaded = FileIndex(applicationName: applicationName)
+        #expect(reloaded.hasOptimizedSortOrderForTesting(.size))
     }
 
     @Test("mapped persistence preserves missing additional sort sidecars")

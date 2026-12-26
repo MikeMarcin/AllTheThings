@@ -80,7 +80,7 @@ run_sanitized_test() {
     local scratch="$2"
     local filter="$3"
     local output_log
-    output_log="$(mktemp "${TMPDIR:-/tmp}/att-${sanitizer}-test.XXXXXX.log")"
+    output_log="$(mktemp "${TMPDIR:-/tmp}/att-${sanitizer}-test-log.XXXXXX")"
     log "${sanitizer} sanitizer: ${filter}"
 
     if swift test \

@@ -5643,6 +5643,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         fseventCursorCommitQueue.removeAll()
         fseventCursorEpoch &+= 1
         cancelFSEventCatchUp()
+        fseventCatchUpRetryBackoff.reset()
         activeIndexBuild = nil
         let baselineEventID = UInt64(FSEventsGetCurrentEventId())
         fseventCursorStore.beginIndexBuild(for: rootPaths(indexedRoots), eventID: baselineEventID)
@@ -6398,6 +6399,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     private func setContextMenuTargetRow(_ row: Int?) {
+        if row != nil, !isReplacingResults { pendingOpenSignature = nil }
         contextMenuTargetRecordID = row.flatMap { row in
             guard row >= 0, row < results.count else { return nil }
             return results[row].record.id
@@ -6488,7 +6490,8 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         if tableView.selectedRow < 0 {
             selectResultRow(0)
         }
-        openSelected(nil)
+        // Not the row of a context menu, which Return does not act on.
+        open(selectedRecords())
     }
 
     private func currentSearchSignature() -> SearchSignature {
@@ -6526,9 +6529,10 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         fileActionRecords().first
     }
 
-    private func recordFileAction(_ action: FileActionMetric) {
+    /// The rows a new file action applies to. It takes the place of a pending Return.
+    private func beginFileAction() -> [FileRecord] {
         pendingOpenSignature = nil
-        index.recordFileAction(action)
+        return fileActionRecords()
     }
 
     private func fileActionRecords() -> [FileRecord] {
@@ -7218,16 +7222,17 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     @objc private func openDoubleClickedRow(_ sender: Any?) {
         let row = tableView.clickedRow
         guard row >= 0, row < results.count else { return }
+        pendingOpenSignature = nil
         open([results[row].record])
     }
 
     @objc private func openSelected(_ sender: Any?) {
-        open(fileActionRecords())
+        open(beginFileAction())
     }
 
     private func open(_ records: [FileRecord]) {
         guard !records.isEmpty else { return }
-        recordFileAction(.open)
+        index.recordFileAction(.open)
         var failedRecords: [FileRecord] = []
         for record in records where !openFile(record.url) {
             failedRecords.append(record)
@@ -7244,7 +7249,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     @objc private func openSelectedWithApplication(_ sender: NSMenuItem) {
-        let records = fileActionRecords()
+        let records = beginFileAction()
         guard
             let applicationURL = sender.representedObject as? URL,
             !records.isEmpty
@@ -7256,7 +7261,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     @objc private func openSelectedWithOtherApplication(_ sender: Any?) {
-        let records = fileActionRecords()
+        let records = beginFileAction()
         guard !records.isEmpty else { return }
 
         let panel = NSOpenPanel()
@@ -7284,7 +7289,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         let urls = records.map(\.url)
         guard !urls.isEmpty else { return }
 
-        recordFileAction(.open)
+        index.recordFileAction(.open)
         logFileAction(
             "openWithApplication",
             records: records,
@@ -7304,10 +7309,10 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     @objc private func revealSelected(_ sender: Any?) {
-        let records = fileActionRecords()
+        let records = beginFileAction()
         let urls = records.map(\.url)
         guard !urls.isEmpty else { return }
-        recordFileAction(.reveal)
+        index.recordFileAction(.reveal)
         logFileAction("reveal", records: records)
         NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
@@ -7337,29 +7342,68 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         return kept
     }
 
-    private struct TrashOutcome: Sendable {
+    struct TrashOutcome: Sendable {
         var trashedRecords: [FileRecord] = []
         var failures: [(record: FileRecord, message: String)] = []
     }
 
+    /// The file that was at a path when the user chose it.
+    struct TrashTarget: Sendable {
+        let record: FileRecord
+        private let identity: Identity?
+
+        private struct Identity: Equatable {
+            let device: dev_t
+            let inode: ino_t
+
+            init?(path: String) {
+                var info = stat()
+                guard lstat(path, &info) == 0 else { return nil }
+                device = info.st_dev
+                inode = info.st_ino
+            }
+        }
+
+        init(record: FileRecord) {
+            self.record = record
+            identity = Identity(path: record.path)
+        }
+
+        var isStillInPlace: Bool { Identity(path: record.path) == identity }
+    }
+
+    /// Requests wait for earlier ones, and another file can take a path meanwhile.
+    nonisolated static func moveToTrash(_ targets: [TrashTarget]) -> TrashOutcome {
+        var outcome = TrashOutcome()
+        for target in targets {
+            guard target.isStillInPlace else {
+                outcome.failures.append((
+                    target.record,
+                    "\"\(target.record.name)\" was moved or replaced before it could be moved to the Trash."
+                ))
+                continue
+            }
+            do {
+                try FileManager.default.trashItem(at: target.record.url, resultingItemURL: nil)
+                outcome.trashedRecords.append(target.record)
+            } catch {
+                outcome.failures.append((target.record, error.localizedDescription))
+            }
+        }
+        return outcome
+    }
+
     @objc private func moveSelectedToTrash(_ sender: Any?) {
-        let records = Self.deduplicatedTrashTargets(fileActionRecords())
+        let records = Self.deduplicatedTrashTargets(beginFileAction())
             .filter { !pathsBeingTrashed.contains($0.path) }
         guard !records.isEmpty else { return }
         pathsBeingTrashed.formUnion(records.map(\.path))
 
         // The Trash of another volume can take long to answer.
+        let targets = records.map(TrashTarget.init)
         fileActionQueue.async { [weak self] in
-            var outcome = TrashOutcome()
-            for record in records {
-                do {
-                    try FileManager.default.trashItem(at: record.url, resultingItemURL: nil)
-                    outcome.trashedRecords.append(record)
-                } catch {
-                    outcome.failures.append((record, error.localizedDescription))
-                }
-            }
-            DispatchQueue.main.async { [outcome, weak self] in
+            let outcome = Self.moveToTrash(targets)
+            DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.pathsBeingTrashed.subtract(records.map(\.path))
                 self.finishMovingToTrash(outcome)
@@ -7380,7 +7424,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
         }
 
         if !outcome.trashedRecords.isEmpty {
-            recordFileAction(.moveToTrash)
+            index.recordFileAction(.moveToTrash)
             logFileAction("moveToTrash", records: outcome.trashedRecords)
             if outcome.trashedRecords.contains(where: { Self.isApplicationBundle($0) || $0.isDirectory }) {
                 applicationSearchCatalog.invalidate()
@@ -7401,9 +7445,9 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     @objc private func getInfoSelected(_ sender: Any?) {
-        guard let record = fileActionRecord() else { return }
+        guard let record = beginFileAction().first else { return }
         if FinderInfoPanel.show(path: record.path) {
-            recordFileAction(.getInfo)
+            index.recordFileAction(.getInfo)
             logFileAction("getInfo", records: [record])
         } else {
             logFileAction("getInfoFailed", records: [record], level: .error)
@@ -7415,7 +7459,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     @objc private func renameSelected(_ sender: Any?) {
-        guard let record = fileActionRecord() else { return }
+        guard let record = beginFileAction().first else { return }
 
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 360, height: 24))
         field.stringValue = record.name
@@ -7499,7 +7543,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             } else {
                 try FileManager.default.moveItem(at: record.url, to: destination)
             }
-            recordFileAction(.rename)
+            index.recordFileAction(.rename)
             logFileAction(
                 "rename",
                 records: [record],
@@ -7528,7 +7572,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     @objc private func quickLookSelected(_ sender: Any?) {
-        let records = fileActionRecords()
+        let records = beginFileAction()
         let paths = records.map(\.path)
         guard !paths.isEmpty else { return }
 
@@ -7538,7 +7582,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
 
         do {
             try process.run()
-            recordFileAction(.quickLook)
+            index.recordFileAction(.quickLook)
             logFileAction("quickLook", records: records)
         } catch {
             logFileAction(
@@ -7594,7 +7638,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     @objc private func openTerminalHere(_ sender: NSMenuItem) {
         guard
             let serviceTitle = sender.representedObject as? String,
-            let record = fileActionRecord()
+            let record = beginFileAction().first
         else {
             return
         }
@@ -7640,24 +7684,24 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 
     private func copySelectedFiles() {
-        let records = fileActionRecords()
+        let records = beginFileAction()
         guard !records.isEmpty else { return }
 
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.writeObjects(records.map { $0.url as NSURL })
         pasteboard.setString(records.map(\.path).joined(separator: "\n"), forType: .string)
-        recordFileAction(.copyFile)
+        index.recordFileAction(.copyFile)
         logFileAction("copyFile", records: records)
     }
 
     @objc private func copySelectedPath(_ sender: Any?) {
-        let records = fileActionRecords()
+        let records = beginFileAction()
         guard !records.isEmpty else { return }
 
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(records.map(\.path).joined(separator: "\n"), forType: .string)
-        recordFileAction(.copyPath)
+        index.recordFileAction(.copyPath)
         logFileAction("copyPath", records: records)
     }
 

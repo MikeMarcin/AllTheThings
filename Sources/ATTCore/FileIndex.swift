@@ -345,7 +345,7 @@ public enum IndexWorkPriority: String, Sendable {
 
 /// Reports whether an index operation took effect and is saved. Also false when
 /// temporary file system errors hid part of the tree, so that the caller repeats
-/// it; after a few such attempts the result is accepted. Called on any thread.
+/// it. Called on any thread.
 public typealias IndexOperationCompletion = @Sendable (_ succeeded: Bool) -> Void
 
 public enum ReconciliationRequestResult: Equatable, Sendable {
@@ -3334,6 +3334,16 @@ public final class FileIndex: @unchecked Sendable {
             )
         }
 
+        func makeSortOrder(for column: SortColumn) -> [Int] {
+            Self.makeSortOrderAscending(store: store, column: column)
+        }
+
+        /// Adds an order in place, so that every search state sharing these rows gains it
+        /// without a new revision. It does not change results, only how fast they come.
+        func storeSortOrder(_ order: [Int], for column: SortColumn) {
+            sortOrderLock.withLock { sortOrdersAscending[column] = order }
+        }
+
         private func additionalSortOrderAscending(for column: SortColumn) -> [Int]? {
             sortOrderLock.withLock { sortOrdersAscending[column] }
         }
@@ -4145,6 +4155,7 @@ public final class FileIndex: @unchecked Sendable {
         ) -> [Int] {
             keys.sort { precedes($0, $1) ?? ($0.row < $1.row) }
 
+            var paths = RowPathBuilder(store: store)
             var rows: [Int] = []
             rows.reserveCapacity(keys.count)
             var groupStart = 0
@@ -4156,7 +4167,7 @@ public final class FileIndex: @unchecked Sendable {
                 if groupEnd - groupStart == 1 {
                     rows.append(keys[groupStart].row)
                 } else {
-                    var tied = keys[groupStart..<groupEnd].map { (row: $0.row, path: store.path(at: $0.row)) }
+                    var tied = keys[groupStart..<groupEnd].map { (row: $0.row, path: paths.path(at: $0.row)) }
                     tied.sort { $0.path < $1.path }
                     rows.append(contentsOf: tied.lazy.map(\.row))
                 }
@@ -5105,6 +5116,10 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     private func rebuildOptimizedSortOrderIfPossible(for column: SortColumn) {
+        if let state = lock.withLock({ compositeSearchState }) {
+            addMissingSortOrder(for: column, to: state)
+            return
+        }
         let state = lock.withLock {
             (
                 snapshot: searchSnapshot,
@@ -5135,6 +5150,21 @@ public final class FileIndex: @unchecked Sendable {
         guard installed else { return }
         publishStats()
         persistOptimizedSortOrderSidecarIfPossible(for: column, snapshot: optimizedSnapshot)
+    }
+
+    /// Recent changes are searched separately and are few, so only the saved index below
+    /// them needs the order. Must run on `indexQueue`, where search states are replaced.
+    private func addMissingSortOrder(for column: SortColumn, to state: CompositeSearchState) {
+        let base = state.base.sourceSnapshot
+        let (columns, baseIdentity) = lock.withLock { (optimizedSortColumns, structuralDelta?.baseIdentity) }
+        guard !base.hasOptimizedSortOrder(for: column, optimizedSortColumns: columns) else { return }
+        let order = base.makeSortOrder(for: column)
+        for snapshot in [base, state.visibilityAdjustedBase, state.base.snapshot] {
+            snapshot.storeSortOrder(order, for: column)
+        }
+        if let baseIdentity, (try? currentSnapshotIdentity())?.matches(baseIdentity) == true {
+            persistOptimizedSortOrderSidecarIfPossible(for: column, snapshot: base)
+        }
     }
 
     private func persistOptimizedSortOrderSidecarIfPossible(for column: SortColumn, snapshot: SearchSnapshot) {
@@ -5890,7 +5920,12 @@ public final class FileIndex: @unchecked Sendable {
                     && !searchSnapshot.isOptimizedForSearch
                     && !canDeferStructuralDeltaOptimizationWithoutLock()
                     && searchSnapshot.resultCount > 0,
-                shouldBuildSortOrder: !indexing
+                shouldBuildSortOrder: compositeSearchState.map {
+                    !indexing && !$0.base.sourceSnapshot.hasOptimizedSortOrder(
+                        for: sortColumn,
+                        optimizedSortColumns: optimizedSortColumns
+                    )
+                } ?? (!indexing
                     && !reconciling
                     && !updating
                     && searchSnapshot.isOptimizedForSearch
@@ -5898,7 +5933,7 @@ public final class FileIndex: @unchecked Sendable {
                     && !searchSnapshot.hasOptimizedSortOrder(
                         for: sortColumn,
                         optimizedSortColumns: optimizedSortColumns
-                    )
+                    ))
             )
         }
         guard state.shouldSchedulePersist || state.shouldBuildSortOrder else { return }
@@ -18295,7 +18330,7 @@ public final class FileIndex: @unchecked Sendable {
                 )
                 completePendingDurabilityCompletions()
             } else if !installed.residualIsDurable {
-                markSnapshotDurabilityPending()
+                scheduleDurabilityRetry()
             } else {
                 completePendingDurabilityCompletions()
                 scheduleStructuralDeltaCompactionIfNeeded(installed.snapshot)
@@ -18398,6 +18433,10 @@ public final class FileIndex: @unchecked Sendable {
             lastUpdated = Date()
             concurrentCompactionPackageURL = nil
             clearStructuralDeltaCompactionWithoutLock()
+            if !residualIsDurable {
+                hasUnpersistedSnapshotChanges = true
+                unpersistedSnapshotRevision = searchSnapshotRevision
+            }
         }
         return (snapshot, residual, residualIsDurable)
     }
@@ -20323,7 +20362,7 @@ public final class FileIndex: @unchecked Sendable {
 
     func hasOptimizedSortOrderForTesting(_ column: SortColumn) -> Bool {
         lock.withLock {
-            searchSnapshot.hasOptimizedSortOrder(
+            (compositeSearchState?.base.snapshot ?? searchSnapshot).hasOptimizedSortOrder(
                 for: column,
                 optimizedSortColumns: optimizedSortColumns
             )

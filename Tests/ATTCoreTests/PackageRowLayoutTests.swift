@@ -164,7 +164,32 @@ struct PackageRowLayoutTests {
             let path = "\(composed)/re\u{301}sume\u{301}.txt"
             #expect(store.path(at: 2).utf8.elementsEqual(path.utf8))
             #expect(store.rowID(forPath: path) == 2)
+            // A deletion can name the file the way it was reported, not as it is stored.
+            #expect(store.rowID(forPath: "/a/cafe\u{301}/re\u{301}sume\u{301}.txt") == 2)
+            #expect(store.rowID(forPath: "\(composed)/r\u{e9}sum\u{e9}.txt") == 2)
+            #expect(store.rowID(forPath: "\(composed)/r\u{e9}sum\u{e9}") == nil)
         }
+    }
+
+    @Test("paths built for many rows equal the stored paths")
+    func buildsManyRowPaths() throws {
+        var random = SeededRandom(state: 1)
+        let records = Self.randomRecords(count: 220, using: &random)
+        try withTemporaryDirectory { directory in
+            let store = try write(RecordPackageRecordSource(records: records), roots: [Self.root], in: directory)
+            var paths = RowPathBuilder(store: store)
+            for row in (0..<store.count).reversed() { #expect(paths.path(at: row) == store.path(at: row)) }
+        }
+    }
+
+    @Test("a temporary posting index leaves no file behind")
+    func temporaryPostingsLeaveNoFile() throws {
+        let name = "att-test-postings-\(UUID().uuidString)"
+        let postings = try #require(try MappedIntPostingIndex.build(from: [1: [2, 3], 7: [4]], temporaryName: name))
+        #expect(postings.keyCount == 2)
+        #expect(postings.postingCount == 3)
+        let files = try FileManager.default.contentsOfDirectory(atPath: NSTemporaryDirectory())
+        #expect(!files.contains { $0.hasPrefix(name) })
     }
 
     @Test("every store finds the start of a name that ends in combining marks")

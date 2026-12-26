@@ -710,7 +710,7 @@ struct SearchToolbarTests {
             openedNames.append(url.lastPathComponent)
             return true
         }
-        let table = try #require(tableViews(in: viewController.view).first { !($0 is SearchHistoryTableView) })
+        let table = try #require(tableViews(in: viewController.view).compactMap { $0 as? FileTableView }.first)
         let searchField = try #require(textFields(in: viewController.view).compactMap { $0 as? SearchQueryField }.first)
         NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
         #expect(controller.window?.makeFirstResponder(searchField) == true)
@@ -771,10 +771,46 @@ struct SearchToolbarTests {
         #expect(table.numberOfRows == 1)
         #expect(openedNames.count == 2)
 
+        // A context menu targets another row, which Return must not open.
+        type("swift")
+        pressReturn()
+        table.setContextMenuTargetRow(0)
+        try await wait { table.numberOfRows == 2 }
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(openedNames.count == 2)
+        table.clearContextMenuTargetRow()
+
         // Column headers also send the double action.
         #expect(table.clickedRow == -1)
         _ = table.target?.perform(table.doubleAction, with: table)
         #expect(openedNames.count == 2)
+    }
+
+    @Test("a file that took the path of one waiting for the Trash is left alone")
+    func trashLeavesReplacedFilesAlone() throws {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory
+            .appendingPathComponent("AllTheThingsTests-Trash-\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: directory) }
+        let chosen = directory.appendingPathComponent("Chosen.txt")
+        let other = directory.appendingPathComponent("Other.txt")
+        for url in [chosen, other] { try "x".write(to: url, atomically: true, encoding: .utf8) }
+        let record = FileRecord(
+            id: FileRecord.stableID(for: chosen.path), path: chosen.path, name: "Chosen.txt",
+            directoryPath: directory.path, fileExtension: "txt", sizeBytes: 1,
+            modifiedTime: 0, createdTime: nil, isDirectory: false, isHidden: false,
+            volumeName: "Test", normalizedName: "chosen.txt", normalizedPath: chosen.path.lowercased()
+        )
+        let target = SearchViewController.TrashTarget(record: record)
+        #expect(target.isStillInPlace)
+        try fileManager.moveItem(at: chosen, to: directory.appendingPathComponent("Renamed.txt"))
+        try fileManager.moveItem(at: other, to: chosen)
+
+        let outcome = SearchViewController.moveToTrash([target])
+        #expect(outcome.trashedRecords.isEmpty)
+        #expect(outcome.failures.count == 1)
+        #expect(fileManager.fileExists(atPath: chosen.path))
     }
 
     @Test("the index is built, saved and watched while the window stays closed")
