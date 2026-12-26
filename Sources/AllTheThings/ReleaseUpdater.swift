@@ -1305,7 +1305,7 @@ final class ReleaseUpdater {
                 fi
             fi
 
-            if (( installed == 0 )) && /usr/bin/ditto "${new_app}" "${copied_app}"; then
+            if (( installed == 0 )) && ! app_is_present && /usr/bin/ditto "${new_app}" "${copied_app}"; then
                 installed_identity="$(app_identity "${copied_app}")"
                 if move_app "${copied_app}" "${app_path}" "${installed_identity}"; then
                     installed=1

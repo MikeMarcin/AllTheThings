@@ -264,9 +264,14 @@ struct ReleaseUpdaterTests {
         case replacedBeforeInstall
         /// The same, but before the old app is moved away.
         case replacedBeforeBackup
+        /// Another app appears just as the update is moved, so the update lands inside it.
+        case replacedDuringInstall
 
         var isReplaced: Bool {
-            self == .crashesAfterBeingReplaced || self == .replacedBeforeInstall || self == .replacedBeforeBackup
+            switch self {
+            case .crashesAfterBeingReplaced, .replacedBeforeInstall, .replacedBeforeBackup, .replacedDuringInstall: true
+            default: false
+            }
         }
 
         var opensUpdate: Bool { self != .cannotBeConfirmed && self != .folderInPlaceOfReceipt }
@@ -310,7 +315,8 @@ struct ReleaseUpdaterTests {
         case .crashes: "\"$1/Contents/MacOS/New\" 1 &"
         case .crashesAfterBeingReplaced:
             "\"$1/Contents/MacOS/New\" 1 & /bin/sleep 0.3; /bin/mv \"$1\" \"$1.moved\"; /bin/mkdir \"$1\"; print -n other > \"$1/version\""
-        case .cannotBeConfirmed, .folderInPlaceOfReceipt, .replacedBeforeInstall, .replacedBeforeBackup: "exit 0"
+        case .cannotBeConfirmed, .folderInPlaceOfReceipt, .replacedBeforeInstall, .replacedBeforeBackup,
+             .replacedDuringInstall: "exit 0"
         case .startsSlowly: "\"$1/Contents/MacOS/New\" 300 &"
         case .succeeds: "/bin/rm '\(receipt.path)'"
         }
@@ -339,6 +345,10 @@ struct ReleaseUpdaterTests {
         }
         if (( replaces_app )) && [[ '\(launch)' == replacedBeforeBackup ]]; then
             /bin/mv "${app}" "${app}.moved"
+            put_other_app
+        fi
+        if [[ '\(launch)' == replacedDuringInstall && "$3" == "${app}" && ! -e "${app}.first" ]]; then
+            /usr/bin/touch "${app}.first"
             put_other_app
         fi
         /bin/mv "$@" || exit 1

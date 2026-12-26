@@ -4526,7 +4526,7 @@ final class SearchViewController: NSViewController, NSTableViewDataSource, NSTab
             return
         }
 
-        if stats.indexedCount == 0, !stats.isIndexing {
+        if stats.indexedCount == 0, !stats.isIndexing, !didRequestInitialRebuild {
             startInitialRebuildIfNeeded()
             return
         }
