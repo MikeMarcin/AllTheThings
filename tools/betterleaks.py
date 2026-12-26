@@ -28,6 +28,8 @@ ARCHIVE_SHA256 = "ca91eb3b006f15478411f235b5e2712fb15cea74f6701ebadc2364efe0af14
 BINARY_SHA256 = "13ac5109fa85a590c7ba6e7f130311e0c60a2bf582c3aac073176c93b46621a8"
 CACHE = ROOT / ".cache/betterleaks" / VERSION / "darwin_arm64"
 BINARY = CACHE / "betterleaks"
+# File names the pinned scanner opens as archives. Matching a few more is harmless.
+ARCHIVE_NAME = re.compile(rb"\.(?:7z|br|bz2|gz|lz|lz4|mz|rar|s2|sz|tar|tgz|xz|zip|zst|zz)(?:\.[^/]*)?$", re.I)
 RECOVERY = "Run tools/betterleaks.sh setup. See docs/development/secret-scanning.md."
 
 # Never request excerpts, values, commit messages, authors, or credential metadata.
@@ -294,6 +296,32 @@ def history_snapshot(directory):
             "--log-opts=--all --full-history --root -m --no-renames --text --no-ext-diff --no-textconv"], ""
 
 
+def history_archives(directory):
+    """Copy every archive-named file version out of history, once each.
+
+    The history scan reads diffs as text, so it never opens an archive. Returns
+    the commit that added each numbered copy.
+    """
+    view = directory / "history.git"
+    listing = git("log", "--all", "--full-history", "--root", "-m", "--raw",
+                  "--no-renames", "--no-abbrev", "-z", "--format=%H", cwd=view).stdout
+    commits, commit, fields = {}, "", iter(listing.split(b"\0"))
+    for field in fields:
+        field = field.lstrip(b"\n")
+        if field.startswith(b":"):
+            _, file_mode, _, oid, _ = field.split()
+            name = next(fields)
+            if file_mode.startswith(b"100") and ARCHIVE_NAME.search(name):
+                commits[oid, name] = commit  # Newest first, so the oldest commit stays.
+        elif field:
+            commit = field.decode("ascii")
+    for number, (oid, name) in enumerate(commits):
+        copy = directory / "archives" / str(number) / os.fsdecode(name)
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(git("cat-file", "blob", oid.decode("ascii"), cwd=view).stdout)
+    return list(commits.values())
+
+
 def unread_inputs(stderr):
     """Return inputs the scanner skipped; None marks one it did not name.
 
@@ -324,30 +352,50 @@ def scan(mode):
         (directory / "report.tmpl").write_text(REPORT)
         (directory / "empty.ignore").write_text("")
         args, prefix = history_snapshot(directory) if mode == "history" else snapshot(mode, directory)
-        result = run([str(BINARY), *args, "--config=" + str(POLICY),
-                      "--gitleaks-ignore-path=" + str(directory / "empty.ignore"),
-                      "--ignore-gitleaks-allow", "--validation=false", "--confidence=low",
-                      "--redact=100", "--no-banner", "--no-color", "--log-level=warn",
-                      "--exit-code=10", "--max-target-megabytes=0",
-                      "--max-decode-depth=5", "--max-archive-depth=8",
-                      "--report-format=template", "--report-template=report.tmpl", "--report-path=-"],
-                     cwd=directory, env=dict(environment(), TMPDIR=str(directory)))
-        # No raw diagnostics or full reports reach the console or a disk report.
-        require(result.returncode in (0, 10),
-                "BetterLeaks could not complete the scan (diagnostics withheld to protect secret values). "
-                "Check file/object readability and tools/betterleaks.toml; " + RECOVERY)
-        unread = unread_inputs(result.stderr)
-        try:
-            findings = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-            for finding in findings:
-                assert set(finding) == {"file", "line", "column", "rule", "commit"}
-                assert isinstance(finding["file"], str) and finding["file"].startswith(prefix)
-                assert isinstance(finding["line"], int) and isinstance(finding["column"], int)
-                assert re.fullmatch(r"[a-zA-Z0-9_.-]+", finding["rule"])
-                assert re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})?", finding["commit"])
-            assert bool(findings) == (result.returncode == 10)
-        except (ValueError, TypeError, AssertionError):
-            raise Failure("Unexpected BetterLeaks report; no raw output was displayed. " + RECOVERY) from None
+        passes, commits = [(args, prefix)], []
+        if mode == "history":
+            commits = history_archives(directory)
+            if commits:
+                print("Opening {} archive versions from history.".format(len(commits)))
+                passes.append((["dir", "archives"], "archives/"))
+
+        def original(name):
+            _, number, path = name.split("/", 2)
+            return path, commits[int(number)]
+
+        findings, unread = [], []
+        for args, base in passes:
+            result = run([str(BINARY), *args, "--config=" + str(POLICY),
+                          "--gitleaks-ignore-path=" + str(directory / "empty.ignore"),
+                          "--ignore-gitleaks-allow", "--validation=false", "--confidence=low",
+                          "--redact=100", "--no-banner", "--no-color", "--log-level=warn",
+                          "--exit-code=10", "--max-target-megabytes=0",
+                          "--max-decode-depth=5", "--max-archive-depth=8",
+                          "--report-format=template", "--report-template=report.tmpl", "--report-path=-"],
+                         cwd=directory, env=dict(environment(), TMPDIR=str(directory)))
+            # No raw diagnostics or full reports reach the console or a disk report.
+            require(result.returncode in (0, 10),
+                    "BetterLeaks could not complete the scan (diagnostics withheld to protect secret values). "
+                    "Check file/object readability and tools/betterleaks.toml; " + RECOVERY)
+            skipped = unread_inputs(result.stderr)
+            try:
+                found = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+                for finding in found:
+                    assert set(finding) == {"file", "line", "column", "rule", "commit"}
+                    assert isinstance(finding["file"], str) and finding["file"].startswith(base)
+                    assert isinstance(finding["line"], int) and isinstance(finding["column"], int)
+                    assert re.fullmatch(r"[a-zA-Z0-9_.-]+", finding["rule"])
+                    assert re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})?", finding["commit"])
+                assert bool(found) == (result.returncode == 10)
+            except (ValueError, TypeError, AssertionError):
+                raise Failure("Unexpected BetterLeaks report; no raw output was displayed. " + RECOVERY) from None
+            if args == ["dir", "archives"]:
+                for finding in found:
+                    finding["file"], finding["commit"] = original(finding["file"])
+                found = [finding for finding in found if finding not in findings]
+                skipped = [name and original(name)[0] for name in skipped]
+            findings += found
+            unread += skipped
         for finding in sorted(findings, key=lambda f: (f["file"], f["line"], f["rule"], f["commit"])):
             name = finding["file"][len(prefix):]
             print("{}:{}:{}: {}{} [REDACTED]".format(

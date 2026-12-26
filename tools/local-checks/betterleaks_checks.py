@@ -344,6 +344,32 @@ def unread_inputs(base):
     print("PASS: damaged archives make a scan incomplete, never clean", flush=True)
 
 
+def deleted_archives(base):
+    repo = Repo(base, "deleted archives")
+    repo.seed()
+    archive = repo.path / "docs/old.zip"
+    for damaged in (False, True):
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as package:
+            package.writestr("inner.txt", 'token = "' + token() + '"\n')
+        if damaged:
+            archive = archive.rename(archive.with_name("damaged.zip"))
+            archive.write_bytes(archive.read_bytes()[:-30])
+        repo.git("add", ".")
+        repo.commit("Add archive")
+        added = repo.git("rev-parse", "HEAD").stdout.strip()
+        archive.unlink()
+        repo.git("add", ".")
+        repo.commit("Delete archive")
+        result = repo.scan("history", 2 if damaged else 1)
+        if damaged:
+            expect(b"docs/damaged.zip" in result.stderr, "Damaged archive in history was not identified")
+        else:
+            expect(added in result.stdout, "The commit that added the archive was not reported")
+        expect(b"docs/old.zip" in result.stdout, "Deleted archive was not scanned")
+        expect(b"archives/" not in result.stdout + result.stderr, "Report shows a scratch path")
+    print("PASS: history scans open archives that were later deleted", flush=True)
+
+
 def merge_and_index_edges(base):
     repo = Repo(base, "merge and index edges")
     repo.scan("install-hook")
@@ -420,6 +446,7 @@ def main():
         failures_and_hooks(base)
         suppression_and_history(base)
         unread_inputs(base)
+        deleted_archives(base)
         merge_and_index_edges(base)
     print("PASS: {} assertions against BetterLeaks {} on {} {} (Python {}).".format(
         CHECKS, scanner.VERSION, scanner.platform.system(), scanner.platform.machine(), sys.version.split()[0]))

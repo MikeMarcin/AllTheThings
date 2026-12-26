@@ -195,13 +195,13 @@ rules retain their own entropy, contextual, and false-positive heuristics.
 Binary formats, encoded content, encrypted files, Git LFS objects not present
 locally, and unsupported archives can conceal secrets. Decoding is limited to
 five levels and archive recursion to eight; there is no explicit file-size cap.
-History scans read archives as raw bytes and do not open them, so a secret
-inside an archive that was later deleted is not found. No OCR or live validity
-check is performed. Untracked files, reflog-only or unreachable objects,
-remote-only refs, and commit messages are outside the stated coverage. Shallow
-history is visibly reported as limited; missing objects fail instead of being
-fetched. Submodule gitlinks are refused by file scans and must be scanned in
-their own repositories. History does not recurse into submodules. The hook can
-be bypassed by Git's `--no-verify` or a hook-path change, and the repository's
+History scans also open every archive version found in history, including
+deleted ones, and report the commit that added it. No OCR or live validity check
+is performed. Untracked files, reflog-only or unreachable objects, remote-only
+refs, and commit messages are outside the stated coverage. Shallow history is
+visibly reported as limited; missing objects fail instead of being fetched.
+Submodule gitlinks are refused by file scans and must be scanned in their own
+repositories. History does not recurse into submodules. The hook can be bypassed
+by Git's `--no-verify` or a hook-path change, and the repository's
 wrapper/policy can be edited; this is a local developer guard, not an
 enforcement boundary against a contributor controlling their checkout.
