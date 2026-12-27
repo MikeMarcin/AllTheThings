@@ -28,6 +28,22 @@ Run it with:
 cmake --build --preset run
 ```
 
+## App Icon
+
+Edit [AllTheThings.svg](../Resources/AllTheThings.svg) and regenerate the
+tracked ICNS with uv. Set `ICON_DESIGN_SKILL` to the `skills/icon-design`
+directory of the AgentSkills checkout or the project's linked skill.
+
+```sh
+uv run --script "$ICON_DESIGN_SKILL/scripts/icons.py" Resources/icon-design.json
+uv run --script "$ICON_DESIGN_SKILL/scripts/icons.py" Resources/icon-design.json --check
+swift "$ICON_DESIGN_SKILL/scripts/check-macos.swift" build/AllTheThings.app "$(mktemp -d)/renders" --dark-tile
+```
+
+Build the app before the Swift check. The ICNS contains the 128, 256 and
+512 point entries at 1× and 2×. macOS 27 adds a gray backing to smaller
+entries for this artwork, so Finder scales down the larger versions.
+
 ## Release Packaging
 
 Create a Developer ID Application certificate in your Apple Developer account or in Xcode, then install it in your login keychain. Store notarization credentials once with:

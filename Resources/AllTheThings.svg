@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-labelledby="title desc">
+  <title id="title">AllTheThings</title>
+  <desc id="desc">A luminous cyan and pink magnifying glass on a midnight blue tile.</desc>
+  <defs>
+    <linearGradient id="tile" x2=".92" y2="1">
+      <stop stop-color="#06132c"/>
+      <stop offset=".52" stop-color="#050620"/>
+      <stop offset="1" stop-color="#09041c"/>
+    </linearGradient>
+    <linearGradient id="edge" x2=".78" y2="1">
+      <stop stop-color="#365d9a"/>
+      <stop offset=".45" stop-color="#141735"/>
+      <stop offset="1" stop-color="#542963"/>
+    </linearGradient>
+    <radialGradient id="falloff">
+      <stop offset=".52" stop-color="#020213" stop-opacity="0"/>
+      <stop offset="1" stop-color="#02030c" stop-opacity=".68"/>
+    </radialGradient>
+    <radialGradient id="glass" cx="0.1" cy="0.06" r="1.1">
+      <stop stop-color="#5094d2"/>
+      <stop offset=".32" stop-color="#0b284f"/>
+      <stop offset=".58" stop-color="#061031"/>
+      <stop offset=".78" stop-color="#0a0c37"/>
+      <stop offset="1" stop-color="#291571"/>
+    </radialGradient>
+    <linearGradient id="glint" gradientUnits="userSpaceOnUse" x1="356" y1="323" x2="444" y2="416">
+      <stop stop-color="#ecfcff"/>
+      <stop offset=".43" stop-color="#a1d0ff" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#3868b1" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="spectrum" gradientUnits="userSpaceOnUse" x1="275" y1="255" x2="821" y2="801">
+      <stop stop-color="#a2ffff"/>
+      <stop offset=".08" stop-color="#0cf0ff"/>
+      <stop offset=".24" stop-color="#00b8ff"/>
+      <stop offset=".42" stop-color="#005bff"/>
+      <stop offset=".54" stop-color="#4f31ff"/>
+      <stop offset=".66" stop-color="#8d18fc"/>
+      <stop offset=".85" stop-color="#dc0af3"/>
+      <stop offset="1" stop-color="#ff06db"/>
+    </linearGradient>
+    <linearGradient id="bevel" x1="0" y1="0" x2=".94" y2=".85">
+      <stop stop-color="#caffff"/>
+      <stop offset=".37" stop-color="#7aefff"/>
+      <stop offset=".58" stop-color="#8e99ff"/>
+      <stop offset=".83" stop-color="#f695ff"/>
+      <stop offset="1" stop-color="#ffd0ff"/>
+    </linearGradient>
+    <linearGradient id="lip" x2=".91" y2=".93">
+      <stop stop-color="#ceffff"/>
+      <stop offset=".34" stop-color="#3beaff"/>
+      <stop offset=".65" stop-color="#7e7aff"/>
+      <stop offset="1" stop-color="#fff3ff"/>
+    </linearGradient>
+    <filter id="aura" x="-70%" y="-70%" width="240%" height="240%"><feGaussianBlur stdDeviation="62"/></filter>
+    <filter id="bloom" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="16"/></filter>
+    <filter id="soft"><feGaussianBlur stdDeviation="6"/></filter>
+    <clipPath id="frame"><rect x="48" y="48" width="928" height="928" rx="206"/></clipPath>
+    <path id="rim" fill-rule="evenodd" clip-rule="evenodd" d="
+      M717 585 C700 617 715 633 736 654 L835 753
+      A44 44 0 0 1 773 815 L670 712 Q637 678 606 695
+      A266 266 0 1 1 717 585 Z
+      M675 460 A193 193 0 1 1 289 460 A193 193 0 1 1 675 460 Z"/>
+    <clipPath id="metal"><use xlink:href="#rim"/></clipPath>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <rect width="1024" height="1024" fill="url(#tile)"/>
+    <rect width="1024" height="1024" fill="url(#falloff)"/>
+    <rect x="46" y="46" width="932" height="932" rx="206" fill="none"
+          stroke="url(#edge)" stroke-width="15" filter="url(#bloom)" opacity=".55"/>
+    <use xlink:href="#rim" fill="url(#spectrum)" filter="url(#aura)" opacity=".61"/>
+    <circle cx="482" cy="460" r="197" fill="url(#glass)"/>
+    <path fill="url(#glint)" d="M337 513 C281 378 421 245 558 319 C448 296 342 405 337 513Z"/>
+    <use xlink:href="#rim" fill="url(#spectrum)" filter="url(#bloom)"/>
+    <use xlink:href="#rim" fill="url(#spectrum)"/>
+    <g fill="none" clip-path="url(#metal)">
+      <use xlink:href="#rim" stroke="url(#bevel)" stroke-width="22" opacity=".52" filter="url(#bloom)"/>
+      <use xlink:href="#rim" stroke="url(#bevel)" stroke-width="10" opacity=".65" filter="url(#soft)"/>
+    </g>
+    <use xlink:href="#rim" stroke="url(#bevel)" stroke-width="4.3" fill="none"/>
+    <circle cx="482" cy="460" r="193" stroke="url(#lip)" stroke-width="5" fill="none"/>
+    <path d="M219 436 A266 266 0 0 1 487 194" fill="none" stroke="#bfffff" stroke-width="7" opacity=".55" filter="url(#soft)"/>
+    <path d="M652 553 Q616 620 556 638" stroke="white" fill="none" stroke-width="12" opacity=".8" filter="url(#soft)"/>
+    <path d="M648 558 A193 193 0 0 1 561 636" stroke="white" fill="none" stroke-width="5" opacity=".85"/>
+  </g>
+  <rect x="48" y="48" width="928" height="928" rx="206" stroke="url(#edge)" stroke-width="3" fill="none"/>
+</svg>
